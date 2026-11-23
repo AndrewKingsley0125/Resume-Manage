@@ -150,7 +150,13 @@ test('DOCX contains native Word parts and profile metadata', () => {
   const zip = new AdmZip(bytes);
   const names = zip.getEntries().map(e => e.entryName);
   assert.ok(zip.readAsText('word/document.xml').includes('<w:pgSz w:w="11906" w:h="16838"/>'), 'A4 page');
-  for (const part of ['[Content_Types].xml', '_rels/.rels', 'word/document.xml', 'word/styles.xml', 'word/numbering.xml', 'word/_rels/document.xml.rels']) assert.ok(names.includes(part));
+  for (const part of ['[Content_Types].xml', '_rels/.rels', 'word/document.xml', 'word/styles.xml', 'word/numbering.xml', 'word/_rels/document.xml.rels', 'word/settings.xml', 'word/fontTable.xml', 'docProps/core.xml', 'docProps/app.xml']) assert.ok(names.includes(part), part);
+  // Opens in Word's own mode (not Compatibility Mode), with Word's built-in heading styles.
+  assert.match(zip.readAsText('word/settings.xml'), /compatibilityMode" w:uri="http:\/\/schemas.microsoft.com\/office\/word" w:val="15"/);
+  assert.match(zip.readAsText('word/styles.xml'), /w:styleId="Heading1"><w:name w:val="heading 1"\/>[\s\S]*?<w:outlineLvl w:val="0"\/>/);
+  assert.match(zip.readAsText('docProps/core.xml'), /<dc:creator>[^<]+<\/dc:creator>/);
+  // A white page has no shading behind each paragraph.
+  assert.ok(!zip.readAsText('word/styles.xml').includes('<w:shd'));
   assert.ok(!names.some(n => /html/i.test(n)));
   const document = zip.readAsText('word/document.xml');
   assert.ok(document.indexOf('Professional Summary') < document.indexOf('Skills'));

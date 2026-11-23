@@ -1,5 +1,5 @@
 (() => {
-  const version=31;
+  const version=42;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -31,15 +31,22 @@
   const sites = [
     [/greenhouse\.io$/, 'greenhouse', '.job__description', '.job__title h1', '#application-form'],
     [/ashbyhq\.com$/, 'ashby', '[class*="jobDescription"], .ashby-job-posting-description', 'h1', '.ashby-application-form-container'],
-    [/lever\.co$/, 'lever', '.content-wrapper .section-wrapper', '.posting-headline h2', '#application-form'],
+    // Lever: the description, each list (What you'll do, Requirements) and the closing text
+    // are separate sections.
+    [/lever\.co$/, 'lever', '.content-wrapper .section-wrapper .section, .posting-page [data-qa="job-description"], .posting-page [data-qa="closing-description"]', '.posting-headline h2', '#application-form', true],
     [/myworkdayjobs\.com$|myworkdaysite\.com$/, 'workday', '[data-automation-id="jobPostingDescription"]', '[data-automation-id="jobPostingHeader"]', '[data-automation-id="applyFlowPage"]'],
-    [/workable\.com$/, 'workable', '[data-ui="job-description"]', 'h1', 'form[data-ui="application-form"]'],
+    [/workable\.com$/, 'workable', '[data-ui="job-description"], [data-ui="job-requirements"], [data-ui="job-benefits"]', 'h1', 'form[data-ui="application-form"]', true],
     [/bamboohr\.com$/, 'bamboohr', '.BambooRichText, .job-description', 'h1', '#job-application-form'],
     [/rippling\.com$/, 'rippling', '[class*="job-description"], [class*="jobDescription"]', 'h1', 'form'],
     [/recruiterflow\.com$/, 'recruiterflow', '.job-description', 'h1', '.basic-info-inputs-container, .additional-info-inputs-container'],
     [/dover\.com$/, 'dover', '[class*="description" i]', 'h1', 'form'],
     [/gem\.com$/, 'gem', '[class*="description" i]', 'h1', 'form'],
     [/comeet\.(com|co)$/, 'comeet', '.position-description, .job-description', 'h1', 'form'],
+    // HiBob: Summary, Responsibilities, Qualifications and Benefits, each its own section.
+    [/hibob\.com$/, 'hibob', '[data-testid$="-overview-section"]', 'b-display-2[role="heading"], [role="heading"][aria-level="3"]', 'form', true],
+    // Oracle Recruiting Cloud (Candidate Experience): Job Info, Job Description, About Us, each a
+    // section with its own header. Its posting data holds only the description.
+    [/oraclecloud\.com$/, 'oracle', '.job-details__section:has(> .job-details__description-header)', '.job-details__title, h1', 'form', true],
     [/deel\.com$/, 'deel', '[class*="richTextDisplay"]', 'h1', 'form'],
   ];
   const adapter = sites.find(([pattern]) => pattern.test(location.hostname)) || [null, 'generic', 'article, main', 'h1', 'form'];
@@ -84,7 +91,65 @@
     copy.querySelectorAll(BOARD_EXTRAS).forEach(el => el.remove());
     return htmlText(copy.innerHTML);
   }
-  function job() {
+  // ---------- The job description on the page ----------
+  // Text as the page shows it, one block per line, leaving out the application form's
+  // controls, buttons and hidden parts (a collapsed "Show more" is opened first).
+  const SKIP_TEXT='script,style,noscript,template,svg,button,select,textarea,input,option,[role="button"],[role="combobox"],[role="listbox"],[role="option"],[role="radiogroup"],[role="checkbox"],[aria-hidden="true"]';
+  const BLOCK_TAG=/^(?:P|DIV|SECTION|ARTICLE|LI|UL|OL|H[1-6]|TR|TABLE|DD|DT|DL|BLOCKQUOTE|PRE|HEADER|FOOTER|BR|HR|FIGURE)$/;
+  const FIELD_SELECTOR='input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="search"]):not([type="image"]):not([type="reset"]),select,textarea,[role="combobox"]';
+  const fieldCount=root=>[...root.querySelectorAll(FIELD_SELECTOR)].filter(el=>el.type==='file' || el.type==='checkbox' || el.type==='radio' || visible(el)).length;
+  function readable(root) {
+    const out=[];
+    const walk=node=>{
+      if(node.nodeType===Node.TEXT_NODE){out.push(node.nodeValue);return;}
+      if(node.nodeType!==Node.ELEMENT_NODE)return;
+      if(node!==root) {
+        if(node.matches(SKIP_TEXT))return;
+        // A form inside the posting (the application below it) is not part of the JD.
+        if(node.matches('form,fieldset') && fieldCount(node)>=2)return;
+        const style=getComputedStyle(node);
+        if(style.display==='none' || style.visibility==='hidden')return;
+      }
+      const block=BLOCK_TAG.test(node.tagName);
+      if(block)out.push('\n');
+      if(node.tagName==='LI')out.push('- ');
+      for(const child of node.childNodes)walk(child);
+      if(block)out.push('\n');
+    };
+    walk(root);
+    return out.join('').replace(/[ \t\f\v ]+/g,' ').replace(/ *\n */g,'\n').replace(/^- *$/gm,'').replace(/\n{3,}/g,'\n\n').trim();
+  }
+  // "Show more" / "Read more" in or right after the posting opens the rest of it. Only a
+  // button that expands text: never a link away, a submit button, or one inside a form.
+  async function expandDescription(roots) {
+    const name=el=>(text(el) || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+    const more=/^(?:\+ ?)?(?:show|read|see|view|expand)(?: the)? (?:more|full|all|entire)(?: (?:job )?(?:details|description|info(?:rmation)?|text))?(?: ?[+…▼⌄›>]| ?\.{3})?$|^(?:more|expand|show full description)$/i;
+    let clicked=0;
+    const done=new Set();
+    for(const root of roots.filter(Boolean)) {
+      const scope=root.parentElement || root;
+      for(const el of scope.querySelectorAll('button,[role="button"],a,summary,span[tabindex],div[tabindex]')) {
+        if(clicked>=4)break;
+        if(done.has(el) || !visible(el) || !more.test(name(el)) || el.getAttribute('aria-expanded')==='true' || el.closest('form') || el.matches('button[type="submit"]'))continue;
+        if(el.matches('a[href]') && !/^(?:#|javascript:)/i.test(el.getAttribute('href') || ''))continue;
+        done.add(el);
+        try {el.click();clicked++;} catch (_) { /* leave it closed */ }
+      }
+      for(const details of root.querySelectorAll('details:not([open])'))details.open=true;
+    }
+    if(clicked)await new Promise(resolve=>setTimeout(resolve,500));
+  }
+  // Links on an application form that lead back to its posting.
+  function postingLinks() {
+    const name=el=>(text(el) || el.getAttribute('aria-label') || el.title || '').replace(/\s+/g,' ').trim();
+    const wanted=/^(?:(?:view|see|read|show|open)(?: the)?(?: full)? (?:job|position|role|posting|job posting)(?: description| details| posting)?|(?:back|return) to (?:the )?(?:job|position|role|posting|job posting|job description|job details)|job (?:description|details|posting)|(?:view|see) (?:the )?(?:full )?description)$/i;
+    const here=location.href.split('#')[0];
+    const links=[...document.querySelectorAll('a[href]')].filter(a=>visible(a) && wanted.test(name(a))).map(a=>a.href);
+    const canonical=document.querySelector('link[rel="canonical"]')?.href || document.querySelector('meta[property="og:url"]')?.content || '';
+    if(canonical)links.push(canonical);
+    return [...new Set(links.filter(link=>/^https?:/i.test(link) && link.split('#')[0]!==here))].slice(0,4);
+  }
+  async function job() {
     const walk = value => {
       if (!value || typeof value !== 'object') return null;
       if ([].concat(value['@type'] || []).includes('JobPosting')) return value;
@@ -97,18 +162,31 @@
       if (posting && posting.description) break;
     }
     // Job boards whose posting sits in a container of their own, on any employer's domain.
-    const boardDescription = [...document.querySelectorAll('.iCIMS_JobContainer, .iCIMS_InfoMsg_Job, .jobDisplay, .job-preview-details')].filter(visible).sort((a,b) => text(b).length - text(a).length)[0];
-    const siteDescription = boardDescription || (adapter[1] === 'generic' ? null : document.querySelector(adapter[2]));
-    const candidates = [...document.querySelectorAll('[class*="description" i], [id*="description" i], article, main')].filter(visible).sort((a,b) => text(b).length - text(a).length);
-    const fromSite = siteDescription && (boardDescription ? boardText(boardDescription) : text(siteDescription));
-    const fromPosting = posting && htmlText(posting.description || '');
-    let description = fromSite || fromPosting || (candidates[0] && (candidates[0].innerText || text(candidates[0]))) || '';
-    // How sure the description is: the site's own container or posting data, or a guess from the page.
-    const found = fromSite ? 'site' : fromPosting ? 'posting' : 'page';
+    const board = () => [...document.querySelectorAll('.iCIMS_JobContainer, .iCIMS_InfoMsg_Job, .jobDisplay, .job-preview-details')].filter(visible).sort((a,b) => text(b).length - text(a).length)[0];
+    const siteMatches = () => adapter[1] === 'generic' ? [] : [...document.querySelectorAll(adapter[2])].filter(visible);
+    await expandDescription([board(), ...siteMatches(), ...document.querySelectorAll('[class*="description" i], [id*="description" i]')].slice(0,6));
+    const boardDescription = board();
+    // Every section the site splits the posting into, a section nested in another once.
+    const all = siteMatches();
+    const sections = adapter[5] ? all.filter(el => !all.some(other => other !== el && other.contains(el))) : all.slice(0,1);
+    const fromSite = boardDescription ? boardText(boardDescription) : sections.map(readable).filter(Boolean).join('\n\n');
+    const fromPosting = posting ? htmlText(posting.description || '') : '';
+    // A guess from the page: the longest description-like block. Blocks holding the
+    // application form are read without it.
+    const candidates = [...document.querySelectorAll('[class*="description" i], [id*="description" i], [class*="job-details" i], [class*="posting" i], article, main, [role="main"]')]
+      .filter(el => visible(el) && !el.matches('input,textarea,select,meta,label,script,style')).map(readable).filter(Boolean).sort((a,b) => b.length - a.length);
+    // The site's container and its posting data each can hold only part of the JD (a
+    // container showing one section, posting data without the requirements): the fuller wins.
+    let description = '', found = 'page';
+    if (fromSite && fromSite.length >= fromPosting.length * 0.9) {description = fromSite;found = 'site';}
+    else if (fromPosting) {description = fromPosting;found = 'posting';}
+    else description = candidates[0] || '';
     // Tags shown as text on the page itself (a site that escaped its own HTML).
     if (htmlTag.test(description)) description = htmlText(description);
     const company = posting && posting.hiringOrganization && posting.hiringOrganization.name || (/ at (.+)$/.exec(document.title) || [])[1] || '';
-    return {title:posting && posting.title || text(document.querySelector(adapter[3])) || document.title, company, description:description.slice(0,200000), source:adapter[1], found, url:location.href};
+    // Form fields on the page and links back to the posting: the background uses them to
+    // tell an application form from a posting and to find the posting.
+    return {title:posting && posting.title || text(document.querySelector(adapter[3])) || document.title, company, description:description.slice(0,200000), source:adapter[1], found, url:location.href, fields:fieldCount(document), postingLinks:postingLinks()};
   }
   // Text fields nobody can see or reach are bot traps, even when they have a
   // layout box. Choice and file inputs are often visually hidden on purpose.
@@ -189,7 +267,21 @@
       const head=cleanLabel(blockLabel),starred=labelStarred,result=cleanLabel(`${head} - ${direct}`);
       labelStarred=starred || labelStarred;return result;
     }
+    const zoho = !direct && zohoLabel(el);
+    if(zoho){const starred=zoho.required,result=cleanLabel(zoho.name);labelStarred=starred || labelStarred;return result;}
     return cleanLabel(direct || blockLabel || precedingText(el) || el.placeholder || el.name || el.id || 'Unlabelled field');
+  }
+  // Zoho Recruit links no label to its inputs: each field sits in a component that names it
+  // (<crux-email-component cx-prop-label="Email">), and the star of a required one is in the
+  // label with the component's id (crc-label-rec-form_...). The phone's country picker shares
+  // the phone's component.
+  function zohoLabel(el) {
+    const component=el.closest('[cx-prop-label]');
+    const name=component && component.getAttribute('cx-prop-label').trim();
+    if(!name)return null;
+    const required=!!document.getElementById(`crc-label-${component.id}`)?.querySelector('.crc-form-mandatory');
+    const dialCode=component.tagName==='CRUX-PHONE-COMPONENT' && !el.matches('input[type="text"],input[type="tel"],input:not([type])');
+    return {name:dialCode?`${name} - country dial code`:name, required:required && !dialCode};
   }
   // The question for a radio/checkbox group. An option's own label is never the
   // question, and a heading shared with other questions only counts as a last resort.
@@ -206,7 +298,27 @@
       if(name)return cleanLabel(name);
     }
     // Text beside the first choice, else above the box holding every choice (Gem).
-    return cleanLabel(precedingText(members[0].closest('label') || members[0]) || (common && precedingText(common)) || '');
+    const near=precedingText(members[0].closest('label') || members[0]) || (common && precedingText(common)) || '';
+    return cleanLabel(near || columnQuestion(common || members[0], belongs));
+  }
+  // The question in its own column beside the choices, several levels up (Paycom: an empty
+  // legend, and the text "1 * . Are you at least 18?" in a sibling column). Climbs only while
+  // the box holds no other question, and stops at another question's controls.
+  function columnQuestion(start,belongs) {
+    for(let node=start,depth=0;node && depth<10 && node.parentElement && !node.parentElement.matches('form,body');node=node.parentElement,depth++) {
+      if([...node.parentElement.querySelectorAll(questionControls)].some(control=>!belongs(control)))return '';
+      for(let prev=node.previousElementSibling;prev;prev=prev.previousElementSibling) {
+        if(prev.matches('script,style,template') || !visible(prev))continue;
+        if(prev.querySelector(questionControls))return '';
+        const value=text(prev);
+        if(!value)continue;
+        if(value.length>500)return '';
+        // Drop the question number ("1 * . ", "2. "); its star still marks it required.
+        const numbered=/^\d{1,3}\s*(\*)?\s*[.)]\s+/.exec(value);
+        return numbered?value.slice(numbered[0].length)+(numbered[1]?' *':''):value;
+      }
+    }
+    return '';
   }
   let scanned = new Map(), scanUrl = '', scanId = '';
   const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -461,7 +573,9 @@
       // Only the question itself counts: "Are you employed by X? By answering Yes, I consent to
       // texts..." asks about employment, while "Do you consent to ...?" is yours to answer.
       const question = /^[^?]{8,}\?/.exec(field.label)?.[0] || field.label;
-      const manualOnly = (type==='file' && !field.resumeUpload) || ['password','unsupported'].includes(type) || /\bsignature\b|\bcertif(?:y|ication)\b|\bconsent\b|\bagree\b|\battest\b|\bterms\b|\bprivacy (?:policy|notice)\b|\bcaptcha\b/i.test(question) || /consent|signature|agree|terms/i.test(field.name);
+      // Agreements, consents and typed signatures are answered for you (core.mjs); only a
+      // CAPTCHA, a drawn signature (unsupported) and a password stay yours.
+      const manualOnly = (type==='file' && !field.resumeUpload) || ['password','unsupported'].includes(type) || /\bcaptcha\b/i.test(question);
       field.manualOnly = manualOnly;
       scanned.set(id, {el, members, field, label:type==='file'?scannedLabel:field.label});
       fields.push(field);
@@ -564,6 +678,38 @@
     const found=fields.map(field=>scanned.get(field.id)?.el).filter(Boolean);
     const missed=[...root.querySelectorAll('[data-automation-id^="formField-"]')].filter(block=>visible(block) && !found.some(el=>block.contains(el)));
     if(missed.length)console.warn('[Resume Apply] questions with no recognised control:',missed.map(block=>({question:text(block.querySelector('label,legend')) || text(block).slice(0,120),html:block.outerHTML.slice(0,2000)})));
+    // Workable's "Autofill application" box reads the resume, fills the form from it and attaches
+    // it. The resume goes there, never in the form's own resume field. The box is found by its own
+    // text or data-ui name: the nearest container of the file input, up to one holding another upload.
+    if(adapter[1]==='workable') {
+      const autofillBox=input=>{
+        for(let node=input.parentElement,depth=0;node && depth<8 && node!==document.body;node=node.parentElement,depth++) {
+          if(node.querySelectorAll('input[type="file"]').length>1)return null;
+          if(/auto-?fill/i.test(node.getAttribute('data-ui') || '') || /\bauto-?fill\b/i.test(text(node)))return node;
+        }
+        return null;
+      };
+      const autofill=[...document.querySelectorAll('input[type="file"]')].map(input=>({input,box:!input.disabled && !siteFurniture(input) && autofillBox(input)})).find(item=>item.box);
+      if(autofill) {
+        for(const field of fields)if(field.type==='file' && field.resumeUpload && scanned.get(field.id)?.el!==autofill.input){field.resumeUpload=false;field.manualOnly=true;}
+        let field=fields.find(item=>scanned.get(item.id)?.el===autofill.input);
+        if(!field){add(autofill.input,'file',[autofill.input]);field=fields[fields.length-1];}
+        Object.assign(field,{label:'Autofill application with resume',resumeUpload:true,manualOnly:false,autofill:true,required:false});
+        scanned.get(field.id).uploadBox=autofill.box;
+      }
+    }
+    // Workday's "Autofill with Resume" step: its one upload box ("Upload a file or drag and
+    // drop here") is for the resume, which Workday reads to fill the application. Known by the
+    // step's own heading, since the box's label never says "resume".
+    if(adapter[1]==='workday') {
+      const heading=[...document.querySelectorAll('h1,h2,h3,[data-automation-id*="pageHeader" i],[role="heading"]')].filter(visible).map(text).join(' ');
+      const uploads=[...document.querySelectorAll('input[type="file"]')].filter(input=>!input.disabled && !siteFurniture(input));
+      if(/\bautofill with (?:my )?resume\b|\bupload (?:your |a )?resume\b/i.test(heading) && uploads.length===1) {
+        let field=fields.find(item=>scanned.get(item.id)?.el===uploads[0]);
+        if(!field){add(uploads[0],'file',[uploads[0]]);field=fields[fields.length-1];}
+        Object.assign(field,{label:'Autofill with resume',resumeUpload:true,manualOnly:false,autofill:true});
+      }
+    }
     // Questions in the order the page shows them, including dropdown buttons found last.
     const position=new Map(fields.map(field=>[field,scanned.get(field.id)?.el]));
     fields.sort((x,y)=>{const a=position.get(x),b=position.get(y);if(!a || !b || a===b)return 0;return a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1;});
@@ -966,7 +1112,7 @@
           const accept=(el.accept || '').toLowerCase().split(',').map(value=>value.trim()).filter(Boolean);
           if(accept.length && !accept.some(value=>['.docx',mime,'application/*','*/*'].includes(value)))throw new Error('This upload field does not accept DOCX. Choose a file manually.');
           const bytes=Uint8Array.from(atob(item.file.base64),char=>char.charCodeAt(0));
-          entry.uploadArea=el.closest('.file-upload,[role="group"],fieldset,.form-group') || el.parentElement;
+          entry.uploadArea=entry.uploadBox || el.closest('.file-upload,[role="group"],fieldset,.form-group') || el.parentElement;
           const transfer=new DataTransfer();transfer.items.add(new File([bytes],'resume.docx',{type:mime}));
           el.files=transfer.files;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
           if(el.files[0]?.name!=='resume.docx')throw new Error('The site did not keep the selected file. Upload it manually.');
@@ -1098,11 +1244,14 @@
     const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && el.getAttribute('data-disabled')!=='true' && !el.closest('footer,[id*="cookie" i],[class*="cookie" i]')
       && !(el.closest('form')?.querySelector('input:not([type="hidden"]),textarea,select'));
     const controls=[...document.querySelectorAll('a[href],button,[role="button"],[role="tab"],input[type="button"]')].filter(usable);
-    const wanted=[/^apply(?: now| for this (?:job|position|role)| to (?:this )?(?:job|position|role))?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i];
+    // Workday asks how to start after Apply: Autofill with Resume is chosen, so Workday reads
+    // the generated resume (uploaded on the next step) rather than starting from a blank form.
+    const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| for this (?:job|position|role)| to (?:this )?(?:job|position|role))?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i];
     for(const pattern of wanted) {
       const control=controls.find(el=>pattern.test(name(el)));
       if(!control)continue;
-      if(control.matches('a[href]') && /^(?:javascript:|#$)/i.test(control.getAttribute('href') || '') && !control.onclick)continue;
+      // A "#" link does nothing, unless it says it is a button (Workday's dialog choices).
+      if(control.matches('a[href]') && /^(?:javascript:|#$)/i.test(control.getAttribute('href') || '') && !control.onclick && control.getAttribute('role')!=='button')continue;
       const clicked=name(control),url=control.matches('a[href]')?control.href:'';
       // After returning, because the click can replace this page.
       setTimeout(()=>clickChoice(control),50);
@@ -1117,6 +1266,28 @@
     // After returning, because the click can replace this page.
     setTimeout(()=>button.click(),50);
     return {clicked:name};
+  }
+  // The form's final button, used only when "Auto-click Submit" is on. An exact final-action
+  // name only; never "Apply with LinkedIn / Indeed" or a link away from the form.
+  function submitButton() {
+    const name=button=>(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+    const final=/^(?:submit(?: (?:my |your |the )?application)?|send(?: my| the)? application|complete(?: my| the)? application|finish(?: (?:my |the )?application)?|apply(?: now)?)$/i;
+    const buttons=[...document.querySelectorAll('button,[role="button"],input[type="submit"]')].filter(button=>visible(button) && !button.disabled && button.getAttribute('aria-disabled')!=='true' && !button.matches('a[href]') && !button.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]') && final.test(name(button)));
+    // A real submit button of a form holding fields comes first, then one named Submit.
+    const inForm=button=>button.type==='submit' && button.form?.querySelector('input:not([type="hidden"]),textarea,select');
+    return buttons.find(inForm) || buttons.find(button=>/^submit/i.test(name(button))) || buttons[0] || null;
+  }
+  // Returns the confirmations already shown, so only a new one counts as the site accepting it.
+  function clickSubmit() {
+    const button=submitButton();
+    if(!button)return null;
+    const before=confirmations();
+    // Saves this page's answers for the site, as a Submit clicked by hand does.
+    reportValues();
+    const clicked=(text(button) || button.value || 'Submit').replace(/\s+/g,' ').trim();
+    // After returning, because the click can replace this page.
+    setTimeout(()=>button.click(),50);
+    return {clicked,before};
   }
   async function settled() {
     if (document.readyState !== 'complete') throw new Error('Page is still loading. Retry after it finishes.');
@@ -1142,13 +1313,33 @@
     try {chrome.runtime.sendMessage({event:'page-submitting',scanId,values:[...scanned].map(([id,entry])=>({id,value:currentValue(entry)}))}).catch(()=>{});}catch(_){ /* extension reloaded */ }
   }
   globalThis.ResumeApplyReport=reportValues;
+  // What a site shows once an application has gone through. "Thank you for your interest" is
+  // left out: postings and forms often say it before anything is sent.
+  const confirmationPattern=/thanks?(?: you)?,? (?:so much )?for (?:applying|your application|submitting(?: your application)?)|\b(?:your |the )?application (?:has been |was |is )?(?:successfully )?(?:submitted|received|sent|complete(?:d)?)\b|\bwe(?:'ve| have) (?:successfully )?received your application|\bsuccessfully (?:submitted|applied)\b|\byou(?:'ve| have) (?:successfully )?applied\b/gi;
+  // The confirmation messages this page shows now, each once, in lower case.
+  function confirmations() {
+    const shown=String(document.body?.innerText || '').replace(/\s+/g,' ').slice(0,50000);
+    return [...new Set([...shown.matchAll(confirmationPattern)].map(match=>match[0].toLowerCase().replace(/\s+/g,' ').trim()))];
+  }
+  // You clicked a final Submit yourself: the background then watches this tab for a
+  // confirmation that was not on the page before the click. "Apply" buttons that open a
+  // form do not count, and the extension's own clicks (isTrusted false) never do.
+  let lastSubmit=0;
+  function reportSubmit() {
+    if(Date.now()-lastSubmit<2000)return;
+    lastSubmit=Date.now();
+    try {chrome.runtime.sendMessage({event:'submit-clicked',before:confirmations(),url:location.href}).catch(()=>{});}catch(_){ /* extension reloaded */ }
+  }
+  globalThis.ResumeApplyReportSubmit=reportSubmit;
   if(!globalThis.ResumeApplySubmitWatch) {
     globalThis.ResumeApplySubmitWatch=true;
-    document.addEventListener('submit',event=>{if(event.isTrusted)globalThis.ResumeApplyReport?.();},true);
+    document.addEventListener('submit',event=>{if(event.isTrusted){globalThis.ResumeApplyReport?.();globalThis.ResumeApplyReportSubmit?.();}},true);
     document.addEventListener('click',event=>{
       const button=event.isTrusted && event.target?.closest?.('button,input[type="submit"],[role="button"]');
-      if(button && /\b(?:submit|send application|apply|finish)\b/i.test(text(button) || button.value || ''))globalThis.ResumeApplyReport?.();
+      const name=button && (text(button) || button.value || '');
+      if(name && /\b(?:submit|send application|apply|finish)\b/i.test(name))globalThis.ResumeApplyReport?.();
+      if(name && /\b(?:submit|send application|finish)\b/i.test(name))globalThis.ResumeApplyReportSubmit?.();
     },true);
   }
-  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,clickNext,openApplication,uploadFinished};
+  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,clickNext,clickSubmit,openApplication,uploadFinished,confirmations};
 })();

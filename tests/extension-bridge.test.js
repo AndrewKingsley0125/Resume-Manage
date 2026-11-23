@@ -57,6 +57,9 @@ test('job ownership, JD transfer, export, and explicit completion work together'
   const detail = await s.send('/v1/jobs/'+job.id+'/jd',{company:'Acme',title:'Engineer',description:'Build services for caf\u00e9 customers.'},one.token);
   assert.ok(detail.body.resumePrompt.includes('caf\u00e9 customers'));
   assert.ok(!detail.body.resumePrompt.includes('[PASTE THE JOB DESCRIPTION HERE]'));
+  // The company rule comes after the JD, so ChatGPT leaves a company the JD does not name blank.
+  assert.ok(detail.body.resumePrompt.indexOf('HIRING COMPANY RULE') > detail.body.resumePrompt.indexOf('café customers'));
+  assert.match(detail.body.resumePrompt,/return exactly "company": ""/);
   assert.ok(!JSON.stringify(detail.body.profile).includes('DO NOT SHARE'));
   const invalid = await s.send('/v1/jobs/'+job.id+'/resume',{response:'invalid'},one.token);
   assert.equal(invalid.status,400);
@@ -278,4 +281,50 @@ test('Start over removes the job and tells its browser to close its tabs and for
   assert.deepEqual((await s.send('/v1/state',undefined,one.token)).body.cleanup,[]);
   assert.ok(s.bridge.assign('p1','https://example.com/job',one.id).id);
   assert.throws(() => s.bridge.reset('p2',job.id), /not found/);
+});
+
+test('Start over of an exported job returns its resume folder for the app to delete', async t => {
+  const folder = path.join(os.tmpdir(), 'Acme');
+  const s = await service(t,{exportResume:async(profile,response)=>({resume:Resume.parse(response,profile),files:{path:'resume.pdf',docxPath:'resume.docx',folder}})});
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  const resume = Resume.seed(profiles[0]);resume.company = 'Acme';
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'Acme',description:'Build services'},one.token);
+  await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify(resume)},one.token);
+  assert.deepEqual(s.bridge.reset('p1',job.id),{ok:true,url:'https://example.com/job',folder});
+});
+
+test('the hiring company comes from the resume ChatGPT wrote, and a JD without one still exports', async t => {
+  const s = await service(t), one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  // The JD is sent without a company: none is read from the job site.
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'',title:'Engineer',description:'Build services.'},one.token);
+  const named = await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify({...Resume.seed(profiles[0]),company:'Named By GPT',summary:'Valid summary.'})},one.token);
+  assert.equal(named.status,200,JSON.stringify(named.body));assert.equal(named.body.company,'Named By GPT');
+  const s2 = await service(t), two = await s2.pair('Two');
+  const blank = s2.bridge.assign('p1','https://example.com/job',two.id);
+  await s2.send('/v1/jobs/'+blank.id+'/jd',{company:'',title:'Engineer',description:'Build services.'},two.token);
+  const exported = await s2.send('/v1/jobs/'+blank.id+'/resume',{response:JSON.stringify({...Resume.seed(profiles[0]),company:'',summary:'Valid summary.'})},two.token);
+  assert.equal(exported.status,200,JSON.stringify(exported.body));assert.equal(exported.body.company,'');assert.ok(exported.body.files);
+});
+
+test('a submission the site confirmed ends the job as submitted, with the reason in its history', async t => {
+  const s = await service(t), one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'',title:'Engineer',description:'Build services.'},one.token);
+  await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify({...Resume.seed(profiles[0]),company:'Acme',summary:'Valid summary.'})},one.token);
+  const done = await s.send('/v1/jobs/'+job.id+'/complete',{confirmed:true,outcome:'submitted',reason:'the site confirmed it ("thank you for applying")'},one.token);
+  assert.equal(done.status,200,JSON.stringify(done.body));
+  const saved = s.bridge.dashboard('p1').jobs.find(item => item.id === job.id);
+  assert.equal(saved.status,'completed');assert.equal(saved.outcome,'submitted');
+  assert.ok(JSON.stringify(saved).includes('Submitted: the site confirmed it'));
+});
+test('job detail tells the extension whether to click Submit itself', async t => {
+  const s = await service(t);
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.autoSubmit,false);
+  profiles[0].autoSubmit = true;
+  t.after(() => {delete profiles[0].autoSubmit;});
+  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.autoSubmit,true);
 });

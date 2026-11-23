@@ -124,7 +124,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     }
     persist();
     for (const finish of [...(eventWaiters.get(job.connectionId) || [])]) finish();
-    return {ok:true, url:job.url};
+    // The folder its resume and JD were exported to, for the app to delete.
+    return {ok:true, url:job.url, ...(job.files && job.files.folder ? {folder:job.files.folder} : {})};
   }
   // The hiring company, typed in the app when the job description does not name it. The
   // resume and its folder use it.
@@ -168,9 +169,13 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (job.jd) {
       const base = buildPrompt(profile);
       prompt = base.includes('[PASTE THE JOB DESCRIPTION HERE]') ? base.replace('[PASTE THE JOB DESCRIPTION HERE]', () => job.jd) : base + '\n\nJOB DESCRIPTION:\n' + job.jd;
+      // Read last, so it holds over any research step: a company the JD does not name stays
+      // blank, and Resume Manager asks for it when the resume is reviewed.
+      prompt += '\n\nHIRING COMPANY RULE: Set the top-level "company" to the hiring company only when the job description above names it explicitly. If it does not, or the name is ambiguous, return exactly "company": "". Do not guess it, and do not take it from research, the job link, a recruiting agency, a job board, or the candidate\'s employers.';
     }
     return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), resume:job.resume || null,
       fullAutoReviewResume:profile?.fullAutoReviewResume === true,
+      autoSubmit:profile?.autoSubmit === true,
       files:job.files ? {pdf:job.files.path, docx:job.files.docxPath, jd:job.files.jdPath} : null};
   }
   async function action(client, id, kind, body) {
@@ -240,6 +245,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       try {
         const result = await exportResume(profileFor(job), text(body.response), job, {replace:replacing});
         if (!result || result.error) throw fail(result && result.error || 'Resume export failed.');
+        // The hiring company ChatGPT named in the resume JSON is the job's company.
+        if (String(result.resume && result.resume.company || '').trim()) job.company = text(result.resume.company, 250).trim();
         job.files = result.files;job.resume = result.resume;job.status = replacing && job.status !== 'jd-received' ? job.status : 'resume-exported';job.error = '';delete job.failure;
         logEvent(job, replacing ? 'Resume replaced with the revised one (PDF and DOCX)' : 'Resume exported (PDF and DOCX)');persist();return detail(job);
       } catch (e) {job.error = e.message;job.failure = {message:`Resume export failed: ${e.message}`, at:now()};logEvent(job, `Resume export failed: ${e.message}`, 'error');persist();throw fail(e.message, e.status || 400);} finally {busy.delete(id);}
@@ -255,7 +262,9 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       const outcome = ['submitted','failed'].includes(body.outcome) ? body.outcome : job.files && !job.failure ? 'submitted' : 'failed';
       job.status = 'completed';job.completedAt = now();job.outcome = outcome;
       if (outcome === 'failed') job.failure = {message:job.failure?.message || job.error || (job.files ? 'Marked failed' : 'No resume was exported'), at:now()};
-      logEvent(job, outcome === 'failed' ? `Marked failed: ${job.failure.message}` : 'Marked ended');persist();return summary(job);
+      // Why it ended, when the extension saw the site confirm it.
+      const reason = text(body.reason, 300).trim();
+      logEvent(job, outcome === 'failed' ? `Marked failed: ${job.failure.message}` : reason ? `Submitted: ${reason}` : 'Marked ended');persist();return summary(job);
     }
     throw fail('Unknown operation.', 404);
   }

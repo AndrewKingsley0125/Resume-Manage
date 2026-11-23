@@ -217,7 +217,7 @@
   // Steps the app can start for a job that is open in Chrome. Its browser runs each one
   // exactly like the same button in the job's Resume Apply window, and reports back here.
   const COMMAND_LABELS = {fail:'Failed', replaceResume:'Use revised resume', open:'Reopen windows', fullAuto:'Full auto', prepare:'Detect JD & write resume', confirmResume:'Confirm resume', scan:'Scan questions', ask:'Ask ChatGPT', auto:'Auto-fill', fill:'Fill form', complete:'Complete', details:'Show details in Chrome', focus:'Show in Chrome', review:'Review resume'};
-  const COMMAND_HINTS = {fail:'The application did not go through: move it to Failed and close its Chrome tabs', replaceResume:"Read the revised resume ChatGPT wrote after you asked for changes, review it, then replace the exported one", open:'Reopen or rearrange the job window, ChatGPT and its Resume Apply window', fullAuto:'Do every step by itself: read the JD, write and export the resume, then fill the application. It stops at the first step that needs you and never clicks Submit.', prepare:"Read the job description from the job page and send the resume prompt to this job's ChatGPT", confirmResume:'Export the resume ChatGPT wrote (PDF and DOCX)', scan:'Read the questions on the application page', ask:'Send the unanswered questions to ChatGPT', auto:'Fill the application page by page; it stops before Submit', fill:"Put ChatGPT's answers on this page of the form. Nothing is submitted.", complete:'You submitted the application: move it to Done and close its Chrome tabs'};
+  const COMMAND_HINTS = {fail:'The application did not go through: move it to Failed and close its Chrome tabs', replaceResume:"Read the revised resume ChatGPT wrote after you asked for changes, review it, then replace the exported one", open:'Reopen or rearrange the job window, ChatGPT and its Resume Apply window', fullAuto:'Do every step by itself: read the JD, write and export the resume, then fill the application. It stops at the first step that needs you, and clicks Submit only when Auto-click Submit is on.', prepare:"Read the job description from the job page and send the resume prompt to this job's ChatGPT", confirmResume:'Export the resume ChatGPT wrote (PDF and DOCX)', scan:'Read the questions on the application page', ask:'Send the unanswered questions to ChatGPT', auto:'Fill the application page by page; it stops before Submit unless Auto-click Submit is on', fill:"Put ChatGPT's answers on this page of the form. Nothing is submitted.", complete:'You submitted the application: move it to Done and close its Chrome tabs'};
   // Only the steps that make sense where the job is now. Nothing while it is working by
   // itself or waiting for you on the job page.
   function availableSteps(job) {
@@ -265,12 +265,14 @@
   }
   // Start over: back to To do at stage 1, its Chrome tabs closed and its progress cleared.
   async function startOver(job) {
-    if (!(await ask({title:'Start this application over?', subject:jobName(job), message:'This stops it, closes its Chrome tabs, clears its progress and history, and puts it back in To do.', confirmLabel:'Start over', tone:'danger'}))) return false;
+    const files = job.exported ? ' Its exported resume and JD folder is deleted too.' : '';
+    if (!(await ask({title:'Start this application over?', subject:jobName(job), message:`This stops it, closes its Chrome tabs, clears its progress and history, and puts it back in To do.${files}`, confirmLabel:'Start over', tone:'danger'}))) return false;
     const active = token;
     try {
-      await window.api.extensionReset({profileId:currentProfile.id, jobId:job.id});
+      const result = await window.api.extensionReset({profileId:currentProfile.id, jobId:job.id}) || {};
       if (selectedJobId === job.id) selectedJobId = null;
-      if (active === token) {$('extension-dispatch-status').textContent = `${jobName(job)} is back in To do.`;await refreshConnections();}
+      const note = result.folderError ? ` ${result.folderError}` : result.folderDeleted ? ' Its resume folder was deleted.' : '';
+      if (active === token) {$('extension-dispatch-status').textContent = `${jobName(job)} is back in To do.${note}`;await refreshConnections();}
       return true;
     } catch (error) {if (active === token) $('extension-dispatch-status').textContent = error.message;return false;}
   }
@@ -1179,6 +1181,13 @@
         $('extension-dispatch-status').textContent = on ? 'Full auto now stops so you can review each resume, and carries on after you confirm it.' : 'Full auto now exports each resume without stopping for review.';
       } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
     });
+    $('extension-auto-submit')?.addEventListener('change', async event => {
+      const on = event.target.checked;
+      try {
+        await saveSetting({autoSubmit:on});
+        $('extension-dispatch-status').textContent = on ? 'Auto-fill now clicks Submit itself once every page is filled with nothing left for you.' : 'Auto-fill now stops before Submit; you submit each application yourself.';
+      } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
+    });
     if (document.querySelectorAll && document.addEventListener) {
     document.querySelectorAll('[data-review-close]').forEach(node => node.addEventListener('click', closeReview));
     $('resume-review-confirm').addEventListener('click', () => reviewCommand('confirmResume'));
@@ -1259,6 +1268,8 @@
     saveSetting = onSetting || null;
     const review = $('extension-review-resume');
     if (review) {review.checked = profile.fullAutoReviewResume === true;review.disabled = !saveSetting;}
+    const autoSubmit = $('extension-auto-submit');
+    if (autoSubmit) {autoSubmit.checked = profile.autoSubmit === true;autoSubmit.disabled = !saveSetting;}
     $('extension-job-links').value = workflow.normalizeJobLinks(profile.extensionJobLinks).join('\n');
     $('extension-links-status').textContent = '';
     $('extension-save-links').disabled = false;

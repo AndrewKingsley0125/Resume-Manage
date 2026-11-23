@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, answersPrompt, parseAnswers, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, runProgress, jdSources, parseJdSource, plainJd} from './core.mjs';
+import {APP_URL, answersPrompt, parseAnswers, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -64,7 +64,14 @@ async function inlineIcon(url) {
 // When a job page finishes loading or changes its title or icon, tell the app.
 chrome.tabs.onUpdated.addListener(async (tabId, change) => {
   if (!change.title && !change.favIconUrl && change.status !== 'complete') return;
-  for (const [id, run] of Object.entries(await runs())) if (run.jobTabId === tabId) reportProgress(id, run);
+  for (const [id, run] of Object.entries(await runs())) if (run.jobTabId === tabId) {
+    reportProgress(id, run);
+    if (change.status === 'complete') {
+      // The page's tools, so a Submit you click on a page the extension never read is seen too.
+      chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['page-tools.js']}).catch(() => {});
+      if (run.submitWatch) watchSubmission(id).catch(() => {});
+    }
+  }
 });
 // Tab and window ids are only valid until Chrome quits: after a restart the same numbers
 // belong to other tabs, or to none. Every browser session gets its own mark, and ids saved
@@ -171,6 +178,77 @@ async function rememberSubmitted(message,sender) {
   const fields=run?.fields || [];
   if(!id || !Array.isArray(message.values) || fields.find(field=>field.frameId===frameId)?.scanId!==message.scanId)return;
   await rememberSite(await request(jobPath(id)),fields,message.values.map(item=>({id:`${frameId}:${item.id}`,value:item.value})));
+}
+// ---------- Submission tracking ----------
+// You clicked a final Submit yourself on the job page. For two minutes the tab is checked for a
+// confirmation ("Thank you for applying", "Application submitted") that was not on the page
+// before the click, through any page it moves to. Seen: the job is marked submitted, so it
+// moves to Done in Resume Manager, and its tabs close a little later, as Complete does.
+const SUBMIT_WATCH_MS = 120000, SUBMIT_CHECK_MS = 2000, SUBMIT_CLOSE_MS = 10000;
+const watchingSubmit = new Set();
+async function submitClicked(message,sender) {
+  const tabId=sender.tab?.id;
+  const [id,run]=Object.entries(await runs()).find(([,item])=>item.jobTabId===tabId) || [];
+  if(!id)return;
+  // A second Submit (the first one was refused) keeps what the page showed before the first.
+  const earlier=run.submitWatch && Date.now()-run.submitWatch.at<SUBMIT_WATCH_MS ? run.submitWatch.before || [] : [];
+  const before=[...new Set([...earlier,...(Array.isArray(message.before) ? message.before.map(String) : [])])];
+  await saveRun(id,{submitWatch:{at:Date.now(),before}});
+  watchSubmission(id).catch(()=>{});
+}
+// The confirmation messages the job tab shows now, in every frame; null when the tab is gone.
+async function pageConfirmations(tabId) {
+  try {await chrome.tabs.get(tabId);} catch (_) {return null;}
+  try {
+    // The page may have moved on since the click: the tools are put on the new page first.
+    await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['page-tools.js']});
+    const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:()=>{try {return globalThis.ResumeApplyPage.confirmations();} catch (_) {return [];}}});
+    return [...new Set(results.flatMap(item=>Array.isArray(item.result) ? item.result : []))];
+  } catch (_) {
+    // A page still loading, or a frame the extension cannot read: the top page alone.
+    return page(tabId,'confirmations').catch(()=>[]);
+  }
+}
+async function watchSubmission(id) {
+  if(watchingSubmit.has(id))return;
+  watchingSubmit.add(id);
+  try {
+    for(;;) {
+      const run=(await runs())[id],watch=run?.submitWatch;
+      if(!watch)return;
+      if(Date.now()-watch.at>SUBMIT_WATCH_MS){await saveRun(id,{submitWatch:null,...(watch.auto?{autoSummary:{text:'Needs you: Submit was clicked, but the site showed no confirmation. Check the page for errors, then submit it yourself.',needsYou:true}}:{})});if(watch.auto)chrome.runtime.sendMessage({event:'fill-progress',id,message:'Submit was clicked, but the site showed no confirmation within two minutes. Check the page for errors, then submit it yourself.'}).catch(()=>{});return;}
+      const shown=await pageConfirmations(run.jobTabId);
+      if(shown===null){await saveRun(id,{submitWatch:null});return;}
+      const fresh=shown.filter(item=>!(watch.before || []).includes(item));
+      if(fresh.length)return await markSubmitted(id,fresh[0]);
+      await new Promise(resolve=>setTimeout(resolve,SUBMIT_CHECK_MS));
+    }
+  } finally {watchingSubmit.delete(id);}
+}
+async function markSubmitted(id,shown) {
+  const run=(await runs())[id];
+  await saveRun(id,{submitWatch:null});
+  const job=await request(jobPath(id)).catch(()=>null);
+  if(!job || ['completed','unlinked'].includes(job.status))return;
+  if(run?.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
+  if(run?.responseMonitor)await saveRun(id,{responseMonitor:{...run.responseMonitor,status:'cancelled'}});
+  await request(jobPath(id) + '/complete',{confirmed:true,outcome:'submitted',reason:`the site confirmed it ("${shown}")`});
+  chrome.runtime.sendMessage({event:'fill-progress',id,message:`Submitted: the site confirmed it ("${shown}"). Moved to Done; this window closes in a few seconds.`}).catch(()=>{});
+  closeRunWindows(run,SUBMIT_CLOSE_MS);
+}
+// Closes a finished job's application tab, its ChatGPT tab and its Resume Apply window. Only
+// these, so other tabs sharing the window stay; an empty window closes by itself. Delayed,
+// since the request may come from that window, or so a confirmation page can be seen.
+function closeRunWindows(run,delay) {
+  if(!run)return;
+  const tabs=[run.jobTabId,run.chatTabId].filter(Number.isInteger);
+  setTimeout(()=>{
+    if(run.panelWindowId)chrome.windows.remove(run.panelWindowId).catch(()=>{});
+    if(tabs.length)closeJobTabs(tabs);
+  },delay);
+}
+async function resumeSubmitWatches() {
+  for(const [id,run] of Object.entries(await runs()))if(run.submitWatch)watchSubmission(id).catch(()=>{});
 }
 async function siteMemory(job,run) {
   const books=(await siteBooks())[job.profileId] || {},basis=profileBasis(job.profile);
@@ -521,7 +599,8 @@ async function uploadResumeField(id,run,field) {
   await page(run.jobTabId,'settled').catch(()=>{});
 }
 // One click: read the form, upload the resume, get answers, fill, and repeat for
-// any questions the answers reveal. Next, Submit and consent stay with the user.
+// any questions the answers reveal, then Next. Submit stays with the user unless
+// "Auto-click Submit" is on (see lastPage).
 async function startAutoFill(id,run) {
   await saveRun(id,{autoSummary:null,autopilot:{active:true,round:0,filled:0,failed:[],attempted:[],note:'',page:1,pageFailures:0,previousPage:null,waiting:null}});
   return autoFillPage(id);
@@ -657,18 +736,31 @@ async function advanceOrFinish(id) {
   const counts=new Map();for(const field of fields)counts.set(field.frameId,(counts.get(field.frameId) || 0)+1);
   const frameId=[...counts].sort((a,b)=>b[1]-a[1])[0][0];
   const moved=await page(run.jobTabId,'clickNext',[],frameId).catch(()=>null);
-  if(!moved)return finishAutoFill(id);
+  if(!moved)return lastPage(id,run,frameId);
   await saveRun(id,{autopilot:{...autopilot,round:0,attempted:[],page:autopilot.page+1,pageFailures:autopilot.failed.length,previousPage:pageSignature(fields)}});
   await new Promise(resolve=>setTimeout(resolve,400));
   await waitComplete(run.jobTabId);
   await page(run.jobTabId,'settled').catch(()=>{});
   return autoFillPage(id);
 }
-async function finishAutoFill(id,{closing='This is the last page Auto-fill can reach. Check the form, then click Submit yourself.'}={}) {
+// The last page, complete. "Auto-click Submit" on (Resume Manager, Auto apply page): Submit is
+// clicked and the tab watched for the site's confirmation, which moves the job to Done.
+// Off, or no Submit button found: it stops here for you to submit.
+async function lastPage(id,run,frameId) {
+  const job=await request(jobPath(id)).catch(()=>null);
+  if(!job?.autoSubmit)return finishAutoFill(id);
+  const clicked=await page(run.jobTabId,'clickSubmit',[],frameId).catch(()=>null);
+  if(!clicked)return finishAutoFill(id,{closing:'Auto-click Submit is on, but no Submit button was found. Check the form, then submit it yourself.'});
+  const before=Array.isArray(clicked.before)?clicked.before.map(String):[];
+  await saveRun(id,{submitWatch:{at:Date.now(),before,auto:true}});
+  watchSubmission(id).catch(()=>{});
+  return finishAutoFill(id,{submitted:clicked.clicked,closing:`Clicked "${clicked.clicked}". Waiting for the site to confirm; the job moves to Done when it does. If the page shows errors instead, fix them and submit yourself.`});
+}
+async function finishAutoFill(id,{submitted=null,closing='This is the last page Auto-fill can reach. Check the form, then click Submit yourself.'}={}) {
   const run=await getRun(id),autopilot=run.autopilot || {filled:0,failed:[],note:''};
   const recalled=currentAnswers(run);
   const blank=answerableQuestions(run.fields || []).filter(field=>!field.manualOnly && !answeredByYou(field) && (recalled.answers.find(item=>item.id===field.id)?.answer ?? '')==='').map(field=>field.label);
-  const manual=(run.fields || []).filter(field=>field.manualOnly).map(field=>field.label);
+  const manual=(run.fields || []).filter(field=>field.manualOnly).map(field=>field.noQuestionText?`${field.label} (its question text could not be read)`:field.label);
   const parts=[`Auto-fill finished: ${autopilot.filled} field${autopilot.filled===1?'':'s'} filled.`];
   if(autopilot.note)parts.push(autopilot.note);
   if(autopilot.failed.length)parts.push(`Needs attention: ${autopilot.failed.map(item=>`${item.label || 'Unknown field'} (${item.error})`).join('; ')}.`);
@@ -677,7 +769,7 @@ async function finishAutoFill(id,{closing='This is the last page Auto-fill can r
   parts.push(closing);
   // Kept so the app shows how Auto-fill ended until the next run.
   const needsYou=!!autopilot.note || autopilot.failed.length>0 || blank.length>0 || manual.length>0;
-  await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):'Form filled. Check it, then submit it yourself.',needsYou}});
+  await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Waiting for the site to confirm.`:'Form filled. Check it, then submit it yourself.',needsYou}});
   return {message:parts.join(' '),done:true};
 }
 // Carries on with Auto-fill once the user is past a CAPTCHA, sign-in or code, even when no
@@ -698,7 +790,8 @@ async function resumeWaitingAutoFill() {
 // ---------- Full auto: the whole application from one click ----------
 // Opens the pages, reads the JD, has ChatGPT write the resume, exports it, then Auto-fills the
 // application page by page. The first blocker stops it and hands that step back to you, with the
-// reason, in the Resume Apply window and the app. It never clicks Submit.
+// reason, in the Resume Apply window and the app. It clicks Submit only when "Auto-click
+// Submit" is on.
 const FULL_AUTO_MIN_JD = 200;
 // Full auto reads the JD as soon as the job page has loaded, but many sites draw the
 // description by script a few seconds later. Detect JD, clicked by hand, reads it after
@@ -710,13 +803,16 @@ async function fullAutoPosting(id, {tries = FULL_AUTO_JD_TRIES, waitMs = FULL_AU
     if (attempt) await new Promise(resolve => setTimeout(resolve, waitMs));
     if (!(await getRun(id)).fullAuto?.active) break;
     try {
-      const {job} = await command({action:'extract',id});
+      const {job, message} = await command({action:'extract',id});
       lastError = null;
+      // The page is the application form and its posting was not found: reading it again
+      // will not turn it into a JD.
+      if (job?.applicationForm && !best) throw Object.assign(new Error(message), {final:true});
       if (String(job?.description || '').trim().length > String(best?.description || '').trim().length) best = job;
       if (String(best?.description || '').trim().length >= FULL_AUTO_MIN_JD) return best;
     } catch (error) {
       // Site access is a real blocker; a page still loading is worth another try.
-      if (/Grant access/.test(error.message || '')) throw error;
+      if (error.final || /Grant access/.test(error.message || '')) throw error;
       lastError = error;
     }
   }
@@ -759,15 +855,15 @@ async function fullAutoContinue(id) {
         return stopped || fullAutoContinue(id);
       }
       if (run.responseMonitor?.kind === 'resume' && run.responseMonitor.status === 'waiting') return {message:'Waiting for ChatGPT to write the resume. Full auto carries on when it finishes.'};
-      // A JD you already reviewed is kept; otherwise it is read from the page.
-      let posting = job.jd ? {company:job.company || '', title:job.title || '', description:job.jd} : await fullAutoPosting(id);
+      // A JD you already reviewed is kept; otherwise it is read from the page. A saved JD too
+      // short to use (an earlier read before the page finished) is read again, as Detect JD
+      // & write resume does, rather than stopping Full auto on it every time.
+      const saved = String(job.jd || '').trim().length >= FULL_AUTO_MIN_JD ? {title:job.title || '', description:job.jd} : null;
+      let posting = saved || await fullAutoPosting(id);
       const description = String(posting?.description || '').trim();
       if (description.length < FULL_AUTO_MIN_JD) return stopFullAuto(id,stage,description ? 'The job description read from the page looks incomplete.' : 'No job description was found on the page.');
-      // The resume and its folder are named after the company: ask for it rather than guess.
-      const company = String(posting.company || '').trim() || job.company || '';
-      if (!company) return stopFullAuto(id,stage,'The hiring company is not named in the job description. Enter it on the job in Resume Manager (click its company), then click Full auto again.');
-      posting = {...posting, company};
-      await command({action:'sendResume',id,job:{company:String(posting.company || '').trim(),title:String(posting.title || '').trim(),description}});
+      // No company is needed here: ChatGPT names it in the resume JSON, or it stays blank.
+      await command({action:'sendResume',id,job:{company:'',title:String(posting.title || '').trim(),description}});
       const receipt = (await getRun(id)).resumeReceipt || {};
       return {message:receipt.manualSend || receipt.sendUnconfirmed
         ? 'Resume prompt inserted in ChatGPT, but sending was not confirmed. Press Send there if it has not gone; Full auto carries on when the reply finishes.'
@@ -898,8 +994,9 @@ chrome.windows.onRemoved.addListener(async windowId => {
 });
 // The job description from the posting behind an application-form link, trying each
 // known source in turn (the site's public posting data, then the posting page itself).
-async function postingDescription(link, {renderIn = null} = {}) {
-  for (const source of jdSources(link)) {
+// `sources` replaces the link's own when given (see postingFallbacks).
+async function postingDescription(link, {renderIn = null, sources = jdSources(link)} = {}) {
+  for (const source of sources) {
     try {
       const res = await fetch(source.url, {headers:{Accept:source.kind === 'page' ? 'text/html' : 'application/json'}, credentials:'omit', signal:AbortSignal.timeout(15000)});
       if (!res.ok) continue;
@@ -909,7 +1006,7 @@ async function postingDescription(link, {renderIn = null} = {}) {
   }
   // A posting page built by script (ClearCompany) has no text to fetch: open it in a
   // background tab of the job's window, read it once it has rendered, and close it.
-  if (renderIn != null) for (const source of jdSources(link).filter(item => item.kind === 'page')) {
+  if (renderIn != null) for (const source of sources.filter(item => item.kind === 'page')) {
     const posting = await renderedPosting(source.url, renderIn).catch(() => null);
     if (posting) return {...posting, url:source.url};
   }
@@ -950,7 +1047,9 @@ async function renderedPosting(url, windowId) {
       if (String(found?.description || '').trim().length >= 200) break;
       await new Promise(resolve => setTimeout(resolve,1500));
     }
-    const description = String(found?.description || '').trim();
+    // A page that turns out to be an application form too is no posting.
+    const description = trimApplicationForm(String(found?.description || '').trim());
+    if (found?.found === 'page' && looksLikeApplicationForm(description)) return null;
     return description.length >= 200 ? {title:found.title || '', company:found.company || '', description} : null;
   } finally {await chrome.tabs.remove(tab.id).catch(() => {});}
 }
@@ -1115,7 +1214,7 @@ function startWatcher() {
   })();
 }
 
-async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=true}={}) {
+async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=2}={}) {
   const run = await getRun(id);await requireReady(run);
   // The form may hold the user's own corrections: keep them before reading it again.
   await harvestAnswers(id,run).catch(()=>{});
@@ -1127,12 +1226,15 @@ async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=true}={})
     results = [{frameId:0,result:await page(run.jobTabId,'scan')}];
     warning = ' Some embedded frames could not be accessed; complete those fields manually or open the form directly.';
   }
-  const fields = results.flatMap(result => (result.result && result.result.fields || []).map(field => ({...field,localId:field.id,id:`${result.frameId}:${field.id}`,frameId:result.frameId,pageUrl:result.result.url,site:result.result.site})));
+  const fields = results.flatMap(result => (result.result && result.result.fields || []).map(field => ({...field,localId:field.id,id:`${result.frameId}:${field.id}`,frameId:result.frameId,pageUrl:result.result.url,site:result.result.site})))
+    // A question whose text could not be read reaches neither ChatGPT nor the saved answers: you answer it on the page.
+    .map(field=>field.type!=='file' && missingQuestionText(field)?{...field,manualOnly:true,noQuestionText:true}:field);
   // Still on the posting (no form yet, and none read before): open the application behind its
   // Apply button or tab, then read that. Never after a form was read, so a confirmation page's
   // "Apply" links to other jobs are left alone.
-  if(openForm && !(run.fields || []).length && fields.length<2 && !fields.some(field=>field.type==='file') && await openApplicationForm(id,run))
-    return scanQuestions(id,{fillOutcomes,auto,openForm:false});
+  // Up to two clicks: Workday's Apply opens a dialog whose Autofill with Resume opens the form.
+  if(openForm>0 && !(run.fields || []).length && fields.length<2 && !fields.some(field=>field.type==='file') && await openApplicationForm(id,run))
+    return scanQuestions(id,{fillOutcomes,auto,openForm:openForm-1});
   if(run.responseMonitor?.kind==='answers')await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
   // Same page rescanned: keep what was already asked and answered for each question.
   const carried=carryPageState(run,fields);
@@ -1202,16 +1304,7 @@ async function command(message) {
     if(previous?.chatTabId)await chat(previous.chatTabId,'stopResponseWatch').catch(()=>{});
     if(previous?.responseMonitor)await saveRun(id,{responseMonitor:{...previous.responseMonitor,status:'cancelled'}});
     await request(jobPath(id) + '/complete',{confirmed:true,...(['submitted','failed'].includes(message.outcome) ? {outcome:message.outcome} : {})});
-    // Its tabs are done with: close the job's application tab, its ChatGPT tab and its
-    // Resume Apply window. Only these, so other tabs sharing the window stay; an empty
-    // window closes by itself. Done last, since the request may come from that window.
-    if (previous) {
-      const tabs = [previous.jobTabId, previous.chatTabId].filter(Number.isInteger);
-      setTimeout(() => {
-        if (previous.panelWindowId) chrome.windows.remove(previous.panelWindowId).catch(() => {});
-        if (tabs.length) closeJobTabs(tabs);
-      }, 300);
-    }
+    closeRunWindows(previous,300);
     return {message:"Application marked ended in Resume Manager. Its tabs are closed."};
   }
   if (action === 'fullAuto') return startFullAuto(id);
@@ -1222,15 +1315,31 @@ async function command(message) {
   if (run.fullAutoBlocker && !['pollAnswers','autoResume'].includes(action)) await saveRun(id,{fullAutoBlocker:null});
   if (action === 'extract') {
     await requireReady(run);
-    const found = await pageJob(run.jobTabId);
-    // An application-form link: read the job's description from its posting instead.
+    const found = await pageJob(run.jobTabId) || {};
     const jobTab = await chrome.tabs.get(run.jobTabId);
-    const thin = String(found?.description || '').trim().length < 200;
-    const posting = await postingDescription(jobTab.url || found.url, {renderIn:thin ? jobTab.windowId : null}).catch(() => null);
-    // The JD is sent as plain text: no HTML tags.
-    if (!posting) return {job:found ? {...found, description:plainJd(found.description)} : found};
-    return {job:{...found, title:posting.title || found.title, company:posting.company || found.company, description:plainJd(posting.description), descriptionSource:posting.url},
+    const tabUrl = jobTab.url || found.url || '';
+    // Text guessed from the page loses the application form that follows the JD. Text that is
+    // only the form (application questions) is no JD at all.
+    let pageText = plainJd(found.description || '');
+    if (found.found === 'page') pageText = trimApplicationForm(pageText);
+    const formText = looksLikeApplicationForm(pageText);
+    const usable = !formText && pageText.trim().length >= 200;
+    // The page is the application form: the posting is read from elsewhere, without leaving
+    // the form. First the posting behind this link and behind the link Resume Manager opened
+    // (the site may have moved on from it), then posting links on the page itself.
+    const onForm = formText || !usable || found.found === 'page' && (found.fields || 0) >= 3;
+    const opened = await request(jobPath(id)).then(job => job.url || '').catch(() => '');
+    const sources = onForm ? postingFallbacks({tabUrl, openedUrl:opened, links:found.postingLinks || []}) : jdSources(tabUrl);
+    const posting = sources.length ? await postingDescription(tabUrl, {sources, renderIn:usable ? null : jobTab.windowId}).catch(() => null) : null;
+    // The JD is sent as plain text: no HTML tags. The hiring company is not read from the job
+    // site: it comes only from ChatGPT's resume JSON, and stays blank when ChatGPT names none.
+    const base = {...found, fields:undefined, postingLinks:undefined, company:''};
+    if (posting) return {job:{...base, title:posting.title || found.title, description:plainJd(posting.description), descriptionSource:posting.url},
       message:'This page is the application form, so the job description was read from the job posting. Check it before sending.'};
+    // Application questions are never handed on as the JD.
+    if (formText) return {job:{...base, description:'', applicationForm:true},
+      message:'This page is the application form, not the job description, and the job posting could not be found from its link. Open the job posting page and click Detect JD again, or paste the description here.'};
+    return {job:{...base, description:pageText}};
   }
   if (action === 'sendResume') {
     const job = await request(jobPath(id) + '/jd', message.job);
@@ -1239,7 +1348,7 @@ async function command(message) {
   }
   if (action === 'readResume' || action === 'confirmResume') {
     const detail = await request(jobPath(id));
-    let response,sourceUrl=run.pendingResumeUrl || null;
+    let response;
     if(action==='confirmResume') {
       if(message.confirmed!==true || !run.pendingResumeResponse)throw new Error('Read and review the response first.');
       // You may edit the JSON while reviewing it: part of it or all of it. What you confirm is
@@ -1259,7 +1368,7 @@ async function command(message) {
     } else if(message.response) response=resumeResponse(message.response);
     else {
       const result=await readResumeJson(run,detail.resumePrompt);
-      response=resumeResponse(result.response);sourceUrl=result.url;
+      response=resumeResponse(result.response);
       // A revised resume replaces the exported one: always shown for review first.
       if(detail.files) {
         await saveRun(id,{pendingResumeResponse:response,pendingResumeUrl:result.url});
@@ -1270,13 +1379,8 @@ async function command(message) {
         return {needsResumeConfirmation:true,responsePreview:response,message:'The response is ready, but automatic request matching was unavailable. Review the resume below and confirm it belongs to this job before exporting.'};
       }
     }
-    // No company on the job or in the resume: shown for review, where you are asked for it.
-    let named='';try{named=String(JSON.parse(response).company || '').trim();}catch(_){}
+    // A resume whose JSON names no hiring company is exported as it is, with the company blank.
     const company=action==='confirmResume' && typeof message.company==='string' ? message.company.trim().slice(0,250) : '';
-    if(action!=='confirmResume' && !String(detail.company || '').trim() && !named) {
-      await saveRun(id,{pendingResumeResponse:response,pendingResumeUrl:sourceUrl});
-      return {needsResumeConfirmation:true,responsePreview:response,message:'Neither the job nor the resume names the hiring company. Enter it below, then export.'};
-    }
     const job=await request(jobPath(id)+'/resume',{response,...(detail.files?{replace:true}:{}),...(company?{company}:{})});
     // Full auto stopped only so you could review this resume: it carries on with the application.
     if(action==='confirmResume' && run.fullAutoBlocker?.stage==='resume' && run.fullAutoBlocker.review && !detail.files) {
@@ -1364,6 +1468,7 @@ async function command(message) {
 }
 chrome.runtime.onMessage.addListener((message,sender,respond) => {
   if(message.event==='page-submitting'){rememberSubmitted(message,sender).catch(()=>{});return false;}
+  if(message.event==='submit-clicked'){submitClicked(message,sender).catch(()=>{});return false;}
   // A background ChatGPT tab asks to be checked again soon: its own timers run late there.
   if(message.event==='chat-check-later') {
     if(sender.tab?.id && sender.url?.startsWith('https://chatgpt.com/'))setTimeout(()=>quietChat(sender.tab.id,'checkResponse').catch(()=>{}),Math.min(5000,Math.max(200,Number(message.delay) || 1500)));
@@ -1387,7 +1492,7 @@ chrome.action.onClicked.addListener(tab => {
   startWatcher();
 });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === 'heartbeat') {resumeResponseMonitors();resumeWaitingAutoFill().catch(() => {});startWatcher();request('/v1/state').then(openNewAssignments).catch(() => {});}
+  if (alarm.name === 'heartbeat') {resumeResponseMonitors();resumeSubmitWatches().catch(() => {});resumeWaitingAutoFill().catch(() => {});startWatcher();request('/v1/state').then(openNewAssignments).catch(() => {});}
 });
 chrome.runtime.onStartup.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});
 chrome.runtime.onInstalled.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});

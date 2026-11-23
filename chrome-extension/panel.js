@@ -124,6 +124,7 @@ function preview() {
       upload.addEventListener('click',()=>perform(async()=>{const result=await call('uploadResume',{fieldId:field.id});await loadDetail();return result;}));
       row.append(upload);
     }else if(onSite) {
+      if(field.noQuestionText)note('The question text on this page could not be read, so ChatGPT was not asked. Answer it on the page.');
       if(hasValue(answer))note(`Suggested: ${[].concat(answer).join(', ')}`);
     }else {
       if(field.optionsStatus==='unavailable')note('Choices could not be read.');

@@ -244,6 +244,8 @@
       extensionJobLinks: window.App.ProfileWorkflow.normalizeJobLinks(p.extensionJobLinks),
       // Full auto stops for you to review the resume before exporting it (off: fully automatic).
       fullAutoReviewResume: p.fullAutoReviewResume === true,
+      // Auto-fill clicks the final Submit itself (off: it stops there for you to submit).
+      autoSubmit: p.autoSubmit === true,
       // Resume prompt source: built from the profile, or the profile's own custom prompt.
       resumePromptMode: p.resumePromptMode === 'custom' ? 'custom' : 'profile',
       customResumePrompt: typeof p.customResumePrompt === 'string' ? p.customResumePrompt : '',

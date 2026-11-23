@@ -81,7 +81,7 @@ Build a coherent engineering narrative showing what the team developed, what the
 
 ### A. Role Overview — Team, Project, Ownership, and Accomplishment
 
-Write exactly two connected sentences (45–65 words) for each employer. The first sentence must identify the **specific engineering team**, **named project**, and clearly explain what the project does, who uses it, and its purpose. The second sentence must describe the candidate's **specific technical ownership and primary accomplishment**, including at least one meaningful quantitative metric demonstrating engineering scale, delivered capability, or measurable impact. Use concrete technologies and engineering responsibilities appropriate to the role and seniority. Avoid vague project descriptions, generic achievements, and repeating contribution bullets. Every overview must clearly communicate **team, project, functionality, ownership, and quantified accomplishment**.
+Write exactly two connected sentences (45–65 words) for each employer. Begin each overview directly with the **specific engineering team** and **named project**. Omit employment dates, date ranges, tenure phrases, location, work arrangement (remote, hybrid, or onsite), and employment type (full-time, part-time, or contract) from the overview. The first sentence must clearly explain what the project does, who uses it, and its purpose. The second sentence must describe the candidate's **specific technical ownership and primary accomplishment**, including exactly one meaningful quantitative metric demonstrating engineering scale, delivered capability, or measurable impact. Use concrete technologies and engineering responsibilities appropriate to the role and seniority. Avoid vague project descriptions, generic achievements, and repeating contribution bullets. Every overview must clearly communicate **team, project, functionality, ownership, and quantified accomplishment**.
 
 ### B. Engineering Contribution Bullets
 
@@ -109,7 +109,7 @@ Show increasing technical ownership and seniority across the career. Avoid gener
 
 ### C. Engineering Metrics and Quantification
 
-Include meaningful quantitative metrics in **every employer overview and at least 80% of contribution bullets**, aiming for 5–6 quantified bullets in recent senior-level roles and 2–3 in earlier roles. Automatically select diverse metrics appropriate to each project's technical responsibilities, including services, APIs, integrations, transactions, requests, data volumes, models, GPUs, infrastructure scale, users, adoption, reliability, performance, cost, and business impact. Prioritize concrete engineering scale, architectural complexity, technical ownership, and measurable accomplishments rather than relying mainly on percentages or time savings. Integrate one or two complementary metrics naturally into quantified bullets, connecting them to implementation and results. Where actual measurements are unavailable, use realistic, seniority-appropriate illustrative estimates grounded in the employer and project context, and identify them as estimates rather than verified achievements. During final review, count quantified overviews and bullets, and revise any role that fails these coverage requirements.
+Use **exactly one numerical engineering or accomplishment metric per employer overview**. Use these metrics only in overviews. Describe results in the summary and contribution bullets in qualitative terms. Automatically select diverse metrics appropriate to each project's technical responsibilities, including services, APIs, integrations, transactions, requests, data volumes, models, GPUs, infrastructure scale, users, adoption, reliability, performance, cost, and business impact. Prioritize concrete engineering scale, architectural complexity, technical ownership, and measurable accomplishments rather than relying mainly on percentages or time savings. Where actual measurements are unavailable, use realistic, seniority-appropriate illustrative estimates grounded in the employer and project context, and identify them as estimates rather than verified achievements. During final review, count quantified overviews and bullets, and revise any role that fails these coverage requirements.
 
 ### D. Technologies Per Role
 
@@ -139,12 +139,12 @@ Highlight the phrases that show what the candidate solved, how it was solved, an
 
 Apply these mandatory highlighting rules:
 
-- Bold every meaningful engineering metric wherever it occurs in these fields, including the number, unit, and necessary qualifier as one complete phrase, such as `**20 million requests per day**`, `**99.99% availability**`, or `**an estimated 30% reduction**`. Preserve estimate labels. Do not bold employment dates or years of experience merely because they contain numbers.
+- Bold every meaningful engineering metric in each employer overview, including the number, unit, and necessary qualifier as one complete phrase, such as `**20 million requests per day**`, `**99.99% availability**`, or `**an estimated 30% reduction**`. Preserve estimate labels. Do not bold employment dates or years of experience merely because they contain numbers.
 - Highlight specific architecture and system-design phrases, such as `**fault-tolerant distributed systems**` or `**event-driven architecture**`.
 - Highlight advanced engineering techniques and demonstrated technical skills, such as `**idempotent event processing**`, `**concurrency control**`, or `**transaction isolation tuning**`.
 - Highlight concrete technical challenges and solutions, such as `**resolving database lock contention**`, `**preventing data loss during failover**`, or `**zero-downtime migration**`.
 - Highlight specific ownership and leadership phrases, such as `**end-to-end platform ownership**` or `**cross-team architecture decisions**`. Do not highlight generic claims such as “strong leadership” or “excellent problem-solving.”
-- In the summary, select 2–4 substantive phrases from the categories above. In every employer overview, highlight at least one substantive technical or ownership phrase in addition to team/project names and metrics. In every contribution bullet, highlight 1–2 substantive phrases identifying its strongest technique, architectural decision, challenge, solution, or ownership contribution, in addition to any metrics. Select only phrases supported by the sentence; do not invent content to satisfy highlighting coverage.
+- In the summary, select 2–4 substantive phrases from the categories above. In every employer overview, highlight at least one substantive technical or ownership phrase in addition to team/project names and metrics. In every contribution bullet, highlight 1–2 substantive phrases identifying its strongest technique, architectural decision, challenge, solution, or ownership contribution. Select only phrases supported by the sentence; do not invent content to satisfy highlighting coverage.
 - Bold each team name and project name on its first occurrence in the employer's overview.
 - Technology names may be highlighted when essential to the accomplishment, preferably within a meaningful phrase such as `**Kafka partition rebalancing**`. Bolding a standalone language, framework, database, or cloud provider does not satisfy the substantive-phrase requirement and must not dominate the emphasis.
 - Keep spans short and specific, usually 2–6 words for technical and ownership phrases; complete metric phrases and proper names may be longer. Do not bold entire sentences, generic action verbs, unrelated terms, or most of a sentence. Avoid repeating the same highlighted phrase within a role when a different substantive contribution is available. A relevant technique may still be highlighted in another bullet when it is central to that bullet's distinct contribution.
@@ -189,7 +189,7 @@ Revise gaps and recalculate the score.
 
 Review engineering plausibility, employer context, architectural complexity, implementation detail, technology consistency, and ownership boundaries.
 
-**Count quantified overviews and contribution bullets.** Ensure every overview contains a meaningful metric and at least 80% of bullets contain appropriate quantitative evidence. Check that metrics cover diverse dimensions of engineering scale and are not dominated by percentages or time savings.
+**Count quantified overviews and contribution bullets.** Ensure each employer overview contains exactly one meaningful numerical metric and that numerical accomplishment metrics appear nowhere else in the resume. Check that metrics cover diverse dimensions of engineering scale and are not dominated by percentages or time savings.
 
 Correct inconsistencies and recalculate the score.
 
@@ -245,8 +245,8 @@ For eligible positions, return exactly these top-level fields:
       "title": "JD-aligned functional role title",
       "overview": "First sentence identifies the **Team Name**, **Project Name**, and actual project functionality. Second sentence explains specific technical ownership and a **quantified accomplishment**.",
       "sentences": [
-        "Technically detailed accomplishment with concrete implementation and **measurable engineering scale**.",
-        "Distinct engineering contribution with specific ownership, technologies, and **quantified impact**."
+        "Technically detailed accomplishment with concrete implementation and **operational outcome**.",
+        "Distinct engineering contribution with specific ownership, technologies, and **qualitative impact**."
       ],
       "technologies": [
         "Python",

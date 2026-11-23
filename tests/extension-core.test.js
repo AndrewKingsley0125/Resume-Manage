@@ -60,11 +60,12 @@ test('GPT receives all answerable questions including saved facts and manual dro
     {id:'consent',label:'I agree to receive updates',type:'checkbox',manualOnly:true},
     {id:'customConsent',label:'I agree to terms',type:'unsupported',manualOnly:true}
   ];
-  assert.deepEqual(answerableQuestions(fields).map(field=>field.id),['name','country','sponsor','race','why']);
+  // Agreements are answered now; a box the scanner itself marked as yours (manualOnly) still is.
+  assert.deepEqual(answerableQuestions(fields).map(field=>field.id),['name','country','sponsor','race','why','customConsent']);
   const prompt=answersPrompt({profile:{firstName:'Test',applicationDetails:{country:'United States',sponsorshipNow:'No'}}},fields);
   const data=JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n')+2));
   const question=label=>data.questions.find(field=>field.label===label);
-  assert.deepEqual(data.questions.map(field=>field.id),['q1','q2','q3','q4','q5']);
+  assert.deepEqual(data.questions.map(field=>field.id),['q1','q2','q3','q4','q5','q6']);
   assert.equal(question('Country').manualEntry,true);
   assert.equal(question('Asian').answerFormat,'multiple');
   assert.equal(question('Need sponsorship?').answerFormat,'single');
@@ -185,8 +186,9 @@ test('remembered answers are not reused when they could be wrong',async()=>{
   const changed=recallAnswers([field('s','State',['TX'],'select')],book);
   assert.equal(changed.answers[0].answer,null);
   assert.deepEqual(changed.unasked,['s']);
+  // An agreement is answered like any other question, so it is remembered for the job.
   const consent=field('c','I agree to the terms',[],'text');
-  assert.deepEqual(rememberAnswers({},[consent],[{id:'c',answer:'Yes'}]),{});
+  assert.equal(rememberAnswers({},[consent],[{id:'c',answer:'Yes'}])['text|i agree to the terms'].answer,'Yes');
 });
 
 test('long dropdowns reach ChatGPT as plain text without their options',async()=>{
@@ -405,4 +407,108 @@ test('answers that are ready but not yet on the form offer Fill form in the app'
   assert.equal(runProgress({...run,responseMonitor:{kind:'answers',status:'waiting'}}).key,'chatgpt-working');
   assert.equal(runProgress({...run,autopilot:{active:true,page:1}}).key,'auto-filling');
   assert.equal(runProgress({answers:[{id:'a',answer:null}],answersAt:2}).key,'');
+});
+test('a question whose text could not be read is never sent to ChatGPT', async () => {
+  const {missingQuestionText,answerableQuestions,answersPrompt} = await core;
+  const field=(label,name='')=>({id:label,label,name,type:'radio',options:['Yes','No']});
+  // Internal names and fallbacks the scanner uses when the page shows no question text.
+  for(const [label,name] of [['questions-103555-field','questions-103555-field'],['questions-103555-field',''],['field_12',''],['input-3-answer',''],['q12','q12'],['0c94bcd4-a67d-4dbb-acbe-db8460aefb51',''],['Unlabelled field','']])
+    assert.equal(missingQuestionText(field(label,name)),true,label);
+  // Real questions, including short ones and ones that share their control's name.
+  for(const [label,name] of [['Are you at least 18 years of age?','questions-103555-field'],['Email','email'],['E-mail','e-mail'],['LinkedIn','linkedin'],['W-2',''],['first_name','first_name'],['Phone','phone1'],['401(k) participation',''],['Years of experience (0-30)','']])
+    assert.equal(missingQuestionText(field(label,name)),false,label);
+  const fields=[field('questions-103555-field','questions-103555-field'),field('Are you at least 18 years of age?','questions-103554-field')];
+  assert.deepEqual(answerableQuestions(fields).map(item=>item.label),['Are you at least 18 years of age?']);
+  const prompt=answersPrompt({profile:{applicationDetails:{}}},fields);
+  assert.ok(!prompt.includes('questions-103555-field'));
+  assert.ok(prompt.includes('Are you at least 18 years of age?'));
+});
+
+test('agreements are agreed to, and initials, signatures and the signing date come from the profile', async () => {
+  const {agreementAnswer,isAgreement,profileAnswers}=await core;
+  const profile={firstName:'Derek',lastName:'Yu'},now=new Date(2026,10,22);
+  const f=(label,type,options=[])=>({id:label,label,type,options});
+  // Ticked or agreed.
+  assert.deepEqual(agreementAnswer(f('I agree to the Terms and Conditions','checkbox',['I agree to the Terms and Conditions']),profile,now),['I agree to the Terms and Conditions']);
+  assert.equal(agreementAnswer(f('Do you consent to receive text messages?','radio',['I do not consent','I consent']),profile,now),'I consent');
+  assert.equal(agreementAnswer(f('Please acknowledge the privacy notice','select',['Select...','No','Yes']),profile,now),'Yes');
+  assert.equal(agreementAnswer(f('I hereby certify that the information provided is true','radio',['I certify','I do not certify']),profile,now),'I certify');
+  // Typed answers.
+  assert.equal(agreementAnswer(f('Please type your initials to acknowledge','text'),profile,now),'DY');
+  assert.equal(agreementAnswer(f('Electronic Signature','text'),profile,now),'Derek Yu');
+  assert.equal(agreementAnswer(f("Today's Date",'text'),profile,now),'11/22/2026');
+  assert.equal(agreementAnswer(f('Date Signed','date'),profile,now),'2026-11-22');
+  // Facts that only mention such a word are not agreements: ChatGPT answers them from the profile.
+  for(const label of ['Are you legally authorized to work in the United States?','Are you bound by a non-compete agreement?','Do you have any certifications?','Will you require sponsorship?'])
+    assert.equal(isAgreement(f(label,'radio',['Yes','No'])),false,label);
+  // No yes option: left to ChatGPT under the same rule.
+  assert.equal(agreementAnswer(f('Do you consent to a background check?','radio',['Option A','Option B']),profile,now),null);
+  // profileAnswers carries them.
+  const fields=[f('I acknowledge the EEO statement','checkbox',['I acknowledge the EEO statement']),f('Initials','text')];
+  assert.deepEqual(profileAnswers(fields,profile).answers.map(item=>item.answer),[['I acknowledge the EEO statement'],'DY']);
+});
+
+test('a pay answer is the figure alone, with nothing about negotiation, bonus or benefits', async () => {
+  const {payOnly,mergeGeneratedAnswers,answersPrompt}=await core;
+  const pay=(label,type='text')=>({id:label,label,type,options:[]});
+  const cases=[
+    ['$150,000, but I am open to negotiation','$150,000'],
+    ['$150,000 base plus bonus and equity','$150,000'],
+    ['Around 150k base, flexible depending on the total package','$150,000'],
+    ['$140,000 - $160,000 depending on experience','$140,000 - $160,000'],
+    ['$140,000 to $160,000 plus benefits','$140,000 - $160,000'],
+    ['$75/hour, negotiable','$75/hour'],
+    ['$75 per hour DOE','$75 per hour'],
+    ['$150,000','$150,000'],
+  ];
+  for(const [said,want] of cases)assert.equal(payOnly(pay('What are your salary expectations?'),said),want,said);
+  assert.equal(payOnly(pay('Desired salary','number'),'$150,000 negotiable'),'150000');
+  assert.equal(payOnly(pay('Expected Compensation','number'),'150k plus bonus'),'150000');
+  assert.equal(payOnly(pay('Compensation'),'$150,000 plus a signing bonus'),'$150,000');
+  assert.equal(payOnly(pay('Target compensation'),'$150k total'),'$150,000');
+  // Other questions are untouched, numbers in them included.
+  assert.equal(payOnly(pay('Years of experience'),'10 years, open to more'),'10 years, open to more');
+  assert.equal(payOnly(pay('Why do you want this job?'),'I led a $2M migration, plus more.'),'I led a $2M migration, plus more.');
+  // Applied to what ChatGPT returns.
+  const fields=[pay('What are your compensation expectations?','textarea')];
+  assert.deepEqual(mergeGeneratedAnswers(fields,[{id:fields[0].id,answer:'$150,000 base. I am also open to discussing bonus and equity.'}]),[{id:fields[0].id,answer:'$150,000'}]);
+  assert.match(answersPrompt({jd:'',profile:{applicationDetails:{}}},fields),/the figure alone/);
+});
+
+test('application-form text is told apart from a job description', async () => {
+  const {looksLikeApplicationForm, trimApplicationForm} = await core;
+  const form = ['Apply for this job','First Name *','Last Name *','Email *','Phone','Resume/CV *','Attach','Dropbox','LinkedIn Profile','Website','Are you legally authorized to work in the United States? *','Select...','Will you now or in the future require sponsorship? *','How did you hear about us?','Gender','Decline to self-identify','Veteran Status','Submit application'].join('\n');
+  assert.equal(looksLikeApplicationForm(form),true);
+  const jd = ['About the role','We are looking for a Senior Software Engineer to design, build and operate the services that move freight data between shippers, carriers and warehouses.',
+    'What you will do','- Design and own backend services in Go and TypeScript that handle millions of shipment events per day','- Partner with product and design to ship customer-facing features end to end',
+    'Requirements','- 5+ years of professional experience building distributed systems','- Strong experience with PostgreSQL, Kafka and AWS','Location','Remote (US)','Education',
+    'Benefits','We offer competitive salary, equity, full health coverage and a flexible remote-first schedule for everyone on the team.'].join('\n');
+  assert.equal(looksLikeApplicationForm(jd),false);
+  // A JD with the application form below it keeps the JD and loses the form.
+  const both = trimApplicationForm(jd + '\n' + form);
+  assert.ok(both.endsWith('flexible remote-first schedule for everyone on the team.'),both.slice(-120));
+  assert.equal(trimApplicationForm(jd),jd);
+  // A posting's own short facts after its Apply button are not a form.
+  const facts = jd + '\n' + ['Apply Now','Job Info','Job Identification','104744','Locations','Akron, OH','Referral Bonus Eligible','No','Referral Bonus Amount','0','Job Schedule','Full time'].join('\n');
+  assert.equal(trimApplicationForm(facts),facts);assert.equal(looksLikeApplicationForm(facts),false);
+});
+
+test('a page that is only an application form is not read as a job description', async () => {
+  const {parseJdSource} = await core;
+  const fields = ['First Name','Last Name','Email','Phone','Resume/CV','Cover Letter','LinkedIn Profile','Do you require visa sponsorship?','How did you hear about us?','Submit application'];
+  const html = '<html><head><title>Apply</title></head><body><main><h1>Senior Engineer</h1><p>Please complete the form below. Fields marked with an asterisk are required for every candidate.</p>' + fields.map(f => `<div><label>${f}</label></div>`).join('') + '</main></body></html>';
+  assert.equal(parseJdSource({kind:'page'},html),null);
+});
+
+test('the posting is looked for behind the tab link, the opened link and links on the page', async () => {
+  const {postingFallbacks, jdSources} = await core;
+  const list = options => postingFallbacks(options).map(source => `${source.kind} ${source.url}`);
+  // The site moved from the posting Resume Manager opened to its form: the opened link is read.
+  assert.deepEqual(list({tabUrl:'https://careers.acme.com/form/9876',openedUrl:'https://careers.acme.com/jobs/9876-senior-engineer'}),['page https://careers.acme.com/jobs/9876-senior-engineer']);
+  // A link that is the form itself is not read again; a "View job" link on it is.
+  assert.deepEqual(list({tabUrl:'https://careers.acme.com/form/9876',openedUrl:'https://careers.acme.com/form/9876#top',links:['https://careers.acme.com/jobs/9876','https://careers.acme.com/jobs/9876']}),['page https://careers.acme.com/jobs/9876']);
+  assert.deepEqual(list({tabUrl:'https://jobs.lever.co/acme/dabbe592-d22e-49ef-91a9-b775a3296fdd/apply'}),['lever https://api.lever.co/v0/postings/acme/dabbe592-d22e-49ef-91a9-b775a3296fdd','page https://jobs.lever.co/acme/dabbe592-d22e-49ef-91a9-b775a3296fdd']);
+  // The apply step in the query.
+  assert.deepEqual(jdSources('https://careers.acme.com/jobs/123?mode=apply&src=li').map(source => source.url),['https://careers.acme.com/jobs/123?src=li']);
+  assert.deepEqual(jdSources('https://careers.acme.com/jobs/123/job-application').map(source => source.url),['https://careers.acme.com/jobs/123']);
 });

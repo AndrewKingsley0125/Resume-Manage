@@ -958,6 +958,16 @@ function safePathSegment(name) {
     .slice(0, 200);
 }
 
+/** A folder name not yet used in the save folder, for a resume whose JSON names no company. */
+function unnamedCompanyFolder(saveFolder, title) {
+  const base = safePathSegment(`No company - ${String(title || '').trim() || 'job'}`) || 'No company';
+  for (let n = 1; n < 1000; n++) {
+    const name = n === 1 ? base : `${base} (${n})`;
+    if (!saveFolder || !fs.existsSync(path.join(saveFolder, name))) return name;
+  }
+  return `${base} (${Date.now()})`;
+}
+
 /**
  * Render `html` to a PDF and save it under
  * `{saveFolder}/{companyName}/{fileName}`.
@@ -1359,16 +1369,15 @@ app.whenReady().then(async () => {
     buildPrompt,
     exportResume: async (profile, response, job, {replace = false} = {}) => {
       const resume = Resume.parse(response, profile);
-      // The folder is named after the company ChatGPT's resume JSON targets; the name read from
-      // the job page (often just the URL's subdomain) is only a fallback.
+      // The hiring company is only ever the one ChatGPT's resume JSON names; when it names none
+      // the company stays blank and the folder gets a free "No company - {job title}" name.
       const named = String(resume.company || '').trim();
-      const company = safePathSegment(named) ? named : String(job.company || '').trim();
-      if (!company) return {error:'Enter the hiring company before exporting.'};
-      resume.company = company;
+      resume.company = safePathSegment(named) ? named : '';
+      const folder = resume.company || unnamedCompanyFolder(profile.saveFolder, job.title);
       const result = await exportPdf({
         html: renderExtensionResume(profile, resume, job.style),
         saveFolder: profile.saveFolder,
-        companyName: company,
+        companyName: folder,
         fileName: 'resume.pdf',
         jd: job.jd, jobUrl: job.url, profileId: profile.id, resumeData: resume, style: job.style,
         ...(replace && job.files && job.files.folder ? {replaceIn: job.files.folder} : {}),
@@ -1389,7 +1398,26 @@ app.whenReady().then(async () => {
   ipcMain.handle('extension:unlink', (_event, id) => extensionBridge.unlink(id));
   ipcMain.handle('extension:assign', (_event, args) => extensionBridge.assign(args.profileId, args.url, args.connectionId, args.style));
   ipcMain.handle('extension:command', (_event, args) => extensionBridge.command(args.profileId, args.jobId, args.action, {response:args.response}));
-  ipcMain.handle('extension:reset', (_event, args) => extensionBridge.reset(args.profileId, args.jobId));
+  // Start over also deletes the folder its resume and JD were exported to, when there is one.
+  // Only a folder directly inside the profile's save folder is removed.
+  ipcMain.handle('extension:reset', (_event, args) => {
+    const result = extensionBridge.reset(args.profileId, args.jobId);
+    const { folder, ...rest } = result;
+    if (!folder) return rest;
+    const profile = readProfiles().find(p => p.id === args.profileId);
+    const saveFolder = profile && profile.saveFolder;
+    const target = path.resolve(folder);
+    if (!saveFolder || path.dirname(target) !== path.resolve(saveFolder)) return {...rest, folderError: 'Its resume folder is outside the save folder, so it was kept.'};
+    try {
+      if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+        fs.rmSync(target, { recursive: true, force: true });
+        return {...rest, folderDeleted: true};
+      }
+      return rest;
+    } catch (err) {
+      return {...rest, folderError: `Could not delete its resume folder: ${err && err.message ? err.message : err}`};
+    }
+  });
   ipcMain.handle('extension:setCompany', (_event, args) => extensionBridge.setCompany(args.profileId, args.jobId, args.company));
 
   ipcMain.handle('prompt:generate', (_event, profileId) => {
