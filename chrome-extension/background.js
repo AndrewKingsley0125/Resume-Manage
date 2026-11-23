@@ -190,11 +190,23 @@ async function submitClicked(message,sender) {
   const tabId=sender.tab?.id;
   const [id,run]=Object.entries(await runs()).find(([,item])=>item.jobTabId===tabId) || [];
   if(!id)return;
-  // A second Submit (the first one was refused) keeps what the page showed before the first.
+  await optimisticSubmit(id,run,message.clicked || 'Submit',Array.isArray(message.before) ? message.before.map(String) : [],{auto:false});
+}
+// You (or Auto-click Submit) clicked the application's final button: the job moves to Done at
+// once, and the tab is still watched so a confirmation the site shows upgrades the reason and
+// closes the windows. A second click keeps what the page showed before the first.
+async function optimisticSubmit(id,run,clicked,before,{auto=false}={}) {
+  const job=await request(jobPath(id)).catch(()=>null);
+  if(!job || ['completed','unlinked'].includes(job.status))return false;
+  if(run?.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
+  if(run?.responseMonitor)await saveRun(id,{responseMonitor:{...run.responseMonitor,status:'cancelled'}});
   const earlier=run.submitWatch && Date.now()-run.submitWatch.at<SUBMIT_WATCH_MS ? run.submitWatch.before || [] : [];
-  const before=[...new Set([...earlier,...(Array.isArray(message.before) ? message.before.map(String) : [])])];
-  await saveRun(id,{submitWatch:{at:Date.now(),before}});
+  const merged=[...new Set([...earlier,...before])];
+  await saveRun(id,{submitWatch:{at:Date.now(),before:merged,optimistic:true,auto}});
+  await request(jobPath(id) + '/complete',{confirmed:true,outcome:'submitted',reason:`${auto ? 'Auto-submit clicked' : 'you clicked'} "${clicked}"`}).catch(()=>{});
+  chrome.runtime.sendMessage({event:'fill-progress',id,message:`Marked as submitted (${auto ? 'auto-submit clicked' : 'you clicked'} "${clicked}"). Moved to Done; watching for the site's confirmation.`}).catch(()=>{});
   watchSubmission(id).catch(()=>{});
+  return true;
 }
 // The confirmation messages the job tab shows now, in every frame; null when the tab is gone.
 async function pageConfirmations(tabId) {
@@ -216,24 +228,34 @@ async function watchSubmission(id) {
     for(;;) {
       const run=(await runs())[id],watch=run?.submitWatch;
       if(!watch)return;
-      if(Date.now()-watch.at>SUBMIT_WATCH_MS){await saveRun(id,{submitWatch:null,...(watch.auto?{autoSummary:{text:'Needs you: Submit was clicked, but the site showed no confirmation. Check the page for errors, then submit it yourself.',needsYou:true}}:{})});if(watch.auto)chrome.runtime.sendMessage({event:'fill-progress',id,message:'Submit was clicked, but the site showed no confirmation within two minutes. Check the page for errors, then submit it yourself.'}).catch(()=>{});return;}
+      if(Date.now()-watch.at>SUBMIT_WATCH_MS){
+        await saveRun(id,{submitWatch:null});
+        // The job is already in Done (marked when the button was clicked); no confirmation came,
+        // so its windows are closed now and the user can reopen the site if the submit failed.
+        closeRunWindows(run,SUBMIT_CLOSE_MS);
+        chrome.runtime.sendMessage({event:'fill-progress',id,message:'Moved to Done. The site showed no explicit confirmation within two minutes; these windows will close.'}).catch(()=>{});
+        return;
+      }
       const shown=await pageConfirmations(run.jobTabId);
       if(shown===null){await saveRun(id,{submitWatch:null});return;}
       const fresh=shown.filter(item=>!(watch.before || []).includes(item));
-      if(fresh.length)return await markSubmitted(id,fresh[0]);
+      if(fresh.length)return await onSubmitConfirmed(id,fresh[0]);
       await new Promise(resolve=>setTimeout(resolve,SUBMIT_CHECK_MS));
     }
   } finally {watchingSubmit.delete(id);}
 }
-async function markSubmitted(id,shown) {
+async function onSubmitConfirmed(id,shown) {
   const run=(await runs())[id];
   await saveRun(id,{submitWatch:null});
   const job=await request(jobPath(id)).catch(()=>null);
-  if(!job || ['completed','unlinked'].includes(job.status))return;
-  if(run?.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
-  if(run?.responseMonitor)await saveRun(id,{responseMonitor:{...run.responseMonitor,status:'cancelled'}});
-  await request(jobPath(id) + '/complete',{confirmed:true,outcome:'submitted',reason:`the site confirmed it ("${shown}")`});
-  chrome.runtime.sendMessage({event:'fill-progress',id,message:`Submitted: the site confirmed it ("${shown}"). Moved to Done; this window closes in a few seconds.`}).catch(()=>{});
+  // Usually already Done (marked when the button was clicked); complete it if a confirmation
+  // appeared without a click having been seen.
+  if(job && !['completed','unlinked'].includes(job.status)) {
+    if(run?.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
+    if(run?.responseMonitor)await saveRun(id,{responseMonitor:{...run.responseMonitor,status:'cancelled'}});
+    await request(jobPath(id) + '/complete',{confirmed:true,outcome:'submitted',reason:`the site confirmed it ("${shown}")`}).catch(()=>{});
+  }
+  chrome.runtime.sendMessage({event:'fill-progress',id,message:`The site confirmed your application ("${shown}"). Moved to Done; these windows close in a few seconds.`}).catch(()=>{});
   closeRunWindows(run,SUBMIT_CLOSE_MS);
 }
 // Closes a finished job's application tab, its ChatGPT tab and its Resume Apply window. Only
@@ -725,8 +747,12 @@ async function advanceOrFinish(id) {
   const run=await getRun(id),autopilot=run.autopilot;
   if(!autopilot?.active)return finishAutoFill(id);
   const fields=run.fields || [];
-  const needsYou=!!autopilot.note || autopilot.failed.length>autopilot.pageFailures || fields.some(field=>field.required && !field.answered && field.type!=='file' || field.required && !field.answered && field.manualOnly);
-  if(needsYou)return finishAutoFill(id,{closing:'Stopped before Next. Finish those items, then click Auto-fill again to continue.'});
+  // A required text/choice/manual field left empty, or a required resume not uploaded, is a hard
+  // stop: the form is not ready to send. Optional gaps and notes are soft.
+  const requiredGap=fields.some(field=>field.required && !field.answered && (field.type!=='file' || field.manualOnly));
+  const resumeMissing=fields.some(field=>field.required && field.type==='file' && field.resumeUpload && !field.answered);
+  const hardStop=requiredGap || resumeMissing;
+  const needsYou=hardStop || !!autopilot.note || autopilot.failed.length>autopilot.pageFailures;
   const blocked=await pageBlocker(run);
   if(blocked) {
     await saveRun(id,{autopilot:{...autopilot,waiting:blocked.kind}});
@@ -735,6 +761,14 @@ async function advanceOrFinish(id) {
   if(!fields.length || autopilot.page>=AUTO_PAGES)return finishAutoFill(id);
   const counts=new Map();for(const field of fields)counts.set(field.frameId,(counts.get(field.frameId) || 0)+1);
   const frameId=[...counts].sort((a,b)=>b[1]-a[1])[0][0];
+  if(needsYou) {
+    // Auto-click Submit on, nothing required missing (only optional items or notes remain), and
+    // this page has a final button: submit it rather than stopping.
+    const job=await request(jobPath(id)).catch(()=>null);
+    if(job?.autoSubmit && !hardStop && await page(run.jobTabId,'finalButton',[],frameId).catch(()=>null))
+      return lastPage(id,run,frameId);
+    return finishAutoFill(id,{closing:'Stopped before Next. Finish those items, then click Auto-fill again to continue.'});
+  }
   const moved=await page(run.jobTabId,'clickNext',[],frameId).catch(()=>null);
   if(!moved)return lastPage(id,run,frameId);
   await saveRun(id,{autopilot:{...autopilot,round:0,attempted:[],page:autopilot.page+1,pageFailures:autopilot.failed.length,previousPage:pageSignature(fields)}});
@@ -750,11 +784,10 @@ async function lastPage(id,run,frameId) {
   const job=await request(jobPath(id)).catch(()=>null);
   if(!job?.autoSubmit)return finishAutoFill(id);
   const clicked=await page(run.jobTabId,'clickSubmit',[],frameId).catch(()=>null);
-  if(!clicked)return finishAutoFill(id,{closing:'Auto-click Submit is on, but no Submit button was found. Check the form, then submit it yourself.'});
+  if(!clicked)return finishAutoFill(id,{closing:'Auto-click Submit is on, but no Submit or Apply button was found on this page. Check the form, then submit it yourself.'});
   const before=Array.isArray(clicked.before)?clicked.before.map(String):[];
-  await saveRun(id,{submitWatch:{at:Date.now(),before,auto:true}});
-  watchSubmission(id).catch(()=>{});
-  return finishAutoFill(id,{submitted:clicked.clicked,closing:`Clicked "${clicked.clicked}". Waiting for the site to confirm; the job moves to Done when it does. If the page shows errors instead, fix them and submit yourself.`});
+  await optimisticSubmit(id,run,clicked.clicked,before,{auto:true});
+  return finishAutoFill(id,{submitted:clicked.clicked,closing:`Clicked "${clicked.clicked}" and moved the job to Done. Watching for the site's confirmation; if the page shows errors instead, fix them and submit yourself.`});
 }
 async function finishAutoFill(id,{submitted=null,closing='This is the last page Auto-fill can reach. Check the form, then click Submit yourself.'}={}) {
   const run=await getRun(id),autopilot=run.autopilot || {filled:0,failed:[],note:''};
@@ -769,7 +802,7 @@ async function finishAutoFill(id,{submitted=null,closing='This is the last page 
   parts.push(closing);
   // Kept so the app shows how Auto-fill ended until the next run.
   const needsYou=!!autopilot.note || autopilot.failed.length>0 || blank.length>0 || manual.length>0;
-  await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Waiting for the site to confirm.`:'Form filled. Check it, then submit it yourself.',needsYou}});
+  await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Moved to Done.`:'Form filled. Check it, then submit it yourself.',needsYou}});
   return {message:parts.join(' '),done:true};
 }
 // Carries on with Auto-fill once the user is past a CAPTCHA, sign-in or code, even when no

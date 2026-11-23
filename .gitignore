@@ -5,3 +5,7 @@ out/
 *.log
 .env
 .env.local
+
+# Stray installer/zip copies accidentally placed in the project root
+/Resume-Manager-*.exe
+/Resume-Manager-*.zip

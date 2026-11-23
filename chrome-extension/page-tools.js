@@ -1,5 +1,5 @@
 (() => {
-  const version=42;
+  const version=43;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -1270,12 +1270,37 @@
   // The form's final button, used only when "Auto-click Submit" is on. An exact final-action
   // name only; never "Apply with LinkedIn / Indeed" or a link away from the form.
   function submitButton() {
-    const name=button=>(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
-    const final=/^(?:submit(?: (?:my |your |the )?application)?|send(?: my| the)? application|complete(?: my| the)? application|finish(?: (?:my |the )?application)?|apply(?: now)?)$/i;
-    const buttons=[...document.querySelectorAll('button,[role="button"],input[type="submit"]')].filter(button=>visible(button) && !button.disabled && button.getAttribute('aria-disabled')!=='true' && !button.matches('a[href]') && !button.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]') && final.test(name(button)));
-    // A real submit button of a form holding fields comes first, then one named Submit.
+    const label=button=>(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+    const final=/^(?:submit(?: (?:my |your |the )?application)?|send(?: (?:my |the )?)?application|complete(?: (?:my |the )?)?application|finish(?: (?:my |the )?application)?|apply(?: now)?)$/i;
+    // Navigation links are not submit buttons; a link acting as a button (role=button or #/js
+    // href) is. Header, nav, footer and cookie banners never hold the form's final button.
+    const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true'
+      && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]')
+      && !(el.matches('a[href]') && el.getAttribute('role')!=='button' && !/^(?:#|javascript:)/i.test(el.getAttribute('href') || ''));
     const inForm=button=>button.type==='submit' && button.form?.querySelector('input:not([type="hidden"]),textarea,select');
-    return buttons.find(inForm) || buttons.find(button=>/^submit/i.test(name(button))) || buttons[0] || null;
+    // Per-site: a known final-button selector for this site wins (adapter[6]).
+    if(adapter[6]) {
+      const site=[...document.querySelectorAll(adapter[6])].filter(usable);
+      if(site.length)return site.find(inForm) || site.find(button=>final.test(label(button))) || site[0];
+    }
+    // Otherwise search this site's application form first (adapter[4]), then the whole page,
+    // for a control whose whole label is a final action. A submit button of a form holding
+    // fields comes first, then one named Submit, then the first match.
+    const form=document.querySelector(adapter[4]);
+    for(const scope of [form, document].filter(Boolean)) {
+      const buttons=[...scope.querySelectorAll('button,input[type="submit"],[role="button"],a[role="button"],a[href]')]
+        .filter(el=>usable(el) && final.test(label(el)));
+      if(!buttons.length)continue;
+      return buttons.find(inForm) || buttons.find(button=>/^submit/i.test(label(button))) || buttons[0];
+    }
+    return null;
+  }
+  // Whether this page has a final button at all, so Auto-fill can decide to submit without
+  // clicking yet.
+  function finalButton() {
+    const button=submitButton();
+    if(!button)return null;
+    return {clicked:(text(button) || button.value || button.getAttribute('aria-label') || 'Submit').replace(/\s+/g,' ').trim()};
   }
   // Returns the confirmations already shown, so only a new one counts as the site accepting it.
   function clickSubmit() {
@@ -1325,21 +1350,28 @@
   // confirmation that was not on the page before the click. "Apply" buttons that open a
   // form do not count, and the extension's own clicks (isTrusted false) never do.
   let lastSubmit=0;
-  function reportSubmit() {
+  function reportSubmit(clicked) {
     if(Date.now()-lastSubmit<2000)return;
     lastSubmit=Date.now();
-    try {chrome.runtime.sendMessage({event:'submit-clicked',before:confirmations(),url:location.href}).catch(()=>{});}catch(_){ /* extension reloaded */ }
+    try {chrome.runtime.sendMessage({event:'submit-clicked',clicked:clicked || 'Submit',before:confirmations(),url:location.href}).catch(()=>{});}catch(_){ /* extension reloaded */ }
   }
   globalThis.ResumeApplyReportSubmit=reportSubmit;
   if(!globalThis.ResumeApplySubmitWatch) {
     globalThis.ResumeApplySubmitWatch=true;
     document.addEventListener('submit',event=>{if(event.isTrusted){globalThis.ResumeApplyReport?.();globalThis.ResumeApplyReportSubmit?.();}},true);
     document.addEventListener('click',event=>{
-      const button=event.isTrusted && event.target?.closest?.('button,input[type="submit"],[role="button"]');
-      const name=button && (text(button) || button.value || '');
-      if(name && /\b(?:submit|send application|apply|finish)\b/i.test(name))globalThis.ResumeApplyReport?.();
-      if(name && /\b(?:submit|send application|finish)\b/i.test(name))globalThis.ResumeApplyReportSubmit?.();
+      const button=event.isTrusted && event.target?.closest?.('button,input[type="submit"],[role="button"],a');
+      const name=button && (text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+      if(!name)return;
+      // "Submit"/"Finish"/"Send application" are always the form's final action. "Apply" is only
+      // the final action when the application form is on the page; on a posting it opens the form.
+      const finalText=/\b(?:submit|send application|finish|complete application)\b/i;
+      const applyText=/^apply(?: now)?$/i;
+      if(finalText.test(name) || /\bapply\b/i.test(name))globalThis.ResumeApplyReport?.();
+      // A final click only marks the job submitted when the application form is on the page, so a
+      // stray "Submit" (a search box, a filter) on a form-less page never moves the job to Done.
+      if((finalText.test(name) || applyText.test(name)) && fieldCount(document)>=2)globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,clickNext,clickSubmit,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,clickNext,clickSubmit,finalButton,openApplication,uploadFinished,confirmations};
 })();
