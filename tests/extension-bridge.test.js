@@ -162,6 +162,21 @@ test('automatic mode runs hands-off: no resume review and Submit is clicked, wha
   assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.autoSubmit,false);
 });
 
+test('a job ended as failed keeps the reason the browser gave, on the card and in its history', async t => {
+  const s = await service(t), one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'Acme',title:'Engineer',description:'Build services.'},one.token);
+  // ChatGPT would not write a resume for a job that demands a clearance: there is nothing to
+  // apply with, so the browser ends it as Failed with that reason rather than waiting for a person.
+  const reason = `No resume for this job: the job requires a security clearance - ChatGPT said: "I can't create a resume for this role."`;
+  const ended = await s.send('/v1/jobs/'+job.id+'/complete',{confirmed:true,outcome:'failed',reason},one.token);
+  assert.equal(ended.status,200);
+  const after = s.bridge.dashboard('p1').jobs.find(item => item.id === job.id);
+  assert.equal(after.status,'completed');assert.equal(after.outcome,'failed');
+  assert.equal(after.failure.message,reason);
+  assert.match((after.events || []).map(event => event.text).join(' | '),/Marked failed: No resume for this job: the job requires a security clearance/);
+});
+
 test('each browser runs one profile: its own pairing code links it, and other profiles cannot send to it', async t => {
   const s = await service(t);
   const pairWith = async (name, profileId) => (await s.send('/v1/pair',{code:s.bridge.dashboard(profileId).pairingCode,name})).body;

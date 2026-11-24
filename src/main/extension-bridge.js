@@ -296,10 +296,13 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       if (body.confirmed !== true) throw fail('Confirm manually that the application ended.');
       // Ended means it went through; a job ended without a resume, or marked failed, is Failed.
       const outcome = ['submitted','failed'].includes(body.outcome) ? body.outcome : job.files && !job.failure ? 'submitted' : 'failed';
-      job.status = 'completed';job.completedAt = now();job.outcome = outcome;
-      if (outcome === 'failed') job.failure = {message:job.failure?.message || job.error || (job.files ? 'Marked failed' : 'No resume was exported'), at:now()};
-      // Why it ended, when the extension saw the site confirm it.
+      // Why it ended, as the browser knows it: the site's confirmation, or what stopped the
+      // application (ChatGPT refusing to write a resume for a job that demands a clearance,
+      // onsite or hybrid attendance). A failure's reason becomes its message, so the Failed
+      // card says what happened instead of "No resume was exported".
       const reason = text(body.reason, 300).trim();
+      job.status = 'completed';job.completedAt = now();job.outcome = outcome;
+      if (outcome === 'failed') job.failure = {message:reason || job.failure?.message || job.error || (job.files ? 'Marked failed' : 'No resume was exported'), at:now()};
       logEvent(job, outcome === 'failed' ? `Marked failed: ${job.failure.message}` : reason ? `Submitted: ${reason}` : 'Marked ended');persist();return summary(job);
     }
     throw fail('Unknown operation.', 404);

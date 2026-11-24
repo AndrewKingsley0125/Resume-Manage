@@ -792,3 +792,32 @@ export function parseJdSource(source, body) {
     return result(titleTag ? htmlToText(titleTag[1]) : '', '', text);
   } catch (_) {return null;}
 }
+
+// ChatGPT sometimes answers the resume prompt with a refusal instead of a resume, because the
+// posting demands something this profile cannot meet: a security clearance, being onsite or
+// hybrid, relocation, work authorisation. There is then nothing to apply with, so the job is
+// ended as Failed with the reason and its windows close, rather than waiting for a person
+// (see background.js). Returns that reason, or '' when the reply is not such a refusal.
+//
+// Only ever asked about a reply that holds no resume JSON, so a resume that merely mentions a
+// clearance is never taken for a refusal. A refusal is stated up front, so it is looked for in
+// the opening of the reply, and the requirement it names anywhere soon after.
+const DECLINE = /\b(?:can(?:no|')?t|cannot|unable to|won'?t|will not|not able to|not in a position to|decline|not eligible|ineligible|not qualified|not qualify|would not qualify|not a (?:good |strong )?(?:fit|match)|should not apply|do(?:es)? not meet|does not match)\b/i;
+const REQUIREMENTS = [
+  [/\bclearance\b|\bts\s*\/\s*sci\b|\btop secret\b|\bpolygraph\b|\bpublic trust\b/i, 'a security clearance'],
+  [/\bon-?site\b|\bin-?office\b|\bin-?person\b/i, 'onsite work'],
+  [/\bhybrid\b/i, 'hybrid work'],
+  [/\brelocat/i, 'relocation'],
+  [/\bmust (?:live|reside|be based|be located)\b|\bcommut/i, 'living in a particular place'],
+  [/\bwork authori|\bauthori[sz]ed to work\b|\bvisa\b|\bsponsorship\b|\bu\.?s\.? citizen|\bgreen card\b|\bpermanent resident\b/i, 'work authorisation'],
+  [/\b(?:active )?(?:licen[cs]e|certification|credential)s?\b/i, 'a licence or certification'],
+];
+export function declinedResume(reply) {
+  const said = String(reply || '').replace(/\s+/g, ' ').trim();
+  if (!said || !DECLINE.test(said.slice(0, 400))) return '';
+  const named = [...new Set(REQUIREMENTS.filter(([pattern]) => pattern.test(said.slice(0, 1200))).map(([, label]) => label))];
+  if (!named.length) return '';
+  // The sentence it refused in, as the evidence shown on the card.
+  const quote = (said.split(/(?<=[.!?])\s+/).find(line => DECLINE.test(line)) || said).trim().slice(0, 150);
+  return `the job requires ${named.slice(0, 2).join(' and ')} - ChatGPT said: "${quote}"`;
+}

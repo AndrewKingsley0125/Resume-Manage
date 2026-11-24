@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, answersPrompt, parseAnswers, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, answersPrompt, parseAnswers, declinedResume, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -286,6 +286,29 @@ function closeRunWindows(run,delay) {
     if(tabs.length)closeJobTabs(tabs);
   },delay);
 }
+// ChatGPT refused to write a resume because the posting demands something this profile cannot
+// meet (a clearance, onsite or hybrid attendance, relocation, work authorisation). There is
+// nothing to apply with and nothing for you to fix, so the job is ended as Failed with that
+// reason and its windows close, exactly as "Move to Failed" does by hand. Full auto and any
+// monitors stop with it, which frees a place in automatic mode.
+async function declineResume(id,reason) {
+  const run=(await runs())[id];
+  if(run?.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
+  await saveRun(id,{fullAuto:null,autopilot:null,fullAutoBlocker:null,submitWatch:null,
+    pendingResumeResponse:null,pendingResumeUrl:null,pendingResumeMatched:false,
+    ...(run?.responseMonitor?{responseMonitor:{...run.responseMonitor,status:'cancelled'}}:{})});
+  const message=`No resume for this job: ${reason}`;
+  // Only close its windows once the app has actually taken it as Failed: a card still showing
+  // as open must keep the windows it refers to.
+  try {await request(jobPath(id)+'/complete',{confirmed:true,outcome:'failed',reason:message});}
+  catch(error) {
+    chrome.runtime.sendMessage({event:'fill-progress',id,message:`${message} It could not be marked Failed in Resume Manager (${error.message}); move it there yourself.`}).catch(()=>{});
+    return {message,declined:true};
+  }
+  chrome.runtime.sendMessage({event:'fill-progress',id,message:`${message} Moved to Failed; these windows close in a few seconds.`}).catch(()=>{});
+  closeRunWindows(run,SUBMIT_CLOSE_MS);
+  return {message,declined:true};
+}
 async function resumeSubmitWatches() {
   for(const [id,run] of Object.entries(await runs()))if(run.submitWatch)watchSubmission(id).catch(()=>{});
 }
@@ -392,14 +415,19 @@ async function runChatScript(tabId, method, args) {
 async function readChatJson(run, receipt, parse, expectedPrompt, {quiet=false}={}) {
   const read=quiet?quietChat:chat;
   let originalError;
+  // What ChatGPT actually said, kept even when it holds no JSON: a reply that refuses to write
+  // the resume is read from it (declinedResume) instead of being reported as unreadable.
+  let said='';
   try {
     const result=await read(run.chatTabId,'readForReview',receipt,expectedPrompt);
+    said=String(result.response || '');
     return {...result,response:parse(result.response)};
   }catch(error){
     if(/still generating|still changing/.test(error.message))throw error;
     originalError=error;
   }
   const blocks=await read(run.chatTabId,'collectCodeBlocks');
+  if(!said && blocks.candidates?.length)said=String(blocks.candidates[0] || '');
   function fromCandidates(values) {
     for(const value of values)try{return parse(value);}catch(_){}
     return null;
@@ -417,7 +445,7 @@ async function readChatJson(run, receipt, parse, expectedPrompt, {quiet=false}={
     response=copied?.text && fromCandidates([copied.text]);
     if(response)return {response,url:blocks.url,matched:false};
   }
-  throw new Error(`The completed response could not be read from the assigned ChatGPT tab${blocks.title ? ' ('+blocks.title+')' : ''}. Open the finished conversation in that tab and retry Read. Plain JSON is supported; a code block is optional. `+(originalError?.message || ''));
+  throw Object.assign(new Error(`The completed response could not be read from the assigned ChatGPT tab${blocks.title ? ' ('+blocks.title+')' : ''}. Open the finished conversation in that tab and retry Read. Plain JSON is supported; a code block is optional. `+(originalError?.message || '')),{reply:said});
 }
 async function readResumeJson(run,expectedPrompt,options) {return readChatJson(run,run.resumeReceipt,resumeResponse,expectedPrompt,options);}
 function answerJson(source,fields) {
@@ -482,7 +510,15 @@ async function collectMonitoredResponse(message,sender) {
       const detail=await request(jobPath(message.id));
       let matched=false;
       if(!detail.files) {
-        const result=await readResumeJson(run,detail.resumePrompt,{quiet:true});
+        let result;
+        try {result=await readResumeJson(run,detail.resumePrompt,{quiet:true});}
+        catch(error) {
+          // A refusal naming what the posting requires is this job's answer: it ends as Failed.
+          const declined=declinedResume(error.reply);
+          if(!declined)throw error;
+          await declineResume(message.id,declined);
+          return {collected:true};
+        }
         matched=!!result.matched;
         // Whether this reply is provably the answer to this job's own resume request (its own
         // conversation, its own sent message or request reference), kept with the reply so the
@@ -1452,7 +1488,15 @@ async function command(message) {
       }
     } else if(message.response) response=resumeResponse(message.response);
     else {
-      const result=await readResumeJson(run,detail.resumePrompt);
+      let result;
+      // Read by hand, and ChatGPT refused over something the posting requires: the job ends as
+      // Failed with that reason, the same as it would on its own.
+      try {result=await readResumeJson(run,detail.resumePrompt);}
+      catch(error) {
+        const declined=!detail.files && declinedResume(error.reply);
+        if(!declined)throw error;
+        return declineResume(id,declined);
+      }
       response=resumeResponse(result.response);
       // A revised resume replaces the exported one: always shown for review first.
       if(detail.files) {

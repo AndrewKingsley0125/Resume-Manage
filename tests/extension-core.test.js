@@ -512,3 +512,25 @@ test('the posting is looked for behind the tab link, the opened link and links o
   assert.deepEqual(jdSources('https://careers.acme.com/jobs/123?mode=apply&src=li').map(source => source.url),['https://careers.acme.com/jobs/123?src=li']);
   assert.deepEqual(jdSources('https://careers.acme.com/jobs/123/job-application').map(source => source.url),['https://careers.acme.com/jobs/123']);
 });
+
+test('a resume ChatGPT refused to write over a job requirement is recognised, with its reason', async () => {
+  const {declinedResume} = await core;
+  // What the posting demands and this profile cannot meet: the reason names it and quotes the refusal.
+  const clearance = declinedResume("I can't create a resume for this role. The posting requires an active TS/SCI security clearance, which your background does not include.");
+  assert.match(clearance,/^the job requires a security clearance\b/);
+  assert.match(clearance,/ChatGPT said: "I can't create a resume for this role\."/);
+  assert.match(declinedResume('I am unable to tailor a resume here: the role is onsite in Austin five days a week and your profile is remote only.'),/^the job requires onsite work\b/);
+  assert.match(declinedResume('This position is hybrid in New York, so you would not qualify. I cannot write a resume claiming otherwise.'),/^the job requires hybrid work\b/);
+  assert.match(declinedResume('I cannot write this resume. The job needs US work authorization and sponsorship is not offered.'),/^the job requires work authorisation\b/);
+  assert.match(declinedResume('I will not write it: the role requires relocation to Dublin.'),/^the job requires relocation\b/);
+  // A resume that merely mentions a clearance or hybrid work is not a refusal.
+  assert.equal(declinedResume('{"company":"Acme","title":"Engineer","summary":"Ran hybrid cloud systems while holding a security clearance"}'),'');
+  assert.equal(declinedResume('Here is the tailored resume you asked for.'),'');
+  // A refusal that names no requirement is left alone: reading it again often works.
+  assert.equal(declinedResume("I can't help with that request."),'');
+  assert.equal(declinedResume("Sorry, I'm unable to continue."),'');
+  assert.equal(declinedResume(''),'');
+  assert.equal(declinedResume(null),'');
+  // The refusal has to be what the reply opens with, not a word deep inside a long answer.
+  assert.equal(declinedResume('Here is the resume. '.repeat(40) + "I can't verify the security clearance."),'');
+});
