@@ -416,6 +416,17 @@
               </div>
             </div>
             <div class="ext-toolbar-actions flex items-center gap-2">
+              <!-- Automatic mode: the board sends and runs applications by itself, this many at a time. -->
+              <label class="toggle-switch m-0" title="On: the board works through To do by itself. It sends a job, runs Full auto on it, and when one finishes (or comes back to you) it starts the next, keeping as many running as the number beside it. Off: you press Send and Full auto yourself.">
+                <input type="checkbox" id="extension-autopilot" />
+                <span class="toggle-track"></span>
+                <span class="toggle-label text-[13px]">Automatic mode</span>
+              </label>
+              <label class="m-0 flex items-center gap-1.5 text-[13px] text-muted" for="extension-autopilot-count" title="How many applications automatic mode keeps running at the same time. Each one opens its own Chrome window, so a small number is usually enough.">
+                <span>at once</span>
+                <input id="extension-autopilot-count" type="number" min="1" max="10" step="1" value="2" class="w-14 rounded-lg border border-line bg-bg px-2 py-1 text-[13px] tabular-nums text-ink outline-none focus:border-accent disabled:opacity-50" />
+              </label>
+              <span id="extension-autopilot-note" class="muted small max-w-[260px] leading-snug" hidden>Resumes are not reviewed and Submit is clicked for you while automatic mode is on.</span>
               <label class="toggle-switch m-0" title="On: Full auto stops after ChatGPT writes the resume so you can check or edit it, and carries on after you confirm. Off: it exports the resume and goes straight on to the application.">
                 <input type="checkbox" id="extension-review-resume" />
                 <span class="toggle-track"></span>

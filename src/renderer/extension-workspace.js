@@ -154,6 +154,10 @@
     return hours < 24 ? `${hours} h ago` : new Date(time).toLocaleDateString();
   }
   const el = (tag, className, text) => {const node = document.createElement(tag);if (className) node.className = className;if (text != null) node.textContent = text;return node;};
+  // A small turning circle for work in hand: on the button of a step the browser is running,
+  // and beside the card's status while the job works on its own. It takes the colour of the
+  // text around it, so it suits a blue button, a grey one and a menu item alike.
+  const spinner = extra => {const ring = el('span', `job-spinner${extra ? ' ' + extra : ''}`);ring.setAttribute('aria-hidden', 'true');return ring;};
   const capital = word => word ? word.charAt(0).toUpperCase() + word.slice(1) : '';
   // The hiring company as far as the link tells it, before the job description is read:
   // greenhouse ...?for=babelstreet, jobs.lever.co/liatrio/..., jobs.ashbyhq.com/acme/..., acme.wd5.myworkdayjobs.com.
@@ -234,17 +238,35 @@
       default: return [];
     }
   }
+  // A step's button. While the browser is running that step its own button turns a circle, so
+  // which step is in hand is clear without reading the card's status: from the click until the
+  // board next shows it queued, and on for as long as it stays queued.
   function commandButton(job, action, primary) {
     const queued = (job.commands || []).some(c => c.action === action);
-    const button = el('button', `btn btn-sm ${primary ? 'btn-primary' : 'btn-ghost'}`, queued ? `${COMMAND_LABELS[action]}...` : COMMAND_LABELS[action]);
+    const button = el('button', `btn btn-sm ${primary ? 'btn-primary' : 'btn-ghost'}`);
     button.type = 'button';button.dataset.action = action;
+    button.append(el('span', 'job-step-label', COMMAND_LABELS[action]));
+    const working = on => {
+      button.classList.toggle('is-working', on);
+      if (on && !button.querySelector('.job-spinner')) button.prepend(spinner());
+      if (!on) button.querySelector('.job-spinner')?.remove();
+    };
+    if (queued) working(true);
     button.title = queued ? 'Waiting for the browser to run it' : COMMAND_HINTS[action];
     button.disabled = queued;
     button.addEventListener('click', async () => {
-      button.disabled = true;
-      if (!(await runCommand(job, action))) button.disabled = queued;
+      button.disabled = true;working(true);
+      if (!(await runCommand(job, action))) {button.disabled = queued;working(queued);}
     });
     return button;
+  }
+  // Beside the buttons while the job works by itself (no step of yours is open): the same
+  // turning circle and what it is doing now, so a working card is never still.
+  function workingChip(job) {
+    const chip = el('span', 'job-working inline-flex min-w-0 max-w-[210px] items-center gap-1.5 rounded-md bg-lz-info-bg px-2 py-1 text-[11px] font-semibold text-lz-info');
+    chip.append(spinner(), el('span', 'min-w-0 truncate', headline(job)));
+    chip.title = jobState(job)[0];
+    return chip;
   }
   // Runs one step on a job, asking first where the step ends or exports something. Resolves
   // true when it was sent, false when you cancelled or it failed. Buttons and drops share it.
@@ -506,8 +528,8 @@
     send.title = 'Open this job in Chrome with its own ChatGPT chat';
     send.addEventListener('click', async event => {
       event.stopPropagation();
-      send.disabled = true;
-      if (!(await sendJob(link))) send.disabled = false;
+      send.disabled = true;send.prepend(spinner());
+      if (!(await sendJob(link))) {send.disabled = false;send.querySelector('.job-spinner')?.remove();}
     });
     return send;
   }
@@ -570,6 +592,9 @@
     const actions = el('div', `job-card-actions ml-auto flex flex-wrap justify-end gap-1.5 ${BUTTONS}`);
     let steps = 0;
     if (open && window.api && window.api.extensionCommand) {
+      const queued = (job.commands || []).map(command => command.action);
+      // Working on its own, with no step of yours left to press: the circle stands in for them.
+      if (lanes === 'busy' && !availableSteps(job).some(action => !queued.includes(action))) {actions.append(workingChip(job));steps++;}
       availableSteps(job).forEach((action, index) => {actions.append(action === 'review' ? reviewButton(job) : commandButton(job, action, index === 0));steps++;});
     } else if (window.api && window.api.extensionAssign) {actions.append(sendButton(link, job));steps++;}
     actions.addEventListener('click', event => event.stopPropagation());
@@ -902,22 +927,76 @@
     list.querySelectorAll('.job-card[data-url]').forEach(card => places.set(card.dataset.url, {rect:card.getBoundingClientRect(), column:card.closest('[data-column]')?.dataset.column, stage:Number(card.dataset.stage) || 0}));
     return places;
   }
+  const MOVE_MS = 560;
+  // Copies flying between columns right now, cleared when the board is drawn again.
+  const flying = new Set();
+  const clearFlights = () => {flying.forEach(ghost => ghost.remove());flying.clear();};
+  // A card is clipped by its own column, so a card that changed column cannot be seen crossing
+  // the board. A copy on top of the page makes the move (as dragging one does): it lifts out of
+  // the old column, arcs across and sets down where the card now is, which stays invisible until
+  // then. Without this the card only blinks out of one column and into another.
+  function flyCard(card, from) {
+    const to = card.getBoundingClientRect();
+    const dx = to.left - from.left, dy = to.top - from.top;
+    if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+    const ghost = card.cloneNode(true);
+    ghost.classList.add('job-move-ghost');ghost.classList.remove('is-arrived', 'is-moved', 'is-flying', 'is-selected', 'is-active');
+    ghost.querySelector('.job-moved-tag')?.remove();
+    ghost.style.cssText = `position:fixed;left:${from.left}px;top:${from.top}px;width:${from.width}px;height:${from.height}px;margin:0`;
+    document.body.append(ghost);flying.add(ghost);
+    card.classList.add('is-flying');
+    const lift = Math.min(28, Math.max(10, Math.abs(dx) / 12));
+    const flight = ghost.animate([
+      {transform:'none'},
+      {transform:`translate(${dx / 2}px, ${dy / 2 - lift}px) scale(1.05)`, offset:0.55},
+      {transform:`translate(${dx}px, ${dy}px) scale(1)`},
+    ], {duration:MOVE_MS, easing:GLIDE});
+    const land = () => {flying.delete(ghost);ghost.remove();card.classList.remove('is-flying');};
+    flight.finished.then(land, land);
+  }
+  // Where it landed: the card keeps a ring in its new column's colour for a moment, that column
+  // lights up, and a small label on the card names it ("→ Done").
+  function markArrival(card, to) {
+    card.closest('[data-column]')?.classList.add('is-receiving');
+    const tag = el('span', 'job-moved-tag', `→ ${NAMES[to] || to}`);
+    card.append(tag);
+    setTimeout(() => {card.classList.add('is-moved');setTimeout(() => card.classList.remove('is-moved'), 1200);}, MOVE_MS);
+    setTimeout(() => {tag.remove();card.closest('[data-column]')?.classList.remove('is-receiving');}, MOVE_MS + 1600);
+  }
+  // A card that landed deep in a scrolling column is scrolled into view first, so the flight
+  // ends somewhere you can see.
+  function reveal(card) {
+    const area = card.closest('.ext-column-cards');
+    if (!area || !area.getBoundingClientRect || !card.getBoundingClientRect) return;
+    const box = card.getBoundingClientRect(), room = area.getBoundingClientRect();
+    if (box.top < room.top + 6) area.scrollTop -= room.top + 6 - box.top;
+    else if (box.bottom > room.bottom - 6) area.scrollTop += box.bottom - room.bottom + 6;
+  }
   function animateBoard(list, before) {
     if (!animateNext || calm() || typeof Element === 'undefined' || !Element.prototype.animate) return;
-    list.querySelectorAll('.job-card[data-url]').forEach(card => {
+    const cards = [...list.querySelectorAll('.job-card[data-url]')];
+    const columnOf = card => card.closest('[data-column]')?.dataset.column;
+    const changed = card => {const was = before.get(card.dataset.url), to = columnOf(card);return !!(was && was.column && to && was.column !== to);};
+    // Every card that changed column is brought into view before anything is measured: scrolling
+    // moves its neighbours too, and they should glide from where they were, not jump.
+    cards.filter(changed).forEach(reveal);
+    cards.forEach(card => {
       const was = before.get(card.dataset.url);
-      const columnNow = card.closest('[data-column]')?.dataset.column;
+      const columnNow = columnOf(card);
       if (!was) {
         // A job just added: it fades in where it belongs.
-        card.animate([{opacity:0, transform:'translateY(8px) scale(0.98)'}, {opacity:1, transform:'none'}], {duration:260, easing:'cubic-bezier(0.2, 0.8, 0.2, 1)'});
+        card.animate([{opacity:0, transform:'translateY(8px) scale(0.98)'}, {opacity:1, transform:'none'}], {duration:260, easing:GLIDE});
         return;
       }
-      const now = card.getBoundingClientRect();
-      const dx = was.rect.left - now.left, dy = was.rect.top - now.top;
-      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
-        card.animate([{transform:`translate(${dx}px, ${dy}px)`}, {transform:'none'}], {duration:dx ? 480 : 260, easing:'cubic-bezier(0.2, 0.8, 0.2, 1)'});
+      const moved = changed(card);
+      if (moved) flyCard(card, was.rect);
+      else {
+        const now = card.getBoundingClientRect();
+        const dx = was.rect.left - now.left, dy = was.rect.top - now.top;
+        if (Math.abs(dx) > 1 || Math.abs(dy) > 1) card.animate([{transform:`translate(${dx}px, ${dy}px)`}, {transform:'none'}], {duration:dx ? 480 : 260, easing:GLIDE});
       }
-      if (was.column && columnNow && was.column !== columnNow || (Number(card.dataset.stage) || 0) > was.stage) card.classList.add('is-arrived');
+      if (moved || (Number(card.dataset.stage) || 0) > was.stage) card.classList.add('is-arrived');
+      if (moved) markArrival(card, columnNow);
     });
   }
   // A card's menu opens upward when its column has no room for it below the card.
@@ -950,11 +1029,14 @@
     done: 'bg-lz-success-bg text-lz-success', failed: 'bg-lz-danger-bg text-lz-danger',
   };
   const COLUMN_DOT = {todo: 'bg-lz-neutral-solid', progress: 'bg-lz-info-solid', waiting: 'bg-lz-warning-solid', done: 'bg-lz-success-solid', failed: 'bg-lz-danger-solid'};
+  // The same colour as a value, for the ring, label and glow a card arriving here is shown with.
+  const COLUMN_SOLID = {todo: '--lz-neutral-solid', progress: '--lz-info-solid', waiting: '--lz-warning-solid', done: '--lz-success-solid', failed: '--lz-danger-solid'};
   // A column as on a Jira board: a flat grey well, its name in small capitals with the count
   // beside it on a band of the column's colour, and the cards stacked in it.
   function boardColumn([key, title], items) {
     // The column's whole top is its heading, in the column's colour, edge to edge.
     const box = el('section', 'ext-column flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-xl bg-jr-column');box.dataset.column = key;
+    box.style?.setProperty?.('--col-solid', `var(${COLUMN_SOLID[key]})`);
     box.setAttribute('aria-label', `${title}: ${items.length}`);
     const head = el('header', `ext-column-head flex min-h-[44px] min-w-0 flex-none items-center gap-2 border-b border-black/5 px-3.5 py-2.5 ${COLUMN_TONE[key]}`);
     head.append(el('span', `h-2 w-2 flex-none rounded-full ${COLUMN_DOT[key]}`),
@@ -1017,7 +1099,12 @@
     const changed = lastChange(job);
     // Steps, and the menu (or remove)
     const actions = el('div', `job-card-actions flex flex-nowrap items-center justify-end gap-1.5 ${BUTTONS}`);
-    if (open && window.api && window.api.extensionCommand) availableSteps(job).forEach((action, index) => actions.append(action === 'review' ? reviewButton(job) : commandButton(job, action, index === 0)));
+    if (open && window.api && window.api.extensionCommand) {
+      // The same turning circle as on a card, for a row working with no step of yours to press.
+      const queued = (job.commands || []).map(command => command.action);
+      if (lanes === 'busy' && !availableSteps(job).some(action => !queued.includes(action))) actions.append(workingChip(job));
+      availableSteps(job).forEach((action, index) => actions.append(action === 'review' ? reviewButton(job) : commandButton(job, action, index === 0)));
+    }
     else if (window.api && window.api.extensionAssign) actions.append(sendButton(link, job));
     const tools = el('div', 'job-row-tools flex flex-none [&_.btn]:h-7 [&_.btn]:min-w-7 [&_.btn]:rounded-md [&_.btn]:border-0 [&_.btn]:bg-transparent [&_.btn]:px-1.5 [&_.btn]:text-jr-subtle [&_.btn:hover]:bg-jr-neutral-hover');
     if (open && window.api && window.api.extensionCommand) tools.append(jobMenu(job));
@@ -1074,6 +1161,9 @@
     for (const link of links) {const job = sentJob(link);byColumn[column(job)].push([link, job]);}
     // To do: easiest sites first, so they are sent first; the same site keeps the order added.
     if (sortMode() === 'site') byColumn.todo.sort((a, b) => siteOf(a[0]).rank - siteOf(b[0]).rank);
+    // Every other column: the card pushed first sits at the top, so each column is worked
+    // through in the order the jobs were sent, however their links are ordered.
+    for (const [key] of COLUMNS) if (key !== 'todo') byColumn[key].sort((a, b) => ((a[1] && a[1].createdAt) || 0) - ((b[1] && b[1].createdAt) || 0));
     syncViewSwitch();
     if (viewMode() === 'table') {
       list.replaceChildren(jobsTable(byColumn));
@@ -1081,11 +1171,13 @@
       animateNext = !!liveState;
       return;
     }
+    clearFlights();
     const before = rememberPlaces(list);
     // Each column's scroll position, kept across the refresh.
     const scrolled = new Map();
     list.querySelectorAll('.ext-column[data-column]').forEach(box => {const area = box.querySelector('.ext-column-cards');if (area) scrolled.set(box.dataset.column, area.scrollTop);});
-    // Each column keeps its jobs in the order the links were added, so cards never reshuffle.
+    // To do keeps the order its links were added (or site priority); the rest keep the order
+    // their jobs were sent, so cards never reshuffle on their own.
     // The board fits the window both ways: five columns side by side on a wide window, three
     // over two rows on a medium one, two on a small one. Its height is set by fitBoard.
     // Every column has the same, fixed width: columns never change size as jobs move.
@@ -1102,6 +1194,106 @@
     animateNext = !!liveState;
   }
 
+  // ---------- Automatic mode ----------
+  // On, with a limit of N: the board works through To do by itself. It keeps at most N
+  // applications in In Progress; for each it does exactly what you would do by hand - Send,
+  // then Full auto - and when one leaves In Progress (it finished, it failed, or it now needs
+  // you) it sends the next card. Nothing new can happen to a job: automatic mode only decides
+  // when the same two buttons are pressed.
+  //
+  // Waiting on You frees its slot: that job is yours from then on, so the queue moves on.
+  //
+  // Pages are given time to load. A job whose tabs are still opening is left alone, a job is
+  // only started once nothing has changed on it for a moment (AUTO_SETTLE_MS), and a Full auto
+  // that stopped because a page was still loading is started again, up to AUTO_TRIES in all,
+  // since that is the one blocker that passes by itself.
+  const AUTO_SETTLE_MS = 4000, AUTO_TRIES = 3;
+  let autoBusy = false;
+  // How many times automatic mode has started Full auto on each job, so a job it cannot move is
+  // handed back to you instead of being pushed for ever.
+  const autoTries = new Map();
+  const autoLimit = () => currentProfile ? Math.min(10, Math.max(0, Math.trunc(Number(currentProfile.autoPilot) || 0))) : 0;
+  // The one blocker that goes away by itself: the page had not finished loading (or settling)
+  // when Full auto looked at it.
+  const loadingStall = job => (job.progress && job.progress.key) === 'full-auto-blocked' && /still loading|load timed out|loading/i.test((job.progress && job.progress.text) || '');
+  // Nothing is working on this job, and its pages have had a moment to settle.
+  function autoReady(job) {
+    if (!job || !isOpen(job)) return false;
+    if ((job.commands || []).length) return false;
+    if (job.progress && job.progress.level === 'busy') return false;
+    // A step of its own is in hand, even if it reported itself idle for a moment.
+    if (['full-auto','chatgpt-working','auto-filling'].includes((job.progress && job.progress.key) || '')) return false;
+    // Its Chrome windows are still being opened.
+    if (job.status === 'assigned') return false;
+    if (!browserOnline(job)) return false;
+    return Date.now() - (lastChange(job) || job.createdAt || 0) >= AUTO_SETTLE_MS;
+  }
+  async function driveAutomatic() {
+    if (!autoLimit() || autoBusy || !liveState || !currentProfile || (drag && drag.started)) return;
+    if (!liveState.connections.some(client => client.profileId === currentProfile.id && client.connected)) return;
+    autoBusy = true;
+    const active = token;
+    try {
+      const links = workflow.normalizeJobLinks(currentProfile.extensionJobLinks);
+      const running = [], unsent = [], stalled = [];
+      for (const link of links) {
+        const job = sentJob(link);
+        if (!job) {unsent.push(link);continue;}
+        const spent = (autoTries.get(job.id) || 0) >= AUTO_TRIES;
+        // A job automatic mode has given up on is yours now: it no longer holds a slot, so the
+        // queue keeps moving.
+        if (column(job) === 'progress' && !spent) running.push(job);
+        else if (loadingStall(job) && !spent) stalled.push(job);
+      }
+      // One thing per round, so each change is seen before the next is decided.
+      // 1. A job of its own that nothing is working on: carry it on with Full auto.
+      for (const job of [...running, ...stalled]) {
+        if (!autoReady(job)) continue;
+        autoTries.set(job.id, (autoTries.get(job.id) || 0) + 1);
+        const sent = await runCommand(job, 'fullAuto');
+        if (active === token && !sent) $('extension-dispatch-status').textContent = `Automatic mode could not start ${jobName(job)}; it is left for you.`;
+        return;
+      }
+      // 2. Room for another: send the next To do card, in the order To do shows them.
+      if (running.length >= autoLimit() || !unsent.length) return;
+      const next = sortMode() === 'site' ? unsent.slice().sort((a, b) => siteOf(a).rank - siteOf(b).rank)[0] : unsent[0];
+      await sendJob(next);
+    } catch (_) { /* the next round tries again */ } finally {autoBusy = false;}
+  }
+  // The switches automatic mode decides for you: it never stops to review a resume and it
+  // submits (the app enforces both, see extension-bridge.js). Yours are kept, and come back
+  // when it is turned off.
+  function syncAutoControls() {
+    const on = autoLimit() > 0, profile = currentProfile || {};
+    const toggle = $('extension-autopilot'), count = $('extension-autopilot-count');
+    if (toggle) {toggle.checked = on;toggle.disabled = !saveSetting;}
+    if (count) {
+      // Never while it is being typed in.
+      if (document.activeElement !== count) {
+        if (on) count.value = String(autoLimit());
+        else if (!count.value) count.value = '2';
+      }
+      count.disabled = !on || !saveSetting;
+    }
+    const note = $('extension-autopilot-note');if (note) note.hidden = !on;
+    const review = $('extension-review-resume');
+    if (review) {review.checked = on ? false : profile.fullAutoReviewResume === true;review.disabled = on || !saveSetting;}
+    const submit = $('extension-auto-submit');
+    if (submit) {submit.checked = on ? true : profile.autoSubmit === true;submit.disabled = on || !saveSetting;}
+  }
+  async function setAutoPilot(count) {
+    const limit = Math.min(10, Math.max(0, Math.trunc(Number(count) || 0)));
+    try {
+      await saveSetting({autoPilot:limit});
+      if (currentProfile) currentProfile.autoPilot = limit;
+      autoTries.clear();
+      syncAutoControls();
+      $('extension-dispatch-status').textContent = limit
+        ? `Automatic mode on: up to ${limit} application${limit === 1 ? '' : 's'} at a time, sent and run for you. Resumes are not reviewed and Submit is clicked for you.`
+        : 'Automatic mode off. Send and Full auto are yours again.';
+      if (limit) driveAutomatic();
+    } catch (error) {syncAutoControls();$('extension-dispatch-status').textContent = error.message;}
+  }
   async function refreshConnections() {
     if (!currentProfile || !window.api || !window.api.extensionState || pollBusy) return;
     const active = token;
@@ -1142,6 +1334,10 @@
       if ((linked > 0) !== (lastLinked > 0) || lastLinked === null) $('extension-pairing').open = linked === 0;
       lastLinked = linked;
       renderJobs(workflow.normalizeJobLinks(currentProfile.extensionJobLinks));
+      syncAutoControls();
+      // Automatic mode acts on what this poll just read. Its own calls to refresh are no-ops
+      // while this one is still running, so it cannot drive itself in a loop.
+      await driveAutomatic();
     } catch (error) {if (active === token) $('extension-bridge-notice').textContent = error.message;}
     finally {pollBusy = false;}
   }
@@ -1174,6 +1370,14 @@
     // The job's details panel closes from its × button, a click beside it, or Escape.
     if (document.querySelectorAll) document.querySelectorAll('[data-job-details-close]').forEach(node => node.addEventListener('click', closeDetails));
     if (document.addEventListener) document.addEventListener('keydown', event => {if (event.key === 'Escape' && detailsJobId && $('resume-review')?.classList.contains('hidden') !== false) closeDetails();});
+    $('extension-autopilot')?.addEventListener('change', event => setAutoPilot(event.target.checked ? Number($('extension-autopilot-count')?.value) || 2 : 0));
+    // The number is the limit itself: changing it while automatic mode is on raises or lowers
+    // how many run together straight away.
+    $('extension-autopilot-count')?.addEventListener('change', event => {
+      const limit = Math.min(10, Math.max(1, Math.trunc(Number(event.target.value) || 0)));
+      event.target.value = String(limit);
+      if (autoLimit()) setAutoPilot(limit);
+    });
     $('extension-review-resume').addEventListener('change', async event => {
       const on = event.target.checked;
       try {
@@ -1266,10 +1470,8 @@
     saveLinks = onSave;
     editProfile = onEdit;
     saveSetting = onSetting || null;
-    const review = $('extension-review-resume');
-    if (review) {review.checked = profile.fullAutoReviewResume === true;review.disabled = !saveSetting;}
-    const autoSubmit = $('extension-auto-submit');
-    if (autoSubmit) {autoSubmit.checked = profile.autoSubmit === true;autoSubmit.disabled = !saveSetting;}
+    autoTries.clear();
+    syncAutoControls();
     $('extension-job-links').value = workflow.normalizeJobLinks(profile.extensionJobLinks).join('\n');
     $('extension-links-status').textContent = '';
     $('extension-save-links').disabled = false;

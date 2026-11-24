@@ -101,6 +101,65 @@ test('DOCX retrieval serves only the assigned job generated file to its linked e
   const result=await s.send('/v1/jobs/'+job.id+'/docx',undefined,owner.token);
   assert.equal(result.status,200);assert.equal(result.body.name,'resume.docx');assert.deepEqual(Buffer.from(result.body.base64,'base64'),content);
   assert.equal((await s.send('/v1/jobs/'+job.id+'/docx?path=another-file',undefined,owner.token)).status,404);
+  // It says which resume it is, and that it was written from the job description the job holds
+  // now, so the right file going to the job site can be checked rather than assumed.
+  assert.equal(result.body.resume.company,'Acme');
+  assert.equal(result.body.fromCurrentJd,true);
+  assert.ok(result.body.exportedAt>0);
+  // Handing it over is recorded in the job's own history.
+  assert.match((s.bridge.dashboard('p1').jobs.find(j=>j.id===job.id).events||[]).map(event=>event.text).join(' | '),/resume\.docx handed to Owner for upload: .*Acme/);
+  // The job description cannot change behind the resume's back: once the files exist a new JD
+  // is refused, so an uploaded resume always belongs to the description it was written from,
+  // and the served file says so.
+  const reread=await s.send('/v1/jobs/'+job.id+'/jd',{company:'Acme',description:'Build something else entirely'},owner.token);
+  assert.equal(reread.status,409);assert.match(reread.body.error,/already exported/);
+  assert.equal((await s.send('/v1/jobs/'+job.id+'/docx',undefined,owner.token)).body.fromCurrentJd,true);
+  // A DOCX that is no longer the file this job exported is refused, never uploaded in its name.
+  fs.writeFileSync(docxPath,Buffer.concat([content,Buffer.from('tampered')]));
+  const changed=await s.send('/v1/jobs/'+job.id+'/docx',undefined,owner.token);
+  assert.equal(changed.status,409);assert.match(changed.body.error,/not the file on disk/);
+});
+
+test('a resume exported from an unmatched reply is marked, and the DOCX served says so', async t => {
+  let docxPath;
+  const s=await service(t,{exportResume:async(profile,response)=>({resume:Resume.parse(response,profile),files:{path:'resume.pdf',docxPath,folder:path.dirname(docxPath)}})});
+  const owner=await s.pair('Owner');
+  const job=s.bridge.assign('p1','https://example.com/job',owner.id);
+  docxPath=path.join(s.dir,'resume.docx');
+  const resume={...Resume.seed(profiles[0]),company:'Acme',title:'Engineer',summary:'Valid summary.'};
+  fs.writeFileSync(docxPath,require('../src/main/docx').buildDocx(profiles[0],resume,{}));
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'Acme',description:'Build services.'},owner.token);
+  // Full auto with resume review off exports the newest reply in the job's own chat even when
+  // it cannot be matched to the request it was sent for. That is recorded, not hidden.
+  await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify(resume),source:'unmatched'},owner.token);
+  const served=await s.send('/v1/jobs/'+job.id+'/docx',undefined,owner.token);
+  assert.equal(served.status,200);
+  assert.equal(served.body.source,'unmatched');
+  assert.equal(served.body.resume.title,'Engineer');
+  const events=s.bridge.dashboard('p1').jobs.find(j=>j.id===job.id).events || [];
+  const note=events.find(event=>/^Resume written from/.test(event.text));
+  assert.ok(note,JSON.stringify(events.map(event=>event.text)));
+  assert.equal(note.level,'attention');assert.match(note.text,/could not be matched/);
+});
+
+test('automatic mode runs hands-off: no resume review and Submit is clicked, whatever is saved', async t => {
+  const s = await service(t), one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  const saved = {review:profiles[0].fullAutoReviewResume, submit:profiles[0].autoSubmit, autoPilot:profiles[0].autoPilot};
+  t.after(() => Object.assign(profiles[0],{fullAutoReviewResume:saved.review, autoSubmit:saved.submit, autoPilot:saved.autoPilot}));
+  // The profile's own switches: stop to review each resume, and never click Submit.
+  Object.assign(profiles[0],{fullAutoReviewResume:true, autoSubmit:false, autoPilot:0});
+  const off = await s.send('/v1/jobs/'+job.id,undefined,one.token);
+  assert.equal(off.body.fullAutoReviewResume,true);assert.equal(off.body.autoSubmit,false);
+  // Automatic mode on: the browser is told to carry on without review and to submit, so a job
+  // it runs never waits for a person. The saved switches are untouched underneath.
+  profiles[0].autoPilot = 2;
+  const on = await s.send('/v1/jobs/'+job.id,undefined,one.token);
+  assert.equal(on.body.fullAutoReviewResume,false);assert.equal(on.body.autoSubmit,true);
+  assert.equal(profiles[0].fullAutoReviewResume,true);assert.equal(profiles[0].autoSubmit,false);
+  // A nonsense limit is no limit at all.
+  profiles[0].autoPilot = -3;
+  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.autoSubmit,false);
 });
 
 test('each browser runs one profile: its own pairing code links it, and other profiles cannot send to it', async t => {
@@ -159,6 +218,32 @@ test('a company entered when exporting is saved on a job that has none', async t
   const resume = {...Resume.seed(profiles[0]),company:'',summary:'Valid summary.'};
   const typed = await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify(resume),company:'Typed Co'},one.token);
   assert.equal(typed.status,200,JSON.stringify(typed.body));assert.equal(typed.body.company,'Typed Co');
+});
+
+test('the company you typed is the one the resume export is given', async t => {
+  const seen = [];
+  // As the app's exporter does: the company typed for this job wins over the resume JSON's,
+  // and names the folder the resume is written to.
+  const s = await service(t,{exportResume:async(profile,response,job) => {
+    seen.push(job.company);
+    const parsed = Resume.parse(response,profile);
+    const company = String(job.company || '').trim() || String(parsed.company || '').trim();
+    return {resume:{...parsed,company}, files:{path:'resume.pdf',docxPath:'resume.docx',jdPath:'JD.txt',folder:company || 'No company - Engineer'}};
+  }});
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'',title:'Engineer',description:'Build services.'},one.token);
+  // Typed in the app (the company dialog, or the company on the card) while ChatGPT wrote the
+  // resume. The export must be given it, not export under "No company - ..." instead.
+  s.bridge.setCompany('p1',job.id,'Typed Co');
+  const resume = {...Resume.seed(profiles[0]),company:'',summary:'Valid summary.'};
+  const done = await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify(resume)},one.token);
+  assert.equal(done.status,200,JSON.stringify(done.body));
+  assert.deepEqual(seen,['Typed Co']);
+  const after = s.bridge.dashboard('p1').jobs.find(j => j.id === job.id);
+  assert.equal(after.company,'Typed Co');
+  // The exported resume itself carries that company, so the folder is named after it.
+  assert.equal(done.body.resume.company,'Typed Co');
 });
 
 test('the app sends a job step to its browser, which runs it and reports back', async t => {

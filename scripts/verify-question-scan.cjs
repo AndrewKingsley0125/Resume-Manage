@@ -23,9 +23,11 @@ const cases=[
   {name:'radios under a plain question take the question text',
     html:`<form><div><p>Are you legally authorized to work here?</p>${radios('auth')}</div></form>`,
     check:fields=>assert.deepEqual(labels(fields),['Are you legally authorized to work here?'])},
-  {name:'a consent question without a fieldset stays manual',
+  // Agreements and consents are answered for you (you agree: see core.mjs), so they keep their
+  // question text and are not left for you. Only a CAPTCHA, a drawn signature and a password are.
+  {name:'a consent question without a fieldset is answered for you, with its question kept',
     html:`<form><div><p>Do you consent to a background check?</p>${radios('consent')}</div></form>`,
-    check:fields=>assert.equal(fields[0].manualOnly,true)},
+    check:fields=>{assert.deepEqual(labels(fields),['Do you consent to a background check?']);assert.equal(fields[0].manualOnly,false);}},
   {name:'questions sharing a section fieldset keep their own text',
     html:`<form><fieldset><legend>Voluntary Self-Identification</legend><div><p>Veteran?</p>${radios('v')}</div><div><p>Disability?</p>${radios('d')}</div></fieldset></form>`,
     check:fields=>assert.deepEqual(labels(fields),['Veteran?','Disability?'])},
@@ -63,9 +65,9 @@ const cases=[
   {name:'a nested select does not add its options to the label',
     html:`<form><label>Country<select name="c"><option value="u">Uruguay</option><option value="c">Canada</option></select></label></form>`,
     check:fields=>{assert.deepEqual(labels(fields),['Country']);assert.deepEqual(fields[0].options,['Uruguay','Canada']);}},
-  {name:'Ashby button choices keep the question and stay manual for consent',
+  {name:'Ashby button choices keep the question, and a consent among them is answered for you',
     html:`<form><div class="ashby-application-form-field-entry"><div class="ashby-application-form-question-title">Do you consent to a background check?</div><button type="button" data-option="y">Yes</button><button type="button" data-option="n">No</button></div></form>`,
-    check:fields=>{assert.deepEqual(labels(fields),['Do you consent to a background check?']);assert.equal(fields[0].manualOnly,true);}},
+    check:fields=>{assert.deepEqual(labels(fields),['Do you consent to a background check?']);assert.equal(fields[0].manualOnly,false);}},
 
   {name:"Ashby's Yes / No buttons (no type attribute, hidden checkbox) are one question and are clicked without submitting",
     html:`<form id="f"><div class="ashby-application-form-field-entry"><label class="ashby-application-form-question-title" for="q1">Will you now or in the future require sponsorship?</label><div class="ashby-application-form-input-yesno"><button class="ashby-application-form-input-yesno-option" aria-pressed="false" data-option="yes">Yes</button><button class="ashby-application-form-input-yesno-option" aria-pressed="false" data-option="no">No</button><input type="checkbox" tabindex="-1" name="q1"></div></div><button class="ashby-application-form-submit-button">Submit Application</button></form>`,
@@ -104,7 +106,7 @@ const cases=[
   {name:'a question with consent fine print after its question mark is still answered',
     html:`<form><fieldset><legend>Are you, or your close relative, currently employed by Deloitte? By answering Yes, I consent to receive text messages about my job application.</legend>${radios('d')}</fieldset>
       <fieldset><legend>Do you consent to complete identity verification?</legend>${radios('c')}</fieldset><label><input type="checkbox" name="smsConsent">Send me texts</label></form>`,
-    check:fields=>assert.deepEqual(fields.map(field=>field.manualOnly),[false,true,true])},
+    check:fields=>assert.deepEqual(fields.map(field=>field.manualOnly),[false,false,false])},
   {name:'a posting with no form opens its application from the Apply button, never from a search form',
     html:`<form role="search"><input name="q"><button>Apply</button></form><main><h1>Engineer</h1><button type="button" data-testid="Apply now" id="apply">Apply now</button></main>`,
     setup:`window.opened=0;document.getElementById('apply').addEventListener('click',()=>{opened++;});`,
@@ -228,22 +230,85 @@ const cases=[
   {name:'"select all that apply" dropdowns allow several answers',
     html:`<form><label for="r">Race (select all that apply):</label><input id="r" role="combobox"></form>`,
     check:fields=>assert.equal(fields[0].answerFormat,'multiple')},
-  {name:'a privacy notice dropdown stays manual',
+  {name:'a privacy notice dropdown is acknowledged for you',
     html:`<form><label for="p">Applicant Privacy Notice</label><input id="p" role="combobox"></form>`,
-    check:fields=>assert.equal(fields[0].manualOnly,true)},
+    check:fields=>assert.equal(fields[0].manualOnly,false)},
+  // The box a site offers to read your resume and fill the form from it is the one the resume
+  // belongs in. Its wording differs per site, so it is found by the words around the upload.
+  {name:'an autofill card whose heading sits above the dropzone is the resume upload',
+    html:`<form data-ui="application-form"><div data-ui="application-section">
+      <h3>Autofill application</h3>
+      <div data-ui="dropzone"><label>Upload a file<input type="file" accept=".pdf,.docx"></label></div>
+      <div><label>Résumé<input type="file" data-testid="input-resume" accept=".pdf,.docx"></label></div>
+      </div><label>First name<input name="f"></label></form>`,
+    check:fields=>{
+      const files=fields.filter(field=>field.type==='file');
+      assert.deepEqual(files.map(field=>[field.label,!!field.autofill,!!field.resumeUpload,!!field.manualOnly]),
+        [['Autofill application with resume',true,true,false],['Résumé',false,true,false]]);
+    }},
+  {name:'a step whose heading says Autofill with Resume marks its one upload',
+    html:`<h2>Autofill with Resume</h2><form><div data-automation-id="fileUpload"><p>Upload a file or drag and drop here</p><input type="file"></div></form>`,
+    check:fields=>assert.deepEqual(fields.filter(field=>field.type==='file').map(field=>[field.label,!!field.autofill,!!field.resumeUpload]),[['Autofill application with resume',true,true]])},
+  {name:'a box offering to fill the form from a resume is found without the word autofill',
+    html:`<form><div class="parse-box"><p>Upload your resume and we'll fill in the form for you.</p><input type="file"></div>
+      <label>Resume<input type="file" data-testid="input-resume"></label><label>First name<input name="f"></label></form>`,
+    check:fields=>assert.deepEqual(fields.filter(field=>field.type==='file').map(field=>[field.label,!!field.autofill,!!field.resumeUpload]),
+      [['Autofill application with resume',true,true],['Resume',false,true]])},
+  {name:'plain resume and cover-letter uploads are not taken for an autofill box',
+    html:`<form><p>Attach your resume and cover letter below.</p><label>Resume<input type="file"></label>
+      <label>Cover letter<input type="file"></label><label>First name<input name="f"></label></form>`,
+    check:fields=>assert.deepEqual(fields.filter(field=>field.type==='file').map(field=>[field.label,!!field.autofill,!!field.resumeUpload]),
+      [['Resume',false,true],['Cover letter',false,false]])},
+  // After a submit attempt, "the form is gone" is what tells the background the application
+  // went through when the site prints nothing. A step that merely came next must not read that
+  // way, or a job still being applied for is marked Done and its windows close.
+  {name:'a review step with one question and a Submit button is not a finished submission',
+    state:true,
+    html:`<form><label>Signature<input name="s"></label><button type="submit">Submit application</button></form>`,
+    check:state=>assert.deepEqual([state.confirmed,state.pending,state.formGone],[false,true,false])},
+  {name:'an all but empty page still offering Next is not a finished submission',
+    state:true,
+    html:`<div><p>Loading your application</p><button>Next</button></div>`,
+    check:state=>assert.deepEqual([state.confirmed,state.pending,state.formGone],[false,true,false])},
+  {name:'a page the site cleared and left no buttons on reads as the form gone',
+    state:true,
+    html:`<div><p>Application reference 4821</p><a href="/jobs">Back to jobs</a></div>`,
+    check:state=>assert.deepEqual([state.confirmed,state.pending,state.formGone],[false,false,true])},
+  {name:"a site's confirmation message is a submission whatever else the page holds",
+    state:true,
+    html:`<div><h1>Thanks for applying!</h1><form><label>Keep in touch<input name="e"></label><button>Submit</button></form></div>`,
+    check:state=>{assert.equal(state.confirmed,true);assert.match(state.confirmation,/thanks for applying/);}},
+  // "Apply" on a posting opens the application; it is not the button that sends one. Taking it
+  // for the final button moved jobs to Done and closed their windows on the first click.
+  {name:"a posting Apply button is not the application's final button",
+    finalBtn:true,
+    html:`<header><form role="search"><input name="q" placeholder="Search jobs"></form></header>
+      <main><h1>Staff Engineer</h1><p>Build reliable systems.</p><button type="button">Apply</button></main>`,
+    check:button=>assert.equal(button,null)},
+  {name:"a form's own Apply button is its final button",
+    finalBtn:true,
+    html:`<form><label>First name<input name="f"></label><label>Last name<input name="l"></label>
+      <label>Email<input name="e"></label><button type="submit">Apply</button></form>`,
+    check:button=>assert.deepEqual(button,{clicked:'Apply'})},
+  {name:'a Submit application button is the final button even on a short page',
+    finalBtn:true,
+    html:`<form><label>Email<input name="e"></label><button type="submit">Submit application</button></form>`,
+    check:button=>assert.deepEqual(button,{clicked:'Submit application'})},
 ];
 
 async function load(win,host) {
   await win.loadURL(`https://${host}/`);
   await win.webContents.executeJavaScript(tools);
 }
-function scan(win,{html,setup='',discover=false,fill='',after=''}) {
+function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false}) {
   return win.webContents.executeJavaScript(`(async()=>{
     document.body.innerHTML=${JSON.stringify(html)};
     const host=document.getElementById('host');
     if(host)host.attachShadow({mode:'open'}).innerHTML='<label>Inside shadow<input name="s"></label>';
     ${setup}
     const fields=ResumeApplyPage.scan().fields;
+    if(${state})return ResumeApplyPage.submitState(${JSON.stringify(before)});
+    if(${finalBtn})return ResumeApplyPage.finalButton();
     if(${!!fill}){const filled=await ResumeApplyPage.fill((${fill || 'null'})(fields));return {fields,filled,after:await (${after || 'null'})()};}
     return ${discover}?(await ResumeApplyPage.discoverOptions()).fields:fields;
   })()`);

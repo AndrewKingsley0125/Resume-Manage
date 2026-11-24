@@ -180,82 +180,99 @@ async function rememberSubmitted(message,sender) {
   await rememberSite(await request(jobPath(id)),fields,message.values.map(item=>({id:`${frameId}:${item.id}`,value:item.value})));
 }
 // ---------- Submission tracking ----------
-// You clicked a final Submit yourself on the job page. For two minutes the tab is checked for a
-// confirmation ("Thank you for applying", "Application submitted") that was not on the page
-// before the click, through any page it moves to. Seen: the job is marked submitted, so it
-// moves to Done in Resume Manager, and its tabs close a little later, as Complete does.
-const SUBMIT_WATCH_MS = 120000, SUBMIT_CHECK_MS = 2000, SUBMIT_CLOSE_MS = 10000;
+// A final Submit was clicked on the job page, by you or by Auto-click Submit. For half a minute
+// the tab is checked for a confirmation ("Thank you for applying", "Application submitted") that
+// was not on the page before the click, through any page it moves to. Seen: the job is marked
+// submitted, so it moves to Done in Resume Manager, and its tabs close a little later, as
+// Complete does. Not seen, the job stays open for you to finish and its windows stay up.
+// The form going away is only taken as a submission when the page it was on is gone too and
+// stays gone over several checks (SUBMIT_GONE_CHECKS), so a step that loaded slowly, or one
+// holding a single question, never closes an application that is not finished.
+const SUBMIT_CHECK_MS = 2000, SUBMIT_CLOSE_MS = 10000, SUBMIT_VERIFY_MS = 30000, SUBMIT_GONE_CHECKS = 3;
 const watchingSubmit = new Set();
 async function submitClicked(message,sender) {
   const tabId=sender.tab?.id;
   const [id,run]=Object.entries(await runs()).find(([,item])=>item.jobTabId===tabId) || [];
   if(!id)return;
-  await optimisticSubmit(id,run,message.clicked || 'Submit',Array.isArray(message.before) ? message.before.map(String) : [],{auto:false});
+  await submitAttempt(id,run,message.clicked || 'Submit',Array.isArray(message.before) ? message.before.map(String) : [],{auto:false,url:message.url || ''});
 }
-// You (or Auto-click Submit) clicked the application's final button: the job moves to Done at
-// once, and the tab is still watched so a confirmation the site shows upgrades the reason and
-// closes the windows. A second click keeps what the page showed before the first.
-async function optimisticSubmit(id,run,clicked,before,{auto=false}={}) {
+// You (or Auto-click Submit) clicked the application's final button. The job is NOT moved to
+// Done yet: the tab is watched until the submission is confirmed (a new confirmation message, or
+// the form closing). If it never confirms, the job is left needing a manual step, not Done.
+// `url` is the page the button was on, the form's own frame included.
+async function submitAttempt(id,run,clicked,before,{auto=false,url=''}={}) {
   const job=await request(jobPath(id)).catch(()=>null);
   if(!job || ['completed','unlinked'].includes(job.status))return false;
-  if(run?.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
-  if(run?.responseMonitor)await saveRun(id,{responseMonitor:{...run.responseMonitor,status:'cancelled'}});
-  const earlier=run.submitWatch && Date.now()-run.submitWatch.at<SUBMIT_WATCH_MS ? run.submitWatch.before || [] : [];
+  const earlier=run.submitWatch && Date.now()-run.submitWatch.at<SUBMIT_VERIFY_MS ? run.submitWatch.before || [] : [];
   const merged=[...new Set([...earlier,...before])];
-  await saveRun(id,{submitWatch:{at:Date.now(),before:merged,optimistic:true,auto}});
-  await request(jobPath(id) + '/complete',{confirmed:true,outcome:'submitted',reason:`${auto ? 'Auto-submit clicked' : 'you clicked'} "${clicked}"`}).catch(()=>{});
-  chrome.runtime.sendMessage({event:'fill-progress',id,message:`Marked as submitted (${auto ? 'auto-submit clicked' : 'you clicked'} "${clicked}"). Moved to Done; watching for the site's confirmation.`}).catch(()=>{});
+  await saveRun(id,{submitWatch:{at:Date.now(),before:merged,clicked,auto,url}});
+  chrome.runtime.sendMessage({event:'fill-progress',id,message:`Submitting ("${clicked}"). Confirming the application went through.`}).catch(()=>{});
   watchSubmission(id).catch(()=>{});
   return true;
 }
-// The confirmation messages the job tab shows now, in every frame; null when the tab is gone.
-async function pageConfirmations(tabId) {
-  try {await chrome.tabs.get(tabId);} catch (_) {return null;}
+// What the job tab shows after a submit attempt, across every frame: a new confirmation message,
+// the total application fields still present, whether a step button or a loading page says the
+// application is still open, and the pages its frames are on. null when the tab is gone.
+const noState={confirmed:false,confirmation:'',fields:0,loading:false,pending:false,urls:[],formGone:false};
+async function submitStateOf(tabId,before) {
+  let tab;try {tab=await chrome.tabs.get(tabId);} catch (_) {return null;}
+  // A tab still loading has no form yet; that is not the application form going away.
+  if(tab.status==='loading')return {...noState,loading:true};
   try {
-    // The page may have moved on since the click: the tools are put on the new page first.
     await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['page-tools.js']});
-    const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:()=>{try {return globalThis.ResumeApplyPage.confirmations();} catch (_) {return [];}}});
-    return [...new Set(results.flatMap(item=>Array.isArray(item.result) ? item.result : []))];
+    const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:(seen)=>{try {return globalThis.ResumeApplyPage.submitState(seen);} catch (_) {return null;}},args:[before || []]});
+    const states=results.map(item=>item.result).filter(Boolean);
+    if(!states.length)return {...noState};
+    const hit=states.find(state=>state.confirmed);
+    const fields=states.reduce((total,state)=>total+(state.fields || 0),0);
+    const loading=states.some(state=>state.loading),pending=states.some(state=>state.pending);
+    return {confirmed:!!hit,confirmation:hit?.confirmation || '',fields,loading,pending,urls:states.map(state=>state.url).filter(Boolean),formGone:!loading && !pending && fields<2};
   } catch (_) {
-    // A page still loading, or a frame the extension cannot read: the top page alone.
-    return page(tabId,'confirmations').catch(()=>[]);
+    const state=await page(tabId,'submitState',[before || []]).catch(()=>null);
+    return state?{...noState,...state,urls:[state.url].filter(Boolean)}:{...noState};
   }
 }
 async function watchSubmission(id) {
   if(watchingSubmit.has(id))return;
   watchingSubmit.add(id);
   try {
+    let gone=0;
     for(;;) {
       const run=(await runs())[id],watch=run?.submitWatch;
       if(!watch)return;
-      if(Date.now()-watch.at>SUBMIT_WATCH_MS){
-        await saveRun(id,{submitWatch:null});
-        // The job is already in Done (marked when the button was clicked); no confirmation came,
-        // so its windows are closed now and the user can reopen the site if the submit failed.
-        closeRunWindows(run,SUBMIT_CLOSE_MS);
-        chrome.runtime.sendMessage({event:'fill-progress',id,message:'Moved to Done. The site showed no explicit confirmation within two minutes; these windows will close.'}).catch(()=>{});
+      if(Date.now()-watch.at>SUBMIT_VERIFY_MS) {
+        // The submission was never confirmed (the form is still up, or the site stayed silent):
+        // the job is left needing a manual step, not moved to Done, and its windows stay open.
+        await saveRun(id,{submitWatch:null,autoSummary:{text:`Needs you: "${watch.clicked}" was clicked, but the application was not confirmed submitted. Check the page, fix any errors and submit, then click Confirm application ended.`,needsYou:true}});
+        chrome.runtime.sendMessage({event:'fill-progress',id,message:`"${watch.clicked}" was clicked, but the submission could not be confirmed. The job is left for you to finish on the page.`}).catch(()=>{});
         return;
       }
-      const shown=await pageConfirmations(run.jobTabId);
-      if(shown===null){await saveRun(id,{submitWatch:null});return;}
-      const fresh=shown.filter(item=>!(watch.before || []).includes(item));
-      if(fresh.length)return await onSubmitConfirmed(id,fresh[0]);
+      const state=await submitStateOf(run.jobTabId,watch.before);
+      if(state===null){await saveRun(id,{submitWatch:null});return;}
+      // A new confirmation message is a sure success. Without one, the form must have gone and
+      // the page it was on must have been left, over several checks in a row: a next step that
+      // was still loading, or one asking a single question, keeps the application open instead.
+      if(state.confirmed)return await onSubmitSucceeded(id,watch,state);
+      const left=!watch.url || !state.urls.includes(watch.url);
+      gone=state.formGone && left?gone+1:0;
+      if(gone>=SUBMIT_GONE_CHECKS)return await onSubmitSucceeded(id,watch,state);
       await new Promise(resolve=>setTimeout(resolve,SUBMIT_CHECK_MS));
     }
   } finally {watchingSubmit.delete(id);}
 }
-async function onSubmitConfirmed(id,shown) {
+// The submission is confirmed: move the job to Done and close its windows.
+async function onSubmitSucceeded(id,watch,state) {
   const run=(await runs())[id];
   await saveRun(id,{submitWatch:null});
   const job=await request(jobPath(id)).catch(()=>null);
-  // Usually already Done (marked when the button was clicked); complete it if a confirmation
-  // appeared without a click having been seen.
   if(job && !['completed','unlinked'].includes(job.status)) {
     if(run?.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
     if(run?.responseMonitor)await saveRun(id,{responseMonitor:{...run.responseMonitor,status:'cancelled'}});
-    await request(jobPath(id) + '/complete',{confirmed:true,outcome:'submitted',reason:`the site confirmed it ("${shown}")`}).catch(()=>{});
+    const reason=state.confirmation?`the site confirmed it ("${state.confirmation}")`:`"${watch.clicked}" was submitted and the form closed`;
+    await request(jobPath(id) + '/complete',{confirmed:true,outcome:'submitted',reason}).catch(()=>{});
   }
-  chrome.runtime.sendMessage({event:'fill-progress',id,message:`The site confirmed your application ("${shown}"). Moved to Done; these windows close in a few seconds.`}).catch(()=>{});
+  const how=state.confirmation?`The site confirmed your application ("${state.confirmation}").`:`Your application was submitted ("${watch.clicked}").`;
+  chrome.runtime.sendMessage({event:'fill-progress',id,message:`${how} Moved to Done; these windows close in a few seconds.`}).catch(()=>{});
   closeRunWindows(run,SUBMIT_CLOSE_MS);
 }
 // Closes a finished job's application tab, its ChatGPT tab and its Resume Apply window. Only
@@ -467,7 +484,10 @@ async function collectMonitoredResponse(message,sender) {
       if(!detail.files) {
         const result=await readResumeJson(run,detail.resumePrompt,{quiet:true});
         matched=!!result.matched;
-        await saveRun(message.id,{pendingResumeResponse:result.response,pendingResumeUrl:result.url});
+        // Whether this reply is provably the answer to this job's own resume request (its own
+        // conversation, its own sent message or request reference), kept with the reply so the
+        // export can record where the resume came from.
+        await saveRun(message.id,{pendingResumeResponse:result.response,pendingResumeUrl:result.url,pendingResumeMatched:!!result.matched});
       }
       await saveRun(message.id,{responseMonitor:{...monitor,status:'ready'}});
       if(run.fullAuto?.active) {
@@ -611,14 +631,26 @@ async function completePicks(id,run,response) {
   const results=[...run.pendingFillResults,...unresolved,...await fillFields(id,run,requested)];
   return settleFill(id,await getRun(id),results,{allowPicks:false});
 }
+// One resume upload box, named so the same box is never filled twice across Auto-fill passes
+// while a second box on the same page (a site with both an autofill box and a resume field)
+// still gets the resume.
+const uploadKey=field=>`${field.pageUrl}|${field.autofill?'autofill':'resume'}|${field.label}`;
+// Uploads this job's own generated resume. The app serves the DOCX by this job's id and checks
+// it against what it exported for the job, so another job's resume, or a file changed on disk
+// since it was written, is never attached: such a file is refused and the error is shown here
+// instead. Returns how to name what went in, so it can be checked at a glance.
 async function uploadResumeField(id,run,field) {
   const file=await request(jobPath(id)+'/docx');
   const results=await page(run.jobTabId,'fill',[[{...field,id:field.localId,file}]],field.frameId);
   if(results[0]?.error)throw new Error(results[0].error);
   const upload=await page(run.jobTabId,'uploadFinished',[field.localId],field.frameId);
   if(upload.status!=='done')throw new Error(`${upload.message} Attach it on the form yourself, then continue.`);
-  await saveRun(id,{resumeUploadedUrl:field.pageUrl,resumeReplaced:false});
+  await saveRun(id,{resumeUploadedUrl:field.pageUrl,resumeUploadedFields:[...new Set([...(run.resumeUploadedFields || []),uploadKey(field)])],resumeReplaced:false});
   await page(run.jobTabId,'settled').catch(()=>{});
+  const named=[file.resume?.title,file.resume?.company].filter(Boolean).join(' at ');
+  const when=file.exportedAt?new Date(file.exportedAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'';
+  const doubt=file.source==='unmatched'?". It came from the newest reply in this job's ChatGPT chat, which could not be matched to this job's own request: check it in the app":'';
+  return `resume.docx${named?` (${named})`:''}${when?`, written at ${when}`:''}${file.fromCurrentJd===false?'. It was written from an earlier reading of the job description: write the resume again if the page has changed':''}${doubt}`;
 }
 // One click: read the form, upload the resume, get answers, fill, and repeat for
 // any questions the answers reveal, then Next. Submit stays with the user unless
@@ -652,14 +684,32 @@ async function autoFillPage(id) {
     }
     await saveRun(id,{autopilot:{...current.autopilot,previousPage:null}});
     current=await getRun(id);
-    const resume=current.fields.find(field=>field.type==='file' && field.resumeUpload && !field.manualOnly);
-    // A resume already attached on this page (by you or the site) is left as it is.
-    if(resume && (current.resumeReplaced || !resume.answered && current.resumeUploadedUrl!==resume.pageUrl)) {
+    // The resume goes in the site's "autofill with resume" box first where it has one: the site
+    // reads it, fills the form from it and usually attaches it. A plain resume field the site
+    // leaves empty after that is uploaded to as well, so a site offering both ends up with the
+    // resume attached. A resume already attached on this page (by you or the site) is left as
+    // it is, and no box is uploaded to twice. A newly exported resume replaces what is there.
+    const replaced=!!current.resumeReplaced;
+    const uploaded=new Set();
+    for(let pass=0;pass<2;pass++) {
+      current=await getRun(id);
+      const already=new Set(current.resumeUploadedFields || []);
+      const boxes=(current.fields || []).filter(field=>field.type==='file' && field.resumeUpload && !field.manualOnly);
+      const target=[...boxes.filter(field=>field.autofill),...boxes.filter(field=>!field.autofill)]
+        .find(field=>{const key=uploadKey(field);return !uploaded.has(key) && (replaced || !field.answered && !already.has(key));});
+      if(!target)break;
       const job=await request(jobPath(id));
       let note='Resume not uploaded: generate and export it first.';
-      if(job.files?.docx)try {await uploadResumeField(id,current,resume);await scanQuestions(id,{auto:true});note='';}catch(error){note=`Resume not uploaded: ${error.message}`;}
+      if(job.files?.docx)try {
+        const what=await uploadResumeField(id,current,target);
+        uploaded.add(uploadKey(target));
+        // Says which resume went into which box, so the right one can be checked at a glance.
+        chrome.runtime.sendMessage({event:'fill-progress',id,message:`Uploaded ${what} to "${target.label}".`}).catch(()=>{});
+        await scanQuestions(id,{auto:true});note='';
+      }catch(error){note=`Resume not uploaded: ${error.message}`;}
       current=await getRun(id);
       await saveRun(id,{autopilot:{...current.autopilot,note}});
+      if(note)break;
     }
     return await autoFillStep(id);
   }catch(error){await saveRun(id,{autopilot:null});throw error;}
@@ -786,8 +836,8 @@ async function lastPage(id,run,frameId) {
   const clicked=await page(run.jobTabId,'clickSubmit',[],frameId).catch(()=>null);
   if(!clicked)return finishAutoFill(id,{closing:'Auto-click Submit is on, but no Submit or Apply button was found on this page. Check the form, then submit it yourself.'});
   const before=Array.isArray(clicked.before)?clicked.before.map(String):[];
-  await optimisticSubmit(id,run,clicked.clicked,before,{auto:true});
-  return finishAutoFill(id,{submitted:clicked.clicked,closing:`Clicked "${clicked.clicked}" and moved the job to Done. Watching for the site's confirmation; if the page shows errors instead, fix them and submit yourself.`});
+  await submitAttempt(id,run,clicked.clicked,before,{auto:true,url:clicked.url || ''});
+  return finishAutoFill(id,{submitted:clicked.clicked,closing:`Clicked "${clicked.clicked}". Confirming the application went through; the job moves to Done once it is confirmed, otherwise it is left for you to finish.`});
 }
 async function finishAutoFill(id,{submitted=null,closing='This is the last page Auto-fill can reach. Check the form, then click Submit yourself.'}={}) {
   const run=await getRun(id),autopilot=run.autopilot || {filled:0,failed:[],note:''};
@@ -802,7 +852,7 @@ async function finishAutoFill(id,{submitted=null,closing='This is the last page 
   parts.push(closing);
   // Kept so the app shows how Auto-fill ended until the next run.
   const needsYou=!!autopilot.note || autopilot.failed.length>0 || blank.length>0 || manual.length>0;
-  await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Moved to Done.`:'Form filled. Check it, then submit it yourself.',needsYou}});
+  await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Confirming the submission.`:'Form filled. Check it, then submit it yourself.',needsYou}});
   return {message:parts.join(' '),done:true};
 }
 // Carries on with Auto-fill once the user is past a CAPTCHA, sign-in or code, even when no
@@ -927,9 +977,11 @@ async function fullAutoResumeReady(id,matched) {
 }
 // Exports the collected resume for Full auto; returns how Full auto stopped if it failed.
 async function exportPendingResume(id,response) {
-  try {await request(jobPath(id)+'/resume',{response});}
+  const run=await getRun(id).catch(()=>null);
+  const source=run?.pendingResumeMatched?'matched':'unmatched';
+  try {await request(jobPath(id)+'/resume',{response,source});}
   catch (error) {return stopFullAuto(id,'resume',`The resume could not be exported: ${error.message}`,{failed:true});}
-  await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null});
+  await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,pendingResumeMatched:false});
   return null;
 }
 async function waitComplete(tabId) {
@@ -1414,7 +1466,11 @@ async function command(message) {
     }
     // A resume whose JSON names no hiring company is exported as it is, with the company blank.
     const company=action==='confirmResume' && typeof message.company==='string' ? message.company.trim().slice(0,250) : '';
-    const job=await request(jobPath(id)+'/resume',{response,...(detail.files?{replace:true}:{}),...(company?{company}:{})});
+    // Where this resume came from, kept on the job so the file uploaded to a job site can be
+    // traced back: you reviewed and confirmed it, or it is ChatGPT's reply to this job's own
+    // request (a reply that could not be matched is never exported without your confirmation).
+    const source=action==='confirmResume' || message.response ? 'confirmed' : 'matched';
+    const job=await request(jobPath(id)+'/resume',{response,source,...(detail.files?{replace:true}:{}),...(company?{company}:{})});
     // Full auto stopped only so you could review this resume: it carries on with the application.
     if(action==='confirmResume' && run.fullAutoBlocker?.stage==='resume' && run.fullAutoBlocker.review && !detail.files) {
       await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,fullAuto:{active:true,stage:'questions',startedAt:Date.now()},fullAutoBlocker:null,...(run.responseMonitor?.kind==='resume'?{responseMonitor:{...run.responseMonitor,status:'ready'}}:{})});
@@ -1422,7 +1478,7 @@ async function command(message) {
       return {...outcome,job,message:`Resume exported. ${outcome.message}`};
     }
     // A replaced resume is uploaded again on the form, over the old file.
-    await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,...(detail.files?{resumeUploadedUrl:null,resumeReplaced:true}:{}),...(run.responseMonitor?.kind==='resume'?{responseMonitor:{...run.responseMonitor,status:'ready'}}:{})});
+    await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,pendingResumeMatched:false,...(detail.files?{resumeUploadedUrl:null,resumeUploadedFields:[],resumeReplaced:true}:{}),...(run.responseMonitor?.kind==='resume'?{responseMonitor:{...run.responseMonitor,status:'ready'}}:{})});
     return {job,message:detail.files?'Resume replaced with the revised one. Auto-fill uploads it on the form next time.':'PDF, DOCX, and JD.txt exported by Resume Manager.'};
   }
   if (action === 'scan') return scanQuestions(id);
@@ -1472,14 +1528,14 @@ async function command(message) {
     await requireReady(run);
     const field=(run.fields || []).find(field=>field.id===message.fieldId);
     if(!field || field.type!=='file' || !field.resumeUpload || field.manualOnly)throw new Error('Scan the resume upload field first.');
-    await uploadResumeField(id,run,field);
+    const what=await uploadResumeField(id,run,field);
     // The upload can change the form, so read it again once the site settles.
     try {
       const rescan=await scanQuestions(id);
-      return {message:`Uploaded resume.docx. ${rescan.message}`};
+      return {message:`Uploaded ${what}. ${rescan.message}`};
     }catch(_){
       await saveRun(id,{fields:[],answers:[],answerReceipt:null,answerFieldIds:null});
-      return {message:'Uploaded resume.docx. After the site finishes processing it, scan again before filling the remaining answers.'};
+      return {message:`Uploaded ${what}. After the site finishes processing it, scan again before filling the remaining answers.`};
     }
   }
   if (action === 'fill') {

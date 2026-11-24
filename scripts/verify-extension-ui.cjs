@@ -66,10 +66,12 @@ app.whenReady().then(async () => {
     assert.ok(!scan.fields.some(f=>f.label==='Submit application'));
     assert.equal(scan.fields.find(f=>f.type==='file').resumeUpload,true);
     const first = scan.fields.find(f=>f.label==='First name');
+    // An agreement is answered for you (you agree), so it is not left for the user; only a
+    // CAPTCHA, a drawn signature and a password stay manual.
     const consent = scan.fields.find(f=>f.label.includes('I agree'));
-    assert.ok(consent.manualOnly);
-    const fill = await page.webContents.executeJavaScript(`ResumeApplyPage.fill(${JSON.stringify([{id:first.id,scanId:scan.scanId,answer:'Jane'},{id:consent.id,scanId:scan.scanId,answer:'Yes'}])})`);
-    assert.equal(fill[0].filled,true);assert.ok(fill[1].error);
+    assert.equal(consent.manualOnly,false);
+    const fill = await page.webContents.executeJavaScript(`ResumeApplyPage.fill(${JSON.stringify([{id:first.id,scanId:scan.scanId,answer:'Jane'},{id:consent.id,scanId:scan.scanId,answer:consent.options[0]}])})`);
+    assert.equal(fill[0].filled,true);assert.equal(fill[1].filled,true);
     assert.equal(await page.webContents.executeJavaScript('document.querySelector("#name").value'),'Jane');
     assert.equal(await page.webContents.executeJavaScript('window.submitted'),false);
     await page.webContents.executeJavaScript('history.pushState({},"","/different");');
@@ -376,6 +378,13 @@ app.whenReady().then(async () => {
     const tinyPng='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
     bridgeState.jobs[0]={...bridgeState.jobs[0],page:{title:'Acme - Staff Engineer',icon:tinyPng},progress:{text:'',level:'idle',key:'',at:Date.now()}};
     await wait(manager,`${stepButtons}==="fullAuto,prepare"`);
+    // Nothing needs it any more, so it leaves Waiting on You for In Progress. A card that
+    // changed column is followed across the board: a copy flies over it (the card itself is
+    // clipped by its column), the column it arrives in lights up, and a label on the card names
+    // where it went.
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.closest("[data-column]").dataset.column`),'progress');
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelector(".job-moved-tag")?.textContent || ""`),'→ In Progress');
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.closest("[data-column]").classList.contains("is-receiving")`),true);
     assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelector(".job-avatar img").src.startsWith("data:image/png")`),true);
     bridgeState.jobs[0]={...bridgeState.jobs[0],status:'resume-exported'};
     await wait(manager,`${stepButtons}==="auto,scan"`);
@@ -385,7 +394,9 @@ app.whenReady().then(async () => {
     // On the next refresh it stays put, without glowing again.
     await new Promise(resolve=>setTimeout(resolve,3500));
     assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.classList.contains("is-arrived")`),false);
-    await manager.webContents.executeJavaScript(`${jobCard}.querySelector('[data-action="auto"]').click()`);
+    assert.equal(await manager.webContents.executeJavaScript(`!${jobCard}.querySelector(".job-moved-tag") && !${jobCard}.closest("[data-column]").classList.contains("is-receiving") && !document.querySelector(".job-move-ghost")`),true);
+    // A step you start turns a circle on its own button, so which step is running is clear.
+    assert.equal(await manager.webContents.executeJavaScript(`(()=>{const button=${jobCard}.querySelector('[data-action="auto"]');button.click();return !!button.querySelector(".job-spinner");})()`),true);
     await wait(manager,'/Auto-fill sent to/.test(document.querySelector("#extension-dispatch-status").textContent)');
     assert.deepEqual(commands,[{profileId:'extension',jobId:'j1',action:'auto'}]);
     // Selecting a row must not change its size.
@@ -462,6 +473,61 @@ app.whenReady().then(async () => {
     for(let i=0;i<30 && data[1].fullAutoReviewResume!==true;i++)await new Promise(resolve=>setTimeout(resolve,100));
     assert.equal(data[1].fullAutoReviewResume,true);
     console.log('PASS: the Full auto resume review switch is saved on the profile.');
+    // Every column but To do puts the card sent first at its top, so each column is worked
+    // through in the order its jobs were pushed, whatever order their links sit in.
+    bridgeState.jobs=[bridgeState.jobs[0],
+      {id:'j3',profileId:'extension',connectionId:'c1',url:'https://jobs.example.test/second',title:'Second sent',status:'completed',createdAt:Date.now()-20000,events:[]},
+      {id:'j4',profileId:'extension',connectionId:'c1',url:'https://jobs.example.test/first',title:'First sent',status:'completed',createdAt:Date.now()-90000,events:[]}];
+    // The later-sent job's link is added first, so only the order they were sent can put the
+    // first-sent card on top.
+    await manager.webContents.executeJavaScript(`(()=>{document.querySelector('#extension-links-edit').click();const box=document.querySelector('#extension-job-links');box.value=['https://jobs.example.test/job','https://jobs.example.test/second','https://jobs.example.test/first'].join(String.fromCharCode(10));box.dispatchEvent(new Event('input'));document.querySelector('#extension-save-links').click();})()`);
+    const doneCards = '#extension-job-list [data-column=\"done\"] .job-card';
+    await wait(manager,`document.querySelectorAll('${doneCards}').length===2`);
+    assert.deepEqual(await manager.webContents.executeJavaScript(`[...document.querySelectorAll('${doneCards} .job-card-title')].map(node=>node.textContent)`),['First sent','Second sent']);
+    console.log('PASS: the board puts the card sent first at the top of every column but To do.');
+    // Automatic mode: the board sends and runs applications by itself, as many at a time as the
+    // number beside its switch, and starts the next one when a running job finishes or comes
+    // back to you. Both of the hands-off switches are decided for you while it is on.
+    const assigns=[];
+    ipcMain.handle('extension:assign',(_e,args)=>{assigns.push(args);return {ok:true};});
+    const held=async (check,what)=>{for(let i=0;i<150 && !check();i++)await new Promise(resolve=>setTimeout(resolve,100));assert.ok(check(),what);};
+    const todoCards="#extension-job-list [data-column='todo'] .job-card";
+    const waitingCard="#extension-job-list [data-column='waiting'] .job-card";
+    bridgeState.jobs=[];
+    await manager.webContents.executeJavaScript(`(()=>{const box=document.querySelector('#extension-job-links');box.value=['https://jobs.example.test/a','https://jobs.example.test/b'].join(String.fromCharCode(10));box.dispatchEvent(new Event('input'));document.querySelector('#extension-save-links').click();})()`);
+    await wait(manager,`document.querySelectorAll("${todoCards}").length===2`);
+    // On, one at a time. The review switch (on from the check above) and Auto-click Submit are
+    // forced and locked while automatic mode runs.
+    await manager.webContents.executeJavaScript(`(()=>{document.querySelector('#extension-autopilot-count').value='1';document.querySelector('#extension-autopilot').click();})()`);
+    await held(()=>data[1].autoPilot===1,'automatic mode is saved on the profile');
+    assert.equal(await manager.webContents.executeJavaScript('(()=>{const r=document.querySelector("#extension-review-resume"),s=document.querySelector("#extension-auto-submit");return [r.checked,r.disabled,s.checked,s.disabled,!document.querySelector("#extension-autopilot-note").hidden].join()})()'),'false,true,true,true,true');
+    // It sends the first To do card by itself.
+    await held(()=>assigns.length===1,'automatic mode sends the first card');
+    assert.equal(assigns[0].url,'https://jobs.example.test/a');
+    assert.equal(assigns[0].profileId,'extension');
+    // That job holds the only slot while it is in progress: nothing else is sent.
+    const sentAt=Date.now();
+    bridgeState.jobs=[{id:'a1',profileId:'extension',connectionId:'c1',url:'https://jobs.example.test/a',title:'Role A',status:'assigned',createdAt:sentAt,events:[{at:sentAt,text:'Sent to Work Chrome',level:'info'}]}];
+    await new Promise(resolve=>setTimeout(resolve,4000));
+    assert.equal(assigns.length,1,'automatic mode keeps to its limit');
+    // Its pages are open and have been still for a moment: Full auto is started on it.
+    bridgeState.jobs=[{...bridgeState.jobs[0],status:'tabs-ready',events:[{at:Date.now()-20000,text:'Tabs open',level:'info'}]}];
+    await held(()=>commands.some(command=>command.jobId==='a1' && command.action==='fullAuto'),'Full auto is started by itself');
+    // The browser has taken that step, and then the job comes back to you. Waiting on You counts
+    // as finished, so the slot frees and the next card is sent.
+    bridgeState.jobs=[{...bridgeState.jobs[0],commands:[{id:'q1',action:'fullAuto',at:Date.now()}]}];
+    bridgeState.jobs=[{...bridgeState.jobs[0],commands:[],progress:{text:'Needs you: solve the CAPTCHA on the job page',level:'attention',key:'waiting-on-page',at:Date.now()}}];
+    await wait(manager,`document.querySelector("${waitingCard}")!==null`);
+    await held(()=>assigns.length===2,'the next card is sent once a slot frees');
+    assert.equal(assigns[1].url,'https://jobs.example.test/b');
+    // Off again: the switches it decided for you go back to what you had saved.
+    await manager.webContents.executeJavaScript('document.querySelector("#extension-autopilot").click()');
+    await held(()=>data[1].autoPilot===0,'automatic mode is saved off');
+    assert.equal(await manager.webContents.executeJavaScript('(()=>{const r=document.querySelector("#extension-review-resume"),s=document.querySelector("#extension-auto-submit");return [r.checked,r.disabled,s.checked,s.disabled].join()})()'),'true,false,false,false');
+    const settledAssigns=assigns.length;
+    await new Promise(resolve=>setTimeout(resolve,4000));
+    assert.equal(assigns.length,settledAssigns,'nothing is sent once automatic mode is off');
+    console.log('PASS: automatic mode sends and runs applications by itself, to its limit, and frees a slot when a job comes back to you.');
     bridgeState.connections=[];bridgeState.jobs=[];
     // One bar for both modes: the profile, Manual or Auto, and its template and settings.
     assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#ws-mode-auto").getAttribute("aria-checked")+","+document.querySelector("#ws-mode-manual").getAttribute("aria-checked")'),'true,false');

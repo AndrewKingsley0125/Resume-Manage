@@ -1369,11 +1369,15 @@ app.whenReady().then(async () => {
     buildPrompt,
     exportResume: async (profile, response, job, {replace = false} = {}) => {
       const resume = Resume.parse(response, profile);
-      // The hiring company is only ever the one ChatGPT's resume JSON names; when it names none
-      // the company stays blank and the folder gets a free "No company - {job title}" name.
-      const named = String(resume.company || '').trim();
-      resume.company = safePathSegment(named) ? named : '';
-      const folder = resume.company || unnamedCompanyFolder(profile.saveFolder, job.title);
+      // The hiring company is never read off the job site: it is the one you typed for this job
+      // (the "Company name needed" dialog, or the company on its card), or else the one
+      // ChatGPT's resume JSON names. Yours wins, because you typed it for this job's resume and
+      // folder. Only when there is neither does the company stay blank and the folder get a
+      // free "No company - {job title}" name.
+      const named = String(resume.company || '').trim(), typed = String(job.company || '').trim();
+      const company = safePathSegment(typed) ? typed : safePathSegment(named) ? named : '';
+      resume.company = company;
+      const folder = company || unnamedCompanyFolder(profile.saveFolder, job.title);
       const result = await exportPdf({
         html: renderExtensionResume(profile, resume, job.style),
         saveFolder: profile.saveFolder,

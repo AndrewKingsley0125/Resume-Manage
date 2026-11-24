@@ -7,6 +7,14 @@ const { normalize: applicationDetails } = require('../shared/application-profile
 const PORT = 17373;
 const originPattern = /^chrome-extension:\/\/[a-p]{32}$/;
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+// What a generated DOCX is, so the file handed to a browser can be checked against the one this
+// job exported: its length and content digest. A job description's fingerprint ignores spacing
+// and case, so a page redrawn with the same words still counts as the same description.
+const fileStamp = file => {try {const bytes = fs.readFileSync(file);return {bytes:bytes.length, sha256:digest(bytes)};} catch (_) {return null;}};
+const jdStamp = jd => {const words = String(jd || '').replace(/\s+/g, ' ').trim().toLowerCase();return words ? digest(words).slice(0, 32) : '';};
+// Automatic mode's limit on a profile: how many applications it runs at once (0, or missing, is
+// off). Saved profiles are plain JSON, so it is read the same careful way everywhere.
+const autoPilot = profile => {const count = Math.trunc(Number(profile && profile.autoPilot) || 0);return count > 0 ? Math.min(count, 10) : 0;};
 const fail = (message, status = 400) => Object.assign(new Error(message), {status});
 const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
 
@@ -173,9 +181,14 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       // blank, and Resume Manager asks for it when the resume is reviewed.
       prompt += '\n\nHIRING COMPANY RULE: Set the top-level "company" to the hiring company only when the job description above names it explicitly. If it does not, or the name is ambiguous, return exactly "company": "". Do not guess it, and do not take it from research, the job link, a recruiting agency, a job board, or the candidate\'s employers.';
     }
+    // Automatic mode (the board sends and runs applications by itself, several at a time) runs
+    // hands-off by definition: it never stops to review a resume, and it submits. Those two
+    // switches are therefore forced while it is on, whatever the profile has saved, so turning
+    // it off brings the saved settings back.
+    const hands = autoPilot(profile) > 0;
     return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), resume:job.resume || null,
-      fullAutoReviewResume:profile?.fullAutoReviewResume === true,
-      autoSubmit:profile?.autoSubmit === true,
+      fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,
+      autoSubmit:hands || profile?.autoSubmit === true,
       files:job.files ? {pdf:job.files.path, docx:job.files.docxPath, jd:job.files.jdPath} : null};
   }
   async function action(client, id, kind, body) {
@@ -190,7 +203,23 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       if(job.files.folder && path.dirname(absolute)!==path.resolve(job.files.folder))throw fail('Invalid generated-file location.',403);
       let stat;try{stat=fs.lstatSync(absolute);}catch(_){throw fail('Generated DOCX no longer exists. Export it again.',404);}
       if(!stat.isFile() || stat.isSymbolicLink() || stat.size>10*1024*1024)throw fail('Generated DOCX is not available for upload.',409);
-      return {name:'resume.docx',type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',base64:fs.readFileSync(absolute).toString('base64')};
+      const bytes=fs.readFileSync(absolute);
+      // A browser is only ever handed the very file this job exported. One that no longer
+      // matches what was written (overwritten, rebuilt elsewhere, or edited) is refused rather
+      // than uploaded to a job site under this job's name.
+      const stamp=job.docxStamp;
+      if(stamp && stamp.sha256 && (bytes.length!==stamp.bytes || digest(bytes)!==stamp.sha256))
+        throw fail('The DOCX exported for this job is not the file on disk any more. Export the resume again before uploading it.',409);
+      // Whether it was written from the job description this job holds now: a description read
+      // again after the resume was exported means the resume is for the older one.
+      const fromCurrentJd=!stamp || !stamp.jd || stamp.jd===jdStamp(job.jd);
+      const named=[job.resume && job.resume.title, job.resume && job.resume.company].filter(Boolean).join(' at ');
+      // Kept in the job's own history, so which resume went to the job site can be checked.
+      logEvent(job, `resume.docx handed to ${client.name || 'the browser'} for upload${named ? ': ' + named : ''}${fromCurrentJd ? '' : ' - written from an earlier job description; write the resume again to match the page'}`, fromCurrentJd ? 'info' : 'attention');
+      persist();
+      return {name:'resume.docx',type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',base64:bytes.toString('base64'),
+        resume:{company:(job.resume && job.resume.company) || '', title:(job.resume && job.resume.title) || ''},
+        exportedAt:(stamp && stamp.at) || null, fromCurrentJd, source:(stamp && stamp.source) || ''};
     }
     // What the job is doing right now, for the app's status view. Allowed during other work.
     if (kind === 'progress') {
@@ -248,6 +277,13 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         // The hiring company ChatGPT named in the resume JSON is the job's company.
         if (String(result.resume && result.resume.company || '').trim()) job.company = text(result.resume.company, 250).trim();
         job.files = result.files;job.resume = result.resume;job.status = replacing && job.status !== 'jd-received' ? job.status : 'resume-exported';job.error = '';delete job.failure;
+        // What was exported, to check the DOCX against when a browser asks for it later: the
+        // file's own digest, a fingerprint of the job description it was written from, and
+        // where the resume came from.
+        const sources = {confirmed:'you reviewed and confirmed it', matched:"ChatGPT's reply to this job's own resume request", unmatched:"the newest reply in this job's ChatGPT conversation, which could not be matched to this job's request"};
+        const source = Object.keys(sources).includes(body.source) ? body.source : '';
+        job.docxStamp = {at:now(), jd:jdStamp(job.jd), source, ...(fileStamp(job.files && job.files.docxPath) || {})};
+        if (source) logEvent(job, `Resume written from ${sources[source]}`, source === 'unmatched' ? 'attention' : 'info');
         logEvent(job, replacing ? 'Resume replaced with the revised one (PDF and DOCX)' : 'Resume exported (PDF and DOCX)');persist();return detail(job);
       } catch (e) {job.error = e.message;job.failure = {message:`Resume export failed: ${e.message}`, at:now()};logEvent(job, `Resume export failed: ${e.message}`, 'error');persist();throw fail(e.message, e.status || 400);} finally {busy.delete(id);}
     }

@@ -212,8 +212,39 @@
 }
 .job-card.is-arrived { animation: job-card-arrived 900ms ease-out 120ms; }
 .job-card.is-arrived .job-stage.is-current { transform-origin: left center; animation: job-stage-fill 600ms cubic-bezier(0.2, 0.8, 0.2, 1) 200ms both; }
+
+/* A step that is running: a small turning circle on its button, and beside the card's status
+   while the job works on its own. It takes the colour of the text it sits in. */
+@keyframes job-spin { to { rotate: 360deg; } }
+.job-spinner { display: inline-block; flex: none; width: 12px; height: 12px; border: 2px solid currentColor;
+  border-top-color: transparent; border-radius: 50%; opacity: 0.75; animation: job-spin 620ms linear infinite; }
+.btn .job-spinner { width: 11px; height: 11px; }
+.job-menu-item .job-spinner { margin-right: 6px; vertical-align: -1px; }
+
+/* A card that moved to another column. The card itself is clipped by its column, so the move is
+   shown by a copy flying over the board (.job-move-ghost, placed and animated in script) while
+   the card waits invisibly where it landed (.is-flying). It then lands with a ring in its new
+   column's colour (.is-moved), the column it arrived in lights up (.is-receiving), and a short
+   label on the card names that column (.job-moved-tag). */
+.job-card.is-flying { opacity: 0; }
+.job-move-ghost { position: fixed; z-index: 80; margin: 0; pointer-events: none; transform-origin: center;
+  box-shadow: 0 22px 48px -12px rgba(0, 0, 0, 0.5), 0 0 1px rgba(0, 0, 0, 0.3) !important; }
+@keyframes job-card-moved {
+  0% { box-shadow: inset 0 0 0 2px var(--col-solid, var(--accent)), 0 0 0 0 var(--accent-shadow); }
+  70% { box-shadow: inset 0 0 0 2px var(--col-solid, var(--accent)), 0 0 0 9px transparent; }
+  100% { box-shadow: inset 0 0 0 0 transparent, 0 0 0 0 transparent; }
+}
+.job-card.is-moved { animation: job-card-moved 1200ms ease-out; }
+@keyframes job-moved-tag { 0% { opacity: 0; translate: 0 6px; } 15%, 70% { opacity: 1; translate: 0 0; } 100% { opacity: 0; translate: 0 -4px; } }
+.job-moved-tag { position: absolute; top: -9px; left: 10px; z-index: 2; pointer-events: none; border-radius: 999px;
+  padding: 1px 7px; font-size: 10px; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap;
+  color: var(--jr-card); background: var(--col-solid, var(--accent)); box-shadow: 0 2px 6px -2px rgba(0, 0, 0, 0.45);
+  animation: job-moved-tag 1600ms ease-out both; }
+.ext-column.is-receiving { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--col-solid, var(--accent)) 55%, transparent); }
+.ext-column.is-receiving .ext-column-head { filter: brightness(1.06) saturate(1.1); }
 @media (prefers-reduced-motion: reduce) {
-  .job-card, .job-card .job-stage { animation: none !important; transition: none !important; }
+  .job-card, .job-card .job-stage, .job-moved-tag, .job-spinner { animation: none !important; transition: none !important; }
+  .job-card.is-flying { opacity: 1; }
 }
 
 

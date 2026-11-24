@@ -1,5 +1,5 @@
 (() => {
-  const version=43;
+  const version=44;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -678,36 +678,56 @@
     const found=fields.map(field=>scanned.get(field.id)?.el).filter(Boolean);
     const missed=[...root.querySelectorAll('[data-automation-id^="formField-"]')].filter(block=>visible(block) && !found.some(el=>block.contains(el)));
     if(missed.length)console.warn('[Resume Apply] questions with no recognised control:',missed.map(block=>({question:text(block.querySelector('label,legend')) || text(block).slice(0,120),html:block.outerHTML.slice(0,2000)})));
-    // Workable's "Autofill application" box reads the resume, fills the form from it and attaches
-    // it. The resume goes there, never in the form's own resume field. The box is found by its own
-    // text or data-ui name: the nearest container of the file input, up to one holding another upload.
-    if(adapter[1]==='workable') {
-      const autofillBox=input=>{
-        for(let node=input.parentElement,depth=0;node && depth<8 && node!==document.body;node=node.parentElement,depth++) {
-          if(node.querySelectorAll('input[type="file"]').length>1)return null;
-          if(/auto-?fill/i.test(node.getAttribute('data-ui') || '') || /\bauto-?fill\b/i.test(text(node)))return node;
+    // Many sites offer an upload that reads your resume and fills the application from it:
+    // Workable's "Autofill application", Workday's "Autofill with Resume", or wording such as
+    // "Upload your resume to fill in the form". The naming differs per site but it means the
+    // same thing, so the resume goes there first: the site then fills the form and usually
+    // attaches the resume itself. Found by the words around each upload rather than by site,
+    // since any site may offer one. A plain resume field the site leaves empty is still
+    // uploaded to afterwards (background.js).
+    {
+      const fillsForm=/auto-?(?:fill|complete|populate)|\b(?:fill|fills|filling|complete|completes|populate|populates|pre-?fill|pre-?populate|import|imports|parse|parses)\b[^.!?]{0,40}\b(?:form|application|fields?|details|info(?:rmation)?|profile|questions|answers)\b|\b(?:form|application|fields?|details|info(?:rmation)?)\b[^.!?]{0,40}\b(?:auto-?filled|filled in|filled out|completed for you|pre-?filled|pre-?populated)\b/i;
+      const resumeWord=/resume|r[e\u00e9]sum[e\u00e9]|\bcv\b|curriculum vitae|linked ?in/i;
+      const otherFile=/cover.?letter|portfolio|transcript|photo|headshot|certificat|licen[cs]e|diploma|writing sample|reference letter/i;
+      const attrs=el=>['data-ui','data-testid','data-automation-id','data-qa','id','name','class'].map(name=>el?.getAttribute?.(name) || '').join(' ');
+      // The largest block around an upload that holds no other upload: that upload's own box.
+      const ownBox=input=>{
+        let box=input.parentElement;
+        for(let node=input.parentElement,depth=0;node && depth<6 && node!==document.body;node=node.parentElement,depth++) {
+          if(node.querySelectorAll('input[type="file"]').length>1)break;
+          box=node;
         }
-        return null;
+        return box;
       };
-      const autofill=[...document.querySelectorAll('input[type="file"]')].map(input=>({input,box:!input.disabled && !siteFurniture(input) && autofillBox(input)})).find(item=>item.box);
+      const uploads=[...document.querySelectorAll('input[type="file"]')].filter(input=>!input.disabled && !siteFurniture(input));
+      // The words that belong to one upload: its own label and attributes, its box, and the one
+      // or two blocks before the box, which is where a heading above it sits. "near" is only
+      // those; "far" adds the step's own heading, which on a page with a single upload is about
+      // that upload (Workday's "Autofill with Resume" step, whose box says only "Upload a file").
+      const wordsOf=input=>{
+        const box=ownBox(input),parts=[label(input),attrs(input)];
+        if(box) {
+          parts.push(attrs(box),text(box));
+          for(let sibling=box.previousElementSibling,i=0;sibling && i<2;sibling=sibling.previousElementSibling,i++)
+            if(!sibling.querySelector('input,select,textarea'))parts.push(text(sibling));
+        }
+        const near=parts.join(' ').replace(/\s+/g,' ').slice(0,2000);
+        const heading=uploads.length===1?[...document.querySelectorAll('h1,h2,h3,[data-automation-id*="pageHeader" i],[role="heading"]')].filter(visible).map(text).join(' '):'';
+        return {near,far:`${near} ${heading}`.replace(/\s+/g,' ').slice(0,3000)};
+      };
+      // "Autofill" says it outright. Softer wording ("upload your resume and we'll fill the
+      // form") counts only when the resume is named next to the upload itself, so a plain
+      // "Attach a file" on a page that merely says "fill out the form below" is not mistaken
+      // for one.
+      const autofill=uploads.filter(input=>!otherFile.test(label(input)+' '+attrs(input))).map(input=>({input,...wordsOf(input)}))
+        .find(item=>/auto-?(?:fill|populate)/i.test(item.far) || fillsForm.test(item.far) && resumeWord.test(item.near));
       if(autofill) {
-        for(const field of fields)if(field.type==='file' && field.resumeUpload && scanned.get(field.id)?.el!==autofill.input){field.resumeUpload=false;field.manualOnly=true;}
         let field=fields.find(item=>scanned.get(item.id)?.el===autofill.input);
         if(!field){add(autofill.input,'file',[autofill.input]);field=fields[fields.length-1];}
-        Object.assign(field,{label:'Autofill application with resume',resumeUpload:true,manualOnly:false,autofill:true,required:false});
-        scanned.get(field.id).uploadBox=autofill.box;
-      }
-    }
-    // Workday's "Autofill with Resume" step: its one upload box ("Upload a file or drag and
-    // drop here") is for the resume, which Workday reads to fill the application. Known by the
-    // step's own heading, since the box's label never says "resume".
-    if(adapter[1]==='workday') {
-      const heading=[...document.querySelectorAll('h1,h2,h3,[data-automation-id*="pageHeader" i],[role="heading"]')].filter(visible).map(text).join(' ');
-      const uploads=[...document.querySelectorAll('input[type="file"]')].filter(input=>!input.disabled && !siteFurniture(input));
-      if(/\bautofill with (?:my )?resume\b|\bupload (?:your |a )?resume\b/i.test(heading) && uploads.length===1) {
-        let field=fields.find(item=>scanned.get(item.id)?.el===uploads[0]);
-        if(!field){add(uploads[0],'file',[uploads[0]]);field=fields[fields.length-1];}
-        Object.assign(field,{label:'Autofill with resume',resumeUpload:true,manualOnly:false,autofill:true});
+        Object.assign(field,{resumeUpload:true,manualOnly:false,autofill:true});
+        // A short label naming the resume is kept; a whole instruction sentence is not a question.
+        if(!(field.label.length<=40 && resumeWord.test(field.label)))field.label='Autofill application with resume';
+        scanned.get(field.id).uploadBox=ownBox(autofill.input);
       }
     }
     // Questions in the order the page shows them, including dropdown buttons found last.
@@ -1275,12 +1295,22 @@
     // Navigation links are not submit buttons; a link acting as a button (role=button or #/js
     // href) is. Header, nav, footer and cookie banners never hold the form's final button.
     const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true'
-      && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]')
+      && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i],[class*="comment" i],[class*="feedback" i],[class*="chat" i],[id*="comment" i],[id*="feedback" i]')
       && !(el.matches('a[href]') && el.getAttribute('role')!=='button' && !/^(?:#|javascript:)/i.test(el.getAttribute('href') || ''));
     const inForm=button=>button.type==='submit' && button.form?.querySelector('input:not([type="hidden"]),textarea,select');
+    // A control labelled only "Apply" or "Apply now" is usually the posting's own Apply, which
+    // opens the application rather than sending one. It counts as the form's final button only
+    // where the page really holds an application to send: without this, clicking Apply on a
+    // posting (secure6.saashr.com and other UKG careers pages) was taken as a submission, which
+    // moved the job to Done and closed its windows before the form had even opened.
+    const questions=[...document.querySelectorAll(FIELD_SELECTOR)].filter(el=>
+      (el.type==='file' || el.type==='checkbox' || el.type==='radio' || visible(el))
+      && !el.closest('header,nav,footer,[role="banner"],[role="navigation"],[role="contentinfo"],[role="search"]')
+      && !/search|newsletter|subscri/i.test(`${el.name || ''} ${el.id || ''} ${el.getAttribute('placeholder') || ''}`)).length;
+    const openOnly=el=>/^apply(?: now)?$/i.test(label(el)) && questions<3;
     // Per-site: a known final-button selector for this site wins (adapter[6]).
     if(adapter[6]) {
-      const site=[...document.querySelectorAll(adapter[6])].filter(usable);
+      const site=[...document.querySelectorAll(adapter[6])].filter(el=>usable(el) && !openOnly(el));
       if(site.length)return site.find(inForm) || site.find(button=>final.test(label(button))) || site[0];
     }
     // Otherwise search this site's application form first (adapter[4]), then the whole page,
@@ -1289,7 +1319,7 @@
     const form=document.querySelector(adapter[4]);
     for(const scope of [form, document].filter(Boolean)) {
       const buttons=[...scope.querySelectorAll('button,input[type="submit"],[role="button"],a[role="button"],a[href]')]
-        .filter(el=>usable(el) && final.test(label(el)));
+        .filter(el=>usable(el) && final.test(label(el)) && !openOnly(el));
       if(!buttons.length)continue;
       return buttons.find(inForm) || buttons.find(button=>/^submit/i.test(label(button))) || buttons[0];
     }
@@ -1302,7 +1332,34 @@
     if(!button)return null;
     return {clicked:(text(button) || button.value || button.getAttribute('aria-label') || 'Submit').replace(/\s+/g,' ').trim()};
   }
-  // Returns the confirmations already shown, so only a new one counts as the site accepting it.
+  // The one definition of "the application's final button": an element counts as a real submit
+  // only when it is (or wraps, or sits inside) the button submitButton() picks. A stray "Submit"
+  // on a side widget, an Enter-press, or an intermediate button is therefore never a submission.
+  function isFinalSubmit(el) {
+    if(!el || el.nodeType!==1)return false;
+    const button=submitButton();
+    return !!button && (el===button || el.contains(button) || button.contains(el));
+  }
+  // What the page shows after a submit attempt, so the background can tell a real submission
+  // from a validation-blocked one, or from a step that simply came next: a new confirmation
+  // message, whether the application is still open here, and the page this frame is on.
+  // `before` is the confirmations seen at click time.
+  function submitState(before) {
+    const now=confirmations();
+    const fresh=now.filter(item=>!(before || []).includes(item));
+    const fields=fieldCount(document);
+    // A page still being drawn has no fields yet, which is not the form going away.
+    const loading=document.readyState!=='complete';
+    // A step button still on the page means the application is still open, even where few
+    // fields are left: a review step, an upload-only step, or a page part-way through loading.
+    const name=el=>(text(el) || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+    const stepName=/^(?:next|next step|next page|continue|save (?:and|&) (?:continue|next)|back|go back|previous(?: step)?|review|review (?:your |my )?(?:application|answers)|submit|submit (?:my |your |the )?application|send(?: (?:my |the ))?application|complete(?: (?:my |the ))?application|complete|finish(?: (?:my |the )?application)?|upload|upload (?:a |your )?(?:file|resume|r[e\u00e9]sum[e\u00e9]|cv)|attach|attach (?:a |your )?(?:file|resume)|choose file|add file)$/i;
+    const pending=[...document.querySelectorAll('button,input[type="submit"],input[type="button"],[role="button"],a[role="button"]')]
+      .some(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]') && stepName.test(name(el)));
+    return {confirmed:fresh.length>0, confirmation:fresh[0] || '', fields, loading, pending, url:location.href, formGone:!loading && !pending && fields<2};
+  }
+  // Returns the confirmations already shown, so only a new one counts as the site accepting it,
+  // and the page clicked from, so a submission that never left it is not taken as finished.
   function clickSubmit() {
     const button=submitButton();
     if(!button)return null;
@@ -1310,9 +1367,10 @@
     // Saves this page's answers for the site, as a Submit clicked by hand does.
     reportValues();
     const clicked=(text(button) || button.value || 'Submit').replace(/\s+/g,' ').trim();
+    const url=location.href;
     // After returning, because the click can replace this page.
     setTimeout(()=>button.click(),50);
-    return {clicked,before};
+    return {clicked,before,url};
   }
   async function settled() {
     if (document.readyState !== 'complete') throw new Error('Page is still loading. Retry after it finishes.');
@@ -1358,20 +1416,27 @@
   globalThis.ResumeApplyReportSubmit=reportSubmit;
   if(!globalThis.ResumeApplySubmitWatch) {
     globalThis.ResumeApplySubmitWatch=true;
-    document.addEventListener('submit',event=>{if(event.isTrusted){globalThis.ResumeApplyReport?.();globalThis.ResumeApplyReportSubmit?.();}},true);
+    document.addEventListener('submit',event=>{
+      if(!event.isTrusted)return;
+      globalThis.ResumeApplyReport?.();
+      // Only the form's own final button submitting counts; an Enter-press or an intermediate
+      // submit (its submitter is not the final button) leaves the job for a manual step.
+      if(isFinalSubmit(event.submitter)) {
+        const label=(text(event.submitter) || event.submitter.value || 'Submit').replace(/\s+/g,' ').trim();
+        globalThis.ResumeApplyReportSubmit?.(label);
+      }
+    },true);
     document.addEventListener('click',event=>{
       const button=event.isTrusted && event.target?.closest?.('button,input[type="submit"],[role="button"],a');
-      const name=button && (text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+      if(!button)return;
+      const name=(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
       if(!name)return;
-      // "Submit"/"Finish"/"Send application" are always the form's final action. "Apply" is only
-      // the final action when the application form is on the page; on a posting it opens the form.
-      const finalText=/\b(?:submit|send application|finish|complete application)\b/i;
-      const applyText=/^apply(?: now)?$/i;
-      if(finalText.test(name) || /\bapply\b/i.test(name))globalThis.ResumeApplyReport?.();
-      // A final click only marks the job submitted when the application form is on the page, so a
-      // stray "Submit" (a search box, a filter) on a form-less page never moves the job to Done.
-      if((finalText.test(name) || applyText.test(name)) && fieldCount(document)>=2)globalThis.ResumeApplyReportSubmit?.(name);
+      // Save this page's answers when the user acts on a submit/apply control.
+      if(/\b(?:submit|send application|finish|complete application)\b/i.test(name) || /\bapply\b/i.test(name))globalThis.ResumeApplyReport?.();
+      // The job is reported submitted only when the clicked control is the form's own final
+      // button (the same one Auto-fill would click), never a look-alike elsewhere on the page.
+      if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,clickNext,clickSubmit,finalButton,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
 })();
