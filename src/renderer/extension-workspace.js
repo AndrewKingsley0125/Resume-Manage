@@ -123,6 +123,13 @@
   // What a sent job is doing now, as its Resume Apply tab reports it: [text, level].
   // Whether the browser running a job is connected right now.
   const browserOnline = job => !!(liveState && liveState.connections.some(c => c.id === job.connectionId && c.connected));
+  // Steps that only bring a window to the front in Chrome: a click on a card, Show in Chrome,
+  // and Show details in Chrome. They change nothing about the application, so a job waiting for
+  // one of them is not working. Without this, clicking a card that needs you sent it to In
+  // Progress until Chrome had brought the window forward, and then back to Waiting on You.
+  const VIEWING_STEPS = ['focus', 'details'];
+  // A step waiting for the browser that will actually take the application further.
+  const pendingWork = job => (job.commands || []).some(command => !VIEWING_STEPS.includes(command.action));
   // A job that did not go through: ended as Failed, or open with its resume step failed.
   const failed = job => job.status === 'completed' ? job.outcome === 'failed' : !!job.failure;
   function jobState(job) {
@@ -132,7 +139,7 @@
     if (job.error) return [`Needs you: ${job.error}`, 'attention'];
     const progress = job.progress || {};
     // Nothing can be running while its browser is offline: don't show old progress as work.
-    if (liveState && !browserOnline(job) && (progress.level === 'busy' || (job.commands || []).length)) return ['Paused: Chrome is offline. Open Chrome to continue.', 'attention'];
+    if (liveState && !browserOnline(job) && (progress.level === 'busy' || pendingWork(job))) return ['Paused: Chrome is offline. Open Chrome to continue.', 'attention'];
     if (progress.text) return [progress.text, progress.level || 'idle'];
     return [NEXT_STEPS[job.status] || statusLabel(job.status), 'idle'];
   }
@@ -145,7 +152,7 @@
     if (job.status === 'unlinked') return 'Its browser was unlinked';
     if (job.failure) return 'A step failed';
     const progress = job.progress || {};
-    if (liveState && !browserOnline(job) && (progress.level === 'busy' || (job.commands || []).length)) return 'Paused: Chrome is offline';
+    if (liveState && !browserOnline(job) && (progress.level === 'busy' || pendingWork(job))) return 'Paused: Chrome is offline';
     if (job.error) return 'Needs you';
     return HEADLINES[progress.key] || STATUS_HEADLINES[job.status] || statusLabel(job.status);
   }
@@ -157,6 +164,47 @@
     return hours < 24 ? `${hours} h ago` : new Date(time).toLocaleDateString();
   }
   const el = (tag, className, text) => {const node = document.createElement(tag);if (className) node.className = className;if (text != null) node.textContent = text;return node;};
+  // ---------- Only what changed is redrawn ----------
+  // The board is built in full on every refresh (about twice a second while automatic mode
+  // runs), but putting a freshly built card in place of the one on screen restarts everything
+  // the browser shows for it: a card you are pointing at loses its hover for an instant, so its
+  // shadow and its menu button fade back in - the card looks like it sparks on every refresh.
+  // So each card, column heading and browser card is stamped with a fingerprint of exactly what
+  // it draws, and a refresh swaps in only the ones whose fingerprint changed.
+  function fingerprint(html) {
+    let a = 5381, b = 52711;
+    for (let index = 0; index < html.length; index++) {const code = html.charCodeAt(index);a = (a * 33 ^ code) >>> 0;b = (b * 131 + code) >>> 0;}
+    return `${html.length.toString(36)}-${a.toString(36)}-${b.toString(36)}`;
+  }
+  // The drawing of one node, or of several in a row, as a short fingerprint. Where there is no
+  // outerHTML to read (the stand-in DOM the tests use) nothing can be compared, so every
+  // drawing counts as a new one and the old behaviour - draw it all again - is kept.
+  let drawn = 0;
+  function printOf(nodes) {
+    const list = [].concat(nodes);
+    if (!list.length || list.some(node => typeof node.outerHTML !== 'string')) return `n${++drawn}`;
+    return fingerprint(list.map(node => node.outerHTML).join(''));
+  }
+  // Stamped before it goes on the page, so the stamp itself is never part of what it stamps.
+  const stamp = node => {node.dataset.print = printOf(node);return node;};
+  // A box with one child in it, drawn again only when what it says changes. The stamp is kept on
+  // the box, not on the child, so a child the page replaced itself (the company you are typing
+  // in) is left alone.
+  function patchOne(box, node) {
+    stamp(node);
+    if (box.dataset.print === node.dataset.print) return false;
+    box.replaceChildren(node);
+    box.dataset.print = node.dataset.print;
+    return true;
+  }
+  // Swaps only the children whose drawing changed. False when the list itself changed (a child
+  // added, removed or reordered): the caller draws the whole list again.
+  function patchChildren(area, fresh, keyOf) {
+    const live = [...area.children];
+    if (live.length !== fresh.length || live.some((node, index) => keyOf(node) !== keyOf(fresh[index]))) return false;
+    live.forEach((node, index) => {if (node.dataset.print !== fresh[index].dataset.print) node.replaceWith(fresh[index]);});
+    return true;
+  }
   // A small turning circle for work in hand: on the button of a step the browser is running,
   // and beside the card's status while the job works on its own. It takes the colour of the
   // text around it, so it suits a blue button, a grey one and a menu item alike.
@@ -219,7 +267,8 @@
       try {await window.api.extensionUnlink(client.id);await refreshConnections();} catch (e) {$('extension-dispatch-status').textContent = e.message;}
     });
     card.append(remove);
-    return card;
+    card.dataset.client = client.id;
+    return stamp(card);
   }
   // Steps the app can start for a job that is open in Chrome. Its browser runs each one
   // exactly like the same button in the job's Resume Apply window, and reports back here.
@@ -280,8 +329,9 @@
   }
   // Runs one step on a job, asking first where the step ends or exports something. Resolves
   // true when it was sent, false when you cancelled or it failed. Buttons and drops share it.
-  async function runCommand(job, action) {
+  async function runCommand(given, action) {
     {
+      const job = latest(given);
       if (action === 'complete' && !(await ask(job.exported && !job.failure
         ? {title:'Complete this application?', subject:jobName(job), message:'Do this after you submitted the application. It moves to Done, and its job tab, ChatGPT tab and Resume Apply window close.', confirmLabel:'Complete', tone:'success'}
         : {title:'Complete without a resume?', subject:jobName(job), message:'It has no exported resume, so it moves to Failed, not Done. Its job tab, ChatGPT tab and Resume Apply window close.', confirmLabel:'Move to Failed', tone:'danger'}))) return false;
@@ -296,7 +346,8 @@
     }
   }
   // Start over: back to To do at stage 1, its Chrome tabs closed and its progress cleared.
-  async function startOver(job) {
+  async function startOver(given) {
+    const job = latest(given);
     const files = job.exported ? ' Its exported resume and JD folder is deleted too.' : '';
     if (!(await ask({title:'Start this application over?', subject:jobName(job), message:`This stops it, closes its Chrome tabs, clears its progress and history, and puts it back in To do.${files}`, confirmLabel:'Start over', tone:'danger'}))) return false;
     const active = token;
@@ -320,13 +371,16 @@
   }
   // The hiring company, editable when the job description does not name it (or names it
   // wrongly). The resume and its folder use it.
-  function companyEditor(job, shown) {
+  function companyEditor(given, shown) {
+    const job = given;
     const button = el('button', 'job-card-company block max-w-full cursor-text truncate rounded-[3px] border border-transparent bg-transparent p-0 text-left text-xs text-jr-subtle hover:border-jr-border', shown || 'Add company');
     button.type = 'button';button.dataset.action = 'company';
     button.title = job.company ? 'Change the hiring company used for the resume and its folder' : 'The job description names no company: enter it for the resume and its folder';
     if (!shown) button.classList.add('!text-attention-ink');
     button.addEventListener('click', event => {
       event.stopPropagation();
+      // What the app last read, in case the company was named while this button sat here.
+      const job = latest(given);
       const input = el('input', 'job-company-input w-full rounded border border-line bg-bg px-1.5 py-0.5 text-xs text-ink outline-none focus:border-accent');
       input.value = job.company || shown || '';input.placeholder = 'Hiring company';input.setAttribute('aria-label', `Hiring company for ${jobName(job)}`);
       let done = false;
@@ -425,7 +479,8 @@
   }
   const prettyJson = text => {try {return JSON.stringify(JSON.parse(text), null, 2);} catch (_) {return text;}};
   const reviewText = () => reviewEdited != null ? reviewEdited : reviewOriginal;
-  function openReview(job) {
+  function openReview(given) {
+    const job = latest(given);
     reviewJobId = job.id;
     reviewOriginal = prettyJson(job.pendingResume || '');reviewEdited = null;reviewEditing = false;
     $('resume-review-for').textContent = jobName(job);
@@ -471,17 +526,20 @@
     const panel = $('resume-review');if (panel && panel.classList) panel.classList.add('hidden');
   }
   // The same "Company name needed" dialog as manual mode. Resolves with the name, or null.
-  function askCompany() {
+  function askCompany({value = '', error = ''} = {}) {
     return new Promise(resolve => {
       const modal = $('company-modal'), input = $('company-input'), confirmBtn = $('company-confirm');
       if (!modal || !input || !confirmBtn) {resolve(null);return;}
       const label = confirmBtn.textContent;
       confirmBtn.textContent = 'Export resume';
-      input.value = '';input.style.borderColor = '';
+      input.value = value;input.style.borderColor = error ? 'var(--danger)' : '';
+      const said = $('company-error');
+      if (said) {said.textContent = error;said.hidden = !error;}
       let settled = false;
       const finish = value => {
         if (settled) return;settled = true;
         modal.classList.add('hidden');confirmBtn.textContent = label;
+        if (said) {said.hidden = true;said.textContent = '';}
         confirmBtn.removeEventListener('click', onConfirm);input.removeEventListener('keydown', onKey);document.removeEventListener('keydown', onEscape, true);
         modal.querySelectorAll('[data-company-close]').forEach(node => node.removeEventListener('click', onCancel));
         resolve(value);
@@ -510,10 +568,15 @@
     }
     // Neither the job nor the resume names the hiring company: ask for it, as manual mode does.
     if (resume && !String(job.company || '').trim() && !String(resume.company || '').trim()) {
-      const company = await askCompany();
-      if (!company) return;
-      try {await window.api.extensionSetCompany({profileId:currentProfile.id, jobId:job.id, company});job.company = company;}
-      catch (error) {$('extension-dispatch-status').textContent = error.message;return;}
+      // A name the app refuses - another application already has a folder of that name - is
+      // asked for again with the reason, so the resume is not left unexported over a typo.
+      let asked = '', refused = '';
+      for (;;) {
+        const company = await askCompany({value:asked, error:refused});
+        if (!company) return;
+        try {await window.api.extensionSetCompany({profileId:currentProfile.id, jobId:job.id, company});job.company = company;break;}
+        catch (error) {asked = company;refused = error.message;}
+      }
     }
     try {
       await window.api.extensionCommand({profileId:currentProfile.id,jobId:job.id,action,...(edited != null ? {response:edited} : {})});
@@ -676,7 +739,7 @@
       row.addEventListener('click', event => {if (!suppressClick && !event.target.closest('button, a, input, select, textarea, details')) activate(job);});
       row.addEventListener('keydown', event => {if ((event.key === 'Enter' || event.key === ' ') && event.target === row) {event.preventDefault();activate(job);}});
     }
-    return row;
+    return stamp(row);
   }
   // ---------- Drag a card to another column ----------
   // A drop does what the matching button does, with the same questions first. Which moves make
@@ -709,10 +772,11 @@
   let drag = null, suppressClick = false;
   const DRAG_START = 6;
   const SPRING = 'cubic-bezier(0.34, 1.56, 0.64, 1)', GLIDE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
-  function startCardDrag(event, card, link, job) {
+  function startCardDrag(event, card, link, given) {
     if (event.button !== 0 || viewMode() !== 'board' || event.target.closest('button, a, input, select, textarea, details')) return;
     const from = card.closest('[data-column]')?.dataset.column;
     if (!from) return;
+    const job = latest(given);
     drag = {card, link, job, from, startX:event.clientX, startY:event.clientY, started:false, over:null};
     window.addEventListener('pointermove', onDragMove);
     window.addEventListener('pointerup', onDragEnd);
@@ -823,7 +887,7 @@
   }
   // A click on a job: one open in Chrome comes to the front there; an ended one (no window)
   // opens its details. Details of an open job are in its menu.
-  const activate = job => isOpen(job) && window.api && window.api.extensionCommand ? showInChrome(job) : openDetails(job.id);
+  const activate = given => {const job = latest(given);return isOpen(job) && window.api && window.api.extensionCommand ? showInChrome(job) : openDetails(job.id);};
   const clickHint = job => isOpen(job) ? `${headline(job)}: click to show it in Chrome` : `${headline(job)}: click for details`;
   // The card whose job you brought to the front in Chrome.
   function markSelected(card) {
@@ -871,9 +935,10 @@
     const job = liveState && liveState.jobs.find(item => item.id === detailsJobId);
     if (!job) {closeDetails();return;}
     const identity = jobIdentity(job, job.url), open = isOpen(job);
-    $('job-details-icon').replaceChildren(avatar(identity, 'lg'));
+    patchOne($('job-details-icon'), avatar(identity, 'lg'));
     $('job-details-title').textContent = identity.title || 'Untitled job';
-    $('job-details-company').replaceChildren(open && window.api && window.api.extensionSetCompany ? companyEditor(job, identity.company)
+    // Left alone while you are typing a company in: only a change to what it says redraws it.
+    patchOne($('job-details-company'), open && window.api && window.api.extensionSetCompany ? companyEditor(job, identity.company)
       : el('span', 'job-card-company text-sm text-muted', identity.company || '—'));
     const host = $('job-details-host'), system = siteOf(job.url);
     host.textContent = [identity.host || job.url, system.name && `${system.name} · ${system.rank <= 20 ? 'one-page form' : system.rank >= 80 ? 'multi-page form' : 'form'}`].filter(Boolean).join(' · ');host.title = job.url;
@@ -895,8 +960,14 @@
     }
     sections.push(detailsSection('Progress', stepList(job)));
     if ((job.events || []).length) sections.push(detailsSection(`History · ${job.events.length}`, historyList(job)));
-    body.replaceChildren(...sections);
-    body.scrollTop = scroll;
+    // Nothing it says has changed: the panel on screen is already right, and redrawing it would
+    // only take away the hover and the place you had scrolled to.
+    const bodyPrint = printOf(sections);
+    if (body.dataset.print !== bodyPrint) {
+      body.replaceChildren(...sections);
+      body.scrollTop = scroll;
+      body.dataset.print = bodyPrint;
+    }
     // Every step you can take: ending it on the left, going on with it on the right
     const footer = $('job-details-actions');
     const left = el('div', `flex flex-wrap gap-1.5 ${BUTTONS}`), right = el('div', `ml-auto flex flex-wrap justify-end gap-1.5 ${BUTTONS}`);
@@ -908,7 +979,8 @@
       show.addEventListener('click', () => showInChrome(job));
       right.append(show, ...availableSteps(job).map((action, index) => action === 'review' ? reviewButton(job) : commandButton(job, action, index === 0)));
     } else if (window.api && window.api.extensionAssign) right.append(sendButton(job.url, job));
-    footer.replaceChildren(left, right);
+    const footerPrint = printOf([left, right]);
+    if (footer.dataset.print !== footerPrint) {footer.replaceChildren(left, right);footer.dataset.print = footerPrint;}
   }
   // ---------- Site priority ----------
   // Which application system a job link uses, and how easy its form is: one-page forms first
@@ -942,11 +1014,16 @@
   function lane(job) {
     if (!job) return 'unsent';
     if (!isOpen(job)) return 'done';
-    if ((job.commands || []).length && browserOnline(job)) return 'busy';
+    if (pendingWork(job) && browserOnline(job)) return 'busy';
     const level = jobState(job)[1];
     return level === 'attention' ? 'attention' : level === 'busy' ? 'busy' : 'idle';
   }
   let shownLinks = [];
+  // What a card's buttons act on: the job as the app last read it, not as it was when the card
+  // was drawn. A card whose drawing has not changed is left on the board across refreshes, so
+  // the job behind it may have moved on (its resume written, its company named) while the card
+  // still says the same thing.
+  const latest = job => (job && liveState && liveState.jobs.find(item => item.id === job.id)) || job;
   const sentJob = link => liveState && currentProfile ? liveState.jobs.filter(job => job.profileId === currentProfile.id && job.url === link).at(-1) : undefined;
   // ---------- Job links: added or edited in a panel that opens on request ----------
   let editingLinks = false;
@@ -991,6 +1068,11 @@
     return places;
   }
   const MOVE_MS = 560;
+  // Where it glows once - a card that reached a further stage, or arrived in a new column. The
+  // marker comes off as soon as the animation has played (the card itself is left in place on
+  // the refreshes that follow), so nothing glows twice.
+  const GLOW_MS = 1100;
+  const glow = card => {card.classList.add('is-arrived');setTimeout(() => card.classList.remove('is-arrived'), GLOW_MS);};
   // Copies flying between columns right now, cleared when the board is drawn again.
   const flying = new Set();
   const clearFlights = () => {flying.forEach(ghost => ghost.remove());flying.clear();};
@@ -1035,6 +1117,40 @@
     if (box.top < room.top + 6) area.scrollTop -= room.top + 6 - box.top;
     else if (box.bottom > room.bottom - 6) area.scrollTop += box.bottom - room.bottom + 6;
   }
+  // Brings the board on screen up to date without drawing it again: the column headings and
+  // cards whose fingerprint changed are swapped in where they stand, and every other card -
+  // including the one under your pointer - is left exactly as it is. False when a card was
+  // added, removed, reordered or moved to another column: that is drawn afresh, so the cards
+  // glide to their new places and the one that arrived is shown arriving.
+  function patchBoard(live, fresh) {
+    const columnsOf = board => [...board.children].filter(node => node.dataset && node.dataset.column);
+    const liveColumns = columnsOf(live), freshColumns = columnsOf(fresh);
+    if (liveColumns.length !== freshColumns.length) return false;
+    // Nothing is touched until every column is known to line up.
+    const swaps = [], labels = [];
+    for (let index = 0; index < liveColumns.length; index++) {
+      const box = liveColumns[index], next = freshColumns[index];
+      if (box.dataset.column !== next.dataset.column) return false;
+      const head = box.querySelector('.ext-column-head'), freshHead = next.querySelector('.ext-column-head');
+      const area = box.querySelector('.ext-column-cards'), freshArea = next.querySelector('.ext-column-cards');
+      if (!head || !freshHead || !area || !freshArea) return false;
+      const cards = [...area.children], freshCards = [...freshArea.children];
+      const urlOf = node => (node.dataset && node.dataset.url) || '';
+      if (cards.length !== freshCards.length || cards.some((card, place) => urlOf(card) !== urlOf(freshCards[place]))) return false;
+      if (head.dataset.print !== freshHead.dataset.print) swaps.push([head, freshHead]);
+      cards.forEach((card, place) => {
+        const replacement = freshCards[place];
+        if (card.dataset.print === replacement.dataset.print) return;
+        // It reached a further stage without leaving its column: it still glows once, where it stands.
+        if (animateNext && !calm() && (Number(replacement.dataset.stage) || 0) > (Number(card.dataset.stage) || 0)) glow(replacement);
+        swaps.push([card, replacement]);
+      });
+      if (box.getAttribute('aria-label') !== next.getAttribute('aria-label')) labels.push([box, next.getAttribute('aria-label')]);
+    }
+    swaps.forEach(([old, replacement]) => old.replaceWith(replacement));
+    labels.forEach(([box, label]) => box.setAttribute('aria-label', label));
+    return true;
+  }
   function animateBoard(list, before) {
     if (!animateNext || calm() || typeof Element === 'undefined' || !Element.prototype.animate) return;
     const cards = [...list.querySelectorAll('.job-card[data-url]')];
@@ -1058,7 +1174,7 @@
         const dx = was.rect.left - now.left, dy = was.rect.top - now.top;
         if (Math.abs(dx) > 1 || Math.abs(dy) > 1) card.animate([{transform:`translate(${dx}px, ${dy}px)`}, {transform:'none'}], {duration:dx ? 480 : 260, easing:GLIDE});
       }
-      if (moved || (Number(card.dataset.stage) || 0) > was.stage) card.classList.add('is-arrived');
+      if (moved || (Number(card.dataset.stage) || 0) > was.stage) glow(card);
       if (moved) markArrival(card, columnNow);
     });
   }
@@ -1123,6 +1239,7 @@
     const cards = el('div', 'ext-column-cards flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain p-2');
     if (items.length) cards.append(...items.map(([link, job]) => jobCard(link, job)));
     else cards.append(el('p', 'ext-column-empty m-0 px-2 py-4 text-center text-xs text-jr-subtlest', 'No jobs'));
+    stamp(head);
     // Like Jira's "+ Create" at the foot of the first column: add job links.
     if (key === 'todo' && saveLinks) {
       const add = el('button', 'ext-column-add mx-2 mb-2 flex flex-none cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent px-2 py-1.5 text-left text-[13px] font-medium text-jr-subtle hover:bg-jr-neutral-hover', '+ Add links');add.type = 'button';
@@ -1210,7 +1327,7 @@
       table.append(body);
     }
     wrap.append(table);
-    return wrap;
+    return stamp(wrap);
   }
   function renderJobs(links) {
     shownLinks = links;
@@ -1229,7 +1346,26 @@
     for (const [key] of COLUMNS) if (key !== 'todo') byColumn[key].sort((a, b) => ((a[1] && a[1].createdAt) || 0) - ((b[1] && b[1].createdAt) || 0));
     syncViewSwitch();
     if (viewMode() === 'table') {
-      list.replaceChildren(jobsTable(byColumn));
+      const table = jobsTable(byColumn);
+      // The same table as the one on screen: a row you are pointing at is left alone.
+      const liveTable = list.querySelector('.ext-jobs-table');
+      if (!liveTable || liveTable.dataset.print !== table.dataset.print) list.replaceChildren(table);
+      renderDetails();
+      animateNext = !!liveState;
+      return;
+    }
+    // To do keeps the order its links were added (or site priority); the rest keep the order
+    // their jobs were sent, so cards never reshuffle on their own.
+    // The board fits the window both ways: five columns side by side on a wide window, three
+    // over two rows on a medium one, two on a small one. Its height is set by fitBoard.
+    // Every column has the same, fixed width: columns never change size as jobs move.
+    const board = el('div', 'ext-board grid h-[var(--board-h,640px)] auto-rows-[minmax(0,1fr)] grid-cols-5 gap-2 max-[1180px]:grid-cols-3 max-[720px]:grid-cols-2');
+    board.append(...COLUMNS.map(item => boardColumn(item, byColumn[item[0]])));
+    // The same cards in the same columns as the board on screen: only what changed is swapped
+    // in, so pointing at a card no longer makes it spark on every refresh.
+    const liveBoard = list.querySelector('.ext-board');
+    if (liveBoard && patchBoard(liveBoard, board)) {
+      list.querySelectorAll('.job-menu:not([hidden])').forEach(placeMenu);
       renderDetails();
       animateNext = !!liveState;
       return;
@@ -1239,13 +1375,6 @@
     // Each column's scroll position, kept across the refresh.
     const scrolled = new Map();
     list.querySelectorAll('.ext-column[data-column]').forEach(box => {const area = box.querySelector('.ext-column-cards');if (area) scrolled.set(box.dataset.column, area.scrollTop);});
-    // To do keeps the order its links were added (or site priority); the rest keep the order
-    // their jobs were sent, so cards never reshuffle on their own.
-    // The board fits the window both ways: five columns side by side on a wide window, three
-    // over two rows on a medium one, two on a small one. Its height is set by fitBoard.
-    // Every column has the same, fixed width: columns never change size as jobs move.
-    const board = el('div', 'ext-board grid h-[var(--board-h,640px)] auto-rows-[minmax(0,1fr)] grid-cols-5 gap-2 max-[1180px]:grid-cols-3 max-[720px]:grid-cols-2');
-    board.append(...COLUMNS.map(item => boardColumn(item, byColumn[item[0]])));
     list.replaceChildren(board);
     fitBoard();
     list.querySelectorAll('.ext-column[data-column]').forEach(box => {const area = box.querySelector('.ext-column-cards');if (area && scrolled.has(box.dataset.column)) area.scrollTop = scrolled.get(box.dataset.column);});
@@ -1282,7 +1411,7 @@
   // Nothing is working on this job, and its pages have had a moment to settle.
   function autoReady(job) {
     if (!job || !isOpen(job)) return false;
-    if ((job.commands || []).length) return false;
+    if (pendingWork(job)) return false;
     if (job.progress && job.progress.level === 'busy') return false;
     // A step of its own is in hand, even if it reported itself idle for a moment.
     if (['full-auto','chatgpt-working','auto-filling'].includes((job.progress && job.progress.key) || '')) return false;
@@ -1391,7 +1520,9 @@
       if (own.some(c => c.id === previous)) $('extension-target').value = previous;
       // With one linked browser, jobs simply go to it; the choice appears once there are more.
       $('extension-target-field').hidden = linked <= 1;
-      $('extension-slots').replaceChildren(...own.map(client => connectionCard(client, jobs)));
+      const slots = own.map(client => connectionCard(client, jobs));
+      // Same browsers, saying the same thing: the cards on screen are already right.
+      if (!patchChildren($('extension-slots'), slots, node => node.dataset.client || '')) $('extension-slots').replaceChildren(...slots);
       $('extension-slots-empty').hidden = linked > 0;
       // The counts only say something once a browser is linked.
       const counts = $('extension-browser-counts');if (counts) counts.hidden = linked < 2;
@@ -1562,14 +1693,29 @@
     if (window.api && window.api.extensionState) {
       $('extension-dispatch-status').textContent = '';
       refreshConnections();
-      clearInterval(pollTimer);
-      pollTimer = setInterval(refreshConnections, 3000);
+      startPolling();
     }
   }
 
+  // The board reads the app again on a beat of its own. While work is in hand - automatic mode
+  // sending jobs, or any job running in Chrome - it reads twice as often, so a slot that frees
+  // is used within about a second instead of three. An idle board keeps the slower beat.
+  const POLL_BUSY_MS = 1200, POLL_IDLE_MS = 3000;
+  function pollWait() {
+    const jobs = (liveState && currentProfile ? liveState.jobs.filter(job => job.profileId === currentProfile.id) : []);
+    const working = jobs.some(job => isOpen(job) && (lane(job) === 'busy' || pendingWork(job)));
+    return working || autoLimit() && jobs.some(job => !isOpen(job)) ? POLL_BUSY_MS : POLL_IDLE_MS;
+  }
+  function startPolling() {
+    if (pollTimer !== null) clearTimeout(pollTimer);
+    pollTimer = setTimeout(async () => {
+      await refreshConnections();
+      if (pollTimer !== null) startPolling();
+    }, pollWait());
+  }
   function close() {
     closeDetails();
-    if (pollTimer !== null) clearInterval(pollTimer);pollTimer = null;
+    if (pollTimer !== null) clearTimeout(pollTimer);pollTimer = null;
     token++;
     currentProfile = null;
     saveLinks = null;

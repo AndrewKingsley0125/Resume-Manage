@@ -251,6 +251,56 @@ test('a company entered when exporting is saved on a job that has none', async t
   assert.equal(typed.status,200,JSON.stringify(typed.body));assert.equal(typed.body.company,'Typed Co');
 });
 
+// Whatever started it - you, Full auto, or automatic mode - a resume whose JSON names no
+// hiring company is not exported: the company is the resume's heading and the name of the folder
+// the job's files live in, so the job waits for you to type it instead of becoming "No company".
+test('a resume naming no company is not exported: the job waits for you to type one', async t => {
+  const exported = [];
+  const s = await service(t,{exportResume:async(profile,response,job) => {
+    const parsed = Resume.parse(response,profile);
+    const company = String(job.company || '').trim() || String(parsed.company || '').trim();
+    if(!company) return {error:'This job has no hiring company yet.', code:'COMPANY_NEEDED'};
+    exported.push(company);
+    return {resume:{...parsed,company}, files:{path:'resume.pdf',docxPath:'resume.docx',jdPath:'JD.txt',folder:company}};
+  }});
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'',title:'Engineer',description:'Build services.'},one.token);
+  const resume = {...Resume.seed(profiles[0]),company:'',summary:'Valid summary.'};
+  const refused = await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify(resume)},one.token);
+  assert.equal(refused.status,409,JSON.stringify(refused.body));
+  assert.equal(refused.body.code,'COMPANY_NEEDED');
+  assert.deepEqual(exported,[]);
+  // It needs you, but nothing went wrong: no failure, and the reason is on the job.
+  const waiting = s.bridge.dashboard('p1').jobs.find(j => j.id === job.id);
+  assert.equal(waiting.failure,null);
+  assert.equal(waiting.exported,false);
+  assert.match(waiting.error,/hiring company/i);
+  assert.match(waiting.events.at(-1).text,/names no hiring company/i);
+  assert.equal(waiting.events.at(-1).level,'attention');
+  // Typing it carries the job on by itself: Full auto is sent to its browser, with the resume
+  // ChatGPT already wrote still waiting in the extension.
+  s.bridge.setCompany('p1',job.id,'Typed Co');
+  const started = s.bridge.dashboard('p1').jobs.find(j => j.id === job.id);
+  assert.deepEqual(started.commands.map(c => c.action),['fullAuto']);
+  assert.equal(started.error,'');
+  const done = await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify(resume)},one.token);
+  assert.equal(done.status,200,JSON.stringify(done.body));
+  assert.deepEqual(exported,['Typed Co']);
+});
+
+test('a company already taken by another application is refused as you type it', async t => {
+  const s = await service(t,{companyTaken:(profile,company) => company === 'Taken Co' ? 'A folder named "Taken Co" already exists in this save folder.' : ''});
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'',title:'Engineer',description:'Build services.'},one.token);
+  assert.throws(() => s.bridge.setCompany('p1',job.id,'Taken Co'),/already exists/);
+  // Refused means nothing was kept: the job still has no company, and you can type another.
+  assert.equal(s.bridge.dashboard('p1').jobs.find(j => j.id === job.id).company,'');
+  s.bridge.setCompany('p1',job.id,'Free Co');
+  assert.equal(s.bridge.dashboard('p1').jobs.find(j => j.id === job.id).company,'Free Co');
+});
+
 test('the company you typed is the one the resume export is given', async t => {
   const seen = [];
   // As the app's exporter does: the company typed for this job wins over the resume JSON's,

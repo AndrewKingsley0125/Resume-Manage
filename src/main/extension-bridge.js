@@ -18,7 +18,7 @@ const autoPilot = profile => {const count = Math.trunc(Number(profile && profile
 const fail = (message, status = 400, code = '') => Object.assign(new Error(message), {status, ...(code ? {code} : {})});
 const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
 
-function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, now = Date.now}) {
+function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', now = Date.now}) {
   let state = {connections:[], jobs:[]};
   let server = null, error = '';
   const busy = new Set();
@@ -142,7 +142,22 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (!job) throw fail('Job not found.', 404);
     const name = text(company, 250).trim();
     if (!name) throw fail('Enter the hiring company.');
-    if (name !== job.company) {job.company = name;logEvent(job, `Company set to ${name}`);persist();}
+    // Nothing exported yet: the company names the folder this job's files will live in, so a
+    // name another application already took is refused here, while you can still type another.
+    if (!job.files) {
+      const taken = companyTaken(profileFor(job), name);
+      if (taken) throw fail(taken, 409, 'DUPLICATE_FOLDER');
+    }
+    if (name !== job.company) {job.company = name;logEvent(job, `Company set to ${name}`);}
+    // It stopped because nothing named the company: now that it has one, it carries on by
+    // itself - the same step it was stopped at, with the resume ChatGPT already wrote.
+    const waiting = job.needsCompany;
+    if (waiting) {
+      job.needsCompany = false;job.error = '';
+      try {command(profileId, jobId, 'fullAuto');}
+      catch (error) {logEvent(job, `Company set, but the job could not be started again: ${error.message}`, 'attention');}
+    }
+    persist();
     return summary(job);
   }
   function unlink(id) {
@@ -297,6 +312,13 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         // and its code is kept on the way out so the browser can end the job on it.
         const duplicate = e.code === 'DUPLICATE_FOLDER';
         const said = duplicate ? `Duplicate company folder: ${e.message}` : `Resume export failed: ${e.message}`;
+        // No hiring company is not a failure: nothing was written, and typing one on the job
+        // is all it needs. It waits for you, and carries on by itself once you have (setCompany).
+        if (e.code === 'COMPANY_NEEDED') {
+          job.needsCompany = true;job.error = 'name the hiring company for this job';delete job.failure;
+          logEvent(job, 'Needs you: ChatGPT\'s resume names no hiring company. Type it on this job and it carries on by itself.', 'attention');
+          persist();throw fail(e.message, 409, e.code);
+        }
         job.error = e.message;job.failure = {message:said, at:now()};logEvent(job, said, 'error');persist();
         throw fail(e.message, e.status || 400, e.code || '');
       } finally {busy.delete(id);}

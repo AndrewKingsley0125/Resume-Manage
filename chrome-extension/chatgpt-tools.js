@@ -1,5 +1,5 @@
 (() => {
-  const version = 17;
+  const version = 18;
   if (globalThis.ResumeApplyChat && globalThis.ResumeApplyChat.version === version) return;
   globalThis.ResumeApplyChat?.stopResponseWatch?.();
   const visible = el => !!el && el.getClientRects().length > 0;
@@ -336,9 +336,9 @@
   }
   let responseWatch=null;
   // How long the reply must stay unchanged, after ChatGPT stops generating, before it is read.
-  const QUIET_MS=700;
+  const QUIET_MS=400;
   // While a reply is awaited, the extension's worker (never slowed) asks for a check this often.
-  const POLL_MS=1000;
+  const POLL_MS=600;
   function checkResponse() {
     if(responseWatch)responseWatch.check();
     return {watching:!!responseWatch};
@@ -386,13 +386,13 @@
       try {
         const result=await chrome.runtime.sendMessage({event:'chat-response-ready',id,kind,marker:receipt.marker});
         if(responseWatch===watch && (result?.collected || result?.stop))stopResponseWatch();
-        else if(responseWatch===watch){watch.notifying=false;later(1500);}
+        else if(responseWatch===watch){watch.notifying=false;later(1000);}
       }catch(_){}finally{if(responseWatch===watch)watch.notifying=false;}
     }
     watch.check=check;
     // Attributes too: the Stop button turning back into Send is often only an attribute change.
     watch.observer=new MutationObserver(()=>{check();});watch.observer.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-testid','aria-label','disabled','data-state']});
-    watch.interval=setInterval(check,1500);
+    watch.interval=setInterval(check,1000);
     later(POLL_MS);
     watch.timeout=setTimeout(()=>{if(responseWatch===watch){chrome.runtime.sendMessage({event:'chat-response-timeout',id,kind,marker:receipt.marker}).catch(()=>{});stopResponseWatch();}},20*60*1000);
     responseWatch=watch;return {watching:true};

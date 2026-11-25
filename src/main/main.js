@@ -958,16 +958,6 @@ function safePathSegment(name) {
     .slice(0, 200);
 }
 
-/** A folder name not yet used in the save folder, for a resume whose JSON names no company. */
-function unnamedCompanyFolder(saveFolder, title) {
-  const base = safePathSegment(`No company - ${String(title || '').trim() || 'job'}`) || 'No company';
-  for (let n = 1; n < 1000; n++) {
-    const name = n === 1 ? base : `${base} (${n})`;
-    if (!saveFolder || !fs.existsSync(path.join(saveFolder, name))) return name;
-  }
-  return `${base} (${Date.now()})`;
-}
-
 /**
  * Render `html` to a PDF and save it under
  * `{saveFolder}/{companyName}/{fileName}`.
@@ -1367,17 +1357,27 @@ app.whenReady().then(async () => {
     statePath: path.join(app.getPath('userData'), 'extension-bridge.json'),
     getProfiles: readProfiles,
     buildPrompt,
+    // Whether this company's folder is already taken by another application, so a company typed
+    // for a job that has not exported yet is refused there rather than at the export.
+    companyTaken: (profile, company) => {
+      const saveFolder = profile && profile.saveFolder;
+      if (!saveFolder) return '';
+      const found = checkCompanyDuplicate(saveFolder, company);
+      return found.duplicate ? found.message : '';
+    },
     exportResume: async (profile, response, job, {replace = false} = {}) => {
       const resume = Resume.parse(response, profile);
       // The hiring company is never read off the job site: it is the one you typed for this job
       // (the "Company name needed" dialog, or the company on its card), or else the one
       // ChatGPT's resume JSON names. Yours wins, because you typed it for this job's resume and
-      // folder. Only when there is neither does the company stay blank and the folder get a
-      // free "No company - {job title}" name.
+      // folder. With neither, nothing is exported: the company is the resume's own heading and
+      // the name of the folder this job's files live in, so the job waits for you to type it
+      // (see setCompany in extension-bridge.js) instead of becoming a "No company" folder.
       const named = String(resume.company || '').trim(), typed = String(job.company || '').trim();
       const company = safePathSegment(typed) ? typed : safePathSegment(named) ? named : '';
+      if (!company) return {error:'This job has no hiring company yet: ChatGPT\'s resume names none and none was typed for the job.', code:'COMPANY_NEEDED'};
       resume.company = company;
-      const folder = company || unnamedCompanyFolder(profile.saveFolder, job.title);
+      const folder = company;
       const result = await exportPdf({
         html: renderExtensionResume(profile, resume, job.style),
         saveFolder: profile.saveFolder,

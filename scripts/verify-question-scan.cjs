@@ -254,11 +254,68 @@ const cases=[
       <label>Resume<input type="file" data-testid="input-resume"></label><label>First name<input name="f"></label></form>`,
     check:fields=>assert.deepEqual(fields.filter(field=>field.type==='file').map(field=>[field.label,!!field.autofill,!!field.resumeUpload]),
       [['Autofill application with resume',true,true],['Resume',false,true]])},
+  // Workable's autofill card has no upload on the page: its "Import resume from" button opens a
+  // menu (your device, Dropbox, Google Drive) and only the device choice makes a file box. The
+  // button is this card's resume upload, and filling it opens the menu and fills that box.
+  {name:'an autofill card whose upload is behind an Import resume from button is the resume upload',
+    html:`<section class="autofill"><h3>Autofill application</h3><p>Save time by importing your resume in one of the following formats: .pdf, .doc, .docx, .odt, or .rtf.</p><button id="import" type="button" aria-haspopup="menu">Import resume from</button><div id="menu" role="menu" hidden><button role="menuitem" data-from="device">Your device</button><button role="menuitem" data-from="dropbox">Dropbox</button><button role="menuitem" data-from="drive">Google Drive</button></div></section><form><label>First name<input name="f"></label></form>`,
+    setup:`document.getElementById('import').onclick=()=>{document.getElementById('menu').hidden=false;};document.querySelector('[data-from=\"device\"]').onclick=()=>{const box=document.createElement('input');box.type='file';box.accept='.pdf,.doc,.docx,.odt,.rtf';document.getElementById('menu').append(box);};`,
+    check:fields=>assert.deepEqual(fields.filter(field=>field.type==='file').map(field=>[field.label,!!field.autofill,!!field.resumeUpload,!!field.opensPicker,!!field.manualOnly]),
+      [['Autofill application with resume',true,true,true,false]])},
+  {name:'filling that card opens the menu, takes the device choice, and puts resume.docx in the box it reveals',
+    html:`<section class="autofill"><h3>Autofill application</h3><p>Save time by importing your resume in one of the following formats: .pdf, .doc, .docx, .odt, or .rtf.</p><button id="import" type="button" aria-haspopup="menu">Import resume from</button><div id="menu" role="menu" hidden><button role="menuitem" data-from="device">Your device</button><button role="menuitem" data-from="dropbox">Dropbox</button><button role="menuitem" data-from="drive">Google Drive</button></div></section><form><label>First name<input name="f"></label></form>`,
+    setup:`document.getElementById('import').onclick=()=>{document.getElementById('menu').hidden=false;};document.querySelector('[data-from=\"device\"]').onclick=()=>{const box=document.createElement('input');box.type='file';box.accept='.pdf,.doc,.docx,.odt,.rtf';document.getElementById('menu').append(box);};`,
+    fill:`fields=>[{...fields.find(field=>field.type==='file'),file:{name:'resume.docx',base64:btoa('fixture docx')}}]`,
+    after:`()=>({name:document.querySelector('#menu input[type=file]')?.files?.[0]?.name || '',opened:!document.getElementById('menu').hidden})`,
+    check:result=>{
+      assert.deepEqual(result.filled.map(item=>item.error || 'filled'),['filled']);
+      assert.equal(result.after.opened,true);
+      assert.equal(result.after.name,'resume.docx');
+    }},
+  // A menu that offers nowhere to take a file from (a site's own picker) is closed again and
+  // says so, instead of leaving the page with a menu hanging open.
+  {name:'an import menu with no device choice reports that the picker cannot be used',
+    html:`<section class="autofill"><h3>Autofill application</h3><p>Save time by importing your resume in one of the following formats: .pdf, .doc, .docx, .odt, or .rtf.</p><button id="import" type="button" aria-haspopup="menu">Import resume from</button><div id="menu" role="menu" hidden><button role="menuitem" data-from="device">Your device</button><button role="menuitem" data-from="dropbox">Dropbox</button><button role="menuitem" data-from="drive">Google Drive</button></div></section><form><label>First name<input name="f"></label></form>`,
+    setup:`document.getElementById('import').onclick=()=>{document.getElementById('menu').hidden=false;};
+      document.querySelector('[data-from="device"]').textContent='Dropbox Business';`,
+    fill:`fields=>[{...fields.find(field=>field.type==='file'),file:{name:'resume.docx',base64:btoa('fixture docx')}}]`,
+    after:`()=>document.querySelectorAll('input[type=file]').length`,
+    check:result=>{
+      assert.match(result.filled[0].error,/file picker/i);
+      assert.equal(result.after,0);
+    }},
   {name:'plain resume and cover-letter uploads are not taken for an autofill box',
     html:`<form><p>Attach your resume and cover letter below.</p><label>Resume<input type="file"></label>
       <label>Cover letter<input type="file"></label><label>First name<input name="f"></label></form>`,
     check:fields=>assert.deepEqual(fields.filter(field=>field.type==='file').map(field=>[field.label,!!field.autofill,!!field.resumeUpload]),
       [['Resume',false,true],['Cover letter',false,false]])},
+  // A question this scanner cannot read is reported rather than dropped in silence: nothing can
+  // fill it, so the step that scanned says which box stayed empty and why.
+  {name:'a control the scanner does not read is reported as a missed question',
+    html:`<form><label>First name<input name="f"></label>
+      <div><span>Pick a start date</span><div role="slider" aria-label="Start date" tabindex="0"></div></div>
+      <label>Notice period<input role="spinbutton" aria-label="Notice period" name="n"></label></form>`,
+    missed:true,
+    check:result=>{
+      assert.deepEqual(result.fields.map(field=>field.label),['First name','Notice period']);
+      assert.deepEqual(result.missed,[]);
+    }},
+  {name:'a question inside a web component says so, instead of the form looking empty',
+    html:`<form><label>First name<input name="f"></label><x-question id="question-host"></x-question></form>`,
+    setup:`document.getElementById('question-host').attachShadow({mode:'open'}).innerHTML='<label>Why this company?<textarea name="why"></textarea></label>';`,
+    missed:true,
+    check:result=>{
+      assert.deepEqual(result.fields.map(field=>field.label),['First name']);
+      assert.deepEqual(result.missed.map(item=>[item.label,item.reason]),[['Why this company?','inside a web component (shadow DOM)']]);
+    }},
+  {name:'site search boxes and boxes the page has not shown yet are not reported as missed',
+    html:`<header><form role="search"><input name="q" aria-label="Search"></form></header>
+      <form><label>First name<input name="f"></label><div style="display:none"><label>Later step<input name="l"></label></div></form>`,
+    missed:true,
+    check:result=>{
+      assert.deepEqual(result.fields.map(field=>field.label),['First name']);
+      assert.deepEqual(result.missed,[]);
+    }},
   // After a submit attempt, "the form is gone" is what tells the background the application
   // went through when the site prints nothing. A step that merely came next must not read that
   // way, or a job still being applied for is marked Done and its windows close.
@@ -300,13 +357,15 @@ async function load(win,host) {
   await win.loadURL(`https://${host}/`);
   await win.webContents.executeJavaScript(tools);
 }
-function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false}) {
+function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false,missed=false}) {
   return win.webContents.executeJavaScript(`(async()=>{
     document.body.innerHTML=${JSON.stringify(html)};
     const host=document.getElementById('host');
     if(host)host.attachShadow({mode:'open'}).innerHTML='<label>Inside shadow<input name="s"></label>';
     ${setup}
-    const fields=ResumeApplyPage.scan().fields;
+    const scanned=ResumeApplyPage.scan();
+    if(${!!missed})return {fields:scanned.fields,missed:scanned.missed};
+    const fields=scanned.fields;
     if(${state})return ResumeApplyPage.submitState(${JSON.stringify(before)});
     if(${finalBtn})return ResumeApplyPage.finalButton();
     if(${!!fill}){const filled=await ResumeApplyPage.fill((${fill || 'null'})(fields));return {fields,filled,after:await (${after || 'null'})()};}

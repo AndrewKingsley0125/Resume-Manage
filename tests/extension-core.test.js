@@ -513,6 +513,22 @@ test('the posting is looked for behind the tab link, the opened link and links o
   assert.deepEqual(jdSources('https://careers.acme.com/jobs/123/job-application').map(source => source.url),['https://careers.acme.com/jobs/123']);
 });
 
+// One rule for "this job cannot be taken", wherever the reply is read: by Full auto, by
+// automatic mode, or by a step you pressed yourself. Before, the prompt's own error JSON only
+// ended the job while it ran hands-off, so the same reply left the card Failed one time and
+// waiting the next.
+test('the eligibility error and a refusal in ChatGPT own words both end the job', async () => {
+  const {refusedJob} = await core;
+  assert.match(refusedJob('{"error":"The position requires security clearance."}'),/requires security clearance/);
+  assert.match(refusedJob('{"error":"The position requires onsite or hybrid work without a fully remote option."}'),/fully remote option/);
+  assert.match(refusedJob("I can't create a resume for this role. The posting requires an active TS/SCI security clearance."),/^the job requires a security clearance/);
+  // Anything else is yours to fix, so it is left with its own message instead of ending the job.
+  assert.equal(refusedJob('{"error":"No job description was provided."}'),'');
+  assert.equal(refusedJob('{"company":"Acme","title":"Engineer","summary":"Ran hybrid cloud systems while holding a security clearance"}'),'');
+  assert.equal(refusedJob("I can't help with that request."),'');
+  assert.equal(refusedJob(''),'');
+});
+
 test('a resume ChatGPT refused to write over a job requirement is recognised, with its reason', async () => {
   const {declinedResume} = await core;
   // What the posting demands and this profile cannot meet: the reason names it and quotes the refusal.

@@ -729,6 +729,44 @@
         if(!(field.label.length<=40 && resumeWord.test(field.label)))field.label='Autofill application with resume';
         scanned.get(field.id).uploadBox=ownBox(autofill.input);
       }
+      // The same card may have no upload on the page at all: Workable's "Autofill application"
+      // offers a button, "Import resume from", and the file box only exists once its menu is
+      // open and "your device" is chosen (its other choices are Dropbox and Google Drive). The
+      // button is kept as this card's resume upload, and filling it opens the menu first (see
+      // revealUpload). Only a button that names the resume and an importing word, inside a card
+      // that says it fills the form and holds no upload of its own, counts as one.
+      if(!autofill) {
+        const importWord=/\b(?:import|upload|attach|add|choose|select|browse)\b/i;
+        // The card around the button: its own block, up to five levels, never a whole form.
+        const cardOf=node=>{
+          let card=node.parentElement;
+          for(let box=node.parentElement,depth=0;box && depth<5 && box!==document.body;box=box.parentElement,depth++) {
+            if(box.querySelector('form') || text(box).length>900)break;
+            card=box;
+          }
+          return card;
+        };
+        const opener=[...document.querySelectorAll('button,[role="button"],label')]
+          .filter(node=>visible(node) && !node.disabled && !siteFurniture(node) && !node.closest(popupSelector) && !node.querySelector('input[type="file"]'))
+          .map(node=>({node,card:cardOf(node)}))
+          .find(item=>{
+            const own=`${text(item.node)} ${attrs(item.node)}`;
+            if(!importWord.test(own) || !resumeWord.test(own) || otherFile.test(own))return false;
+            // A card with an upload of its own was already judged above.
+            if(item.card && item.card.querySelector('input[type="file"]'))return false;
+            const near=`${own} ${item.card?`${text(item.card)} ${attrs(item.card)}`:''}`.replace(/\s+/g,' ').slice(0,2000);
+            return /auto-?(?:fill|populate)/i.test(near) || fillsForm.test(near);
+          });
+        if(opener) {
+          // It may already have been read as a dropdown question: it is this card's upload.
+          let field=fields.find(item=>scanned.get(item.id)?.el===opener.node);
+          if(!field){add(opener.node,'file',[opener.node]);field=fields[fields.length-1];}
+          Object.assign(field,{type:'file',resumeUpload:true,manualOnly:false,autofill:true,opensPicker:true,answered:false,preset:false,options:[],value:''});
+          delete field.controlKind;delete field.answerFormat;delete field.allowFreeText;
+          field.label='Autofill application with resume';
+          scanned.get(field.id).uploadBox=opener.card;
+        }
+      }
     }
     // Questions in the order the page shows them, including dropdown buttons found last.
     const position=new Map(fields.map(field=>[field,scanned.get(field.id)?.el]));
@@ -740,7 +778,40 @@
       const hint=(field.inputHints?.placeholder || '').trim();
       if(sameLabel.get(field.label)>1 && hint && hint.toLowerCase()!==field.label.toLowerCase())field.label=`${field.label} - ${hint}`;
     }
-    return {scanId,url:scanUrl,adapter:adapter[1],site:adapter[1]!=='generic'?adapter[1]:location.hostname.replace(/^www\./,''),fields};
+    // Anything on the page that looks like a question but was not read, and why. A question
+    // left out is invisible otherwise: it reaches neither ChatGPT nor the list you review, so
+    // its box simply stays empty. Named here, it reaches the step's own message instead.
+    const read=new Set();
+    for(const entry of scanned.values()) {read.add(entry.el);(entry.members || []).forEach(member=>read.add(member));}
+    const inside=el=>[...read].some(node=>node!==el && node.contains && node.contains(el));
+    const name=el=>cleanLabel(label(el) || ariaName(el) || el.getAttribute?.('placeholder') || el.getAttribute?.('name') || el.id || '').slice(0,80) || 'unlabelled field';
+    const unread=[];
+    const note=(el,reason)=>{if(unread.length<12)unread.push({label:name(el),control:(el.tagName || '').toLowerCase(),type:el.getAttribute?.('role') || el.type || '',reason});};
+    for(const el of document.querySelectorAll(questionControls)) {
+      if(read.has(el) || handled.has(el) || inside(el))continue;
+      // Not questions: site search and newsletter boxes, honeypots, and the inside of an open
+      // menu (which is read as part of the field that opens it).
+      if(siteFurniture(el) || trapField(el) || el.closest(popupSelector))continue;
+      if(el.disabled || el.getAttribute('aria-disabled')==='true')continue;
+      // A box the page has not shown yet (a step or section still closed) is read once it opens.
+      if(el.type!=='file' && !visible(el))continue;
+      if(el.readOnly)continue;
+      note(el,'not recognised');
+    }
+    // Controls inside a web component: this scanner does not read into shadow roots yet, so a
+    // form built that way looks empty. Saying so beats filling nothing without a word.
+    const shadowRoots=[],seenRoots=new Set();
+    for(let nodes=[document],depth=0;nodes.length && depth<6;depth++) {
+      const next=[];
+      for(const node of nodes)for(const el of node.querySelectorAll('*'))if(el.shadowRoot && !seenRoots.has(el.shadowRoot)){seenRoots.add(el.shadowRoot);shadowRoots.push(el.shadowRoot);next.push(el.shadowRoot);}
+      nodes=next;
+    }
+    for(const shadow of shadowRoots)for(const el of shadow.querySelectorAll(questionControls)) {
+      if(read.has(el) || handled.has(el) || el.disabled || el.type==='hidden')continue;
+      note(el,'inside a web component (shadow DOM)');
+    }
+    if(unread.length)console.warn('[Resume Apply] questions on this page that were not read:',unread);
+    return {scanId,url:scanUrl,adapter:adapter[1],site:adapter[1]!=='generic'?adapter[1]:location.hostname.replace(/^www\./,''),fields,missed:unread};
   }
   // A choice drawn as a button, such as Ashby's Yes / No, is often a <button> without a type,
   // which HTML treats as a submit button. One that carries a choice's state is clicked, and
@@ -1129,13 +1200,16 @@
         } else if(field.type==='file') {
           if(!field.resumeUpload || !item.file || item.file.name!=='resume.docx')throw new Error('Only the generated resume.docx can be uploaded here.');
           const mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-          const accept=(el.accept || '').toLowerCase().split(',').map(value=>value.trim()).filter(Boolean);
+          // An upload behind a button is opened first; the box it reveals is the one filled.
+          const box=field.opensPicker?await revealUpload(entry):el;
+          const accept=(box.accept || '').toLowerCase().split(',').map(value=>value.trim()).filter(Boolean);
           if(accept.length && !accept.some(value=>['.docx',mime,'application/*','*/*'].includes(value)))throw new Error('This upload field does not accept DOCX. Choose a file manually.');
           const bytes=Uint8Array.from(atob(item.file.base64),char=>char.charCodeAt(0));
-          entry.uploadArea=entry.uploadBox || el.closest('.file-upload,[role="group"],fieldset,.form-group') || el.parentElement;
+          entry.uploadArea=entry.uploadBox || box.closest('.file-upload,[role="group"],fieldset,.form-group') || box.parentElement;
           const transfer=new DataTransfer();transfer.items.add(new File([bytes],'resume.docx',{type:mime}));
-          el.files=transfer.files;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
-          if(el.files[0]?.name!=='resume.docx')throw new Error('The site did not keep the selected file. Upload it manually.');
+          box.files=transfer.files;box.dispatchEvent(new Event('input',{bubbles:true}));box.dispatchEvent(new Event('change',{bubbles:true}));
+          if(box.files[0]?.name!=='resume.docx')throw new Error('The site did not keep the selected file. Upload it manually.');
+          entry.uploadInput=box;
         } else if (field.type === 'select' || field.type === 'multiselect') {
           if(field.fillMode==='local') {
             const found=closestOption([...el.options].filter(o=>o.value && !o.disabled).map(text),String(item.answer),field);
@@ -1208,6 +1282,41 @@
       return {id:item.id,filled:true,...(shown!=null?{value:shown}:{})};
     });
   }
+  // An upload the site hides behind a button ("Import resume from": your device, Dropbox,
+  // Google Drive). The button is pressed, the choice that means a file from this computer is
+  // taken, and the file box that appears is handed back. A click made by a script cannot open
+  // the operating system's file dialog, so nothing pops up in front of you; when no box appears
+  // the menu is closed again and the step says so, and the plain resume field on the form is
+  // still uploaded to (background.js).
+  const FROM_DEVICE=/\b(?:device|computer|desktop|local|machine|my files|file system|browse|upload a file|choose a file|from file|this computer)\b/i;
+  const FROM_ELSEWHERE=/dropbox|google|g ?drive|one ?drive|icloud|linked ?in|url|link|paste/i;
+  async function revealUpload(entry) {
+    const uploads=()=>[...document.querySelectorAll('input[type="file"]')].filter(input=>!input.disabled);
+    const before=new Set(uploads());
+    const openMenu=()=>[...document.querySelectorAll(popupSelector)].filter(visible).at(-1);
+    const revealed=()=>{
+      const menu=openMenu();
+      return menu && uploads().find(input=>menu.contains(input))
+        || uploads().find(input=>!before.has(input))
+        || entry.uploadBox?.isConnected && uploads().find(input=>entry.uploadBox.contains(input))
+        || null;
+    };
+    const waitFor=async find=>{for(let tries=0;tries<15;tries++){const found=find();if(found)return found;await pause(100);}return null;};
+    entry.el.click();
+    let box=await waitFor(revealed);
+    if(!box) {
+      const menu=openMenu();
+      const choices=menu?[...menu.querySelectorAll(`${optionSelector},button,a,label,li`)].filter(visible):[];
+      const device=choices.find(node=>FROM_DEVICE.test(text(node)) && !FROM_ELSEWHERE.test(text(node)));
+      if(device){device.click();box=await waitFor(revealed);}
+    }
+    if(!box) {
+      document.activeElement?.dispatchEvent?.(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      throw new Error('This site asks for the resume through its own file picker, which cannot be opened from here. Attach it on the form yourself.');
+    }
+    return box;
+  }
   // Attaching a file only starts the upload. Wait for the site to finish it.
   async function uploadFinished(id,ms=45000) {
     const entry=scanned.get(id);
@@ -1221,7 +1330,9 @@
     if(busy())return {status:'stuck',message:'The site started uploading resume.docx but did not finish.'};
     await pause(300);
     const nameShown=normalized(text(area())).includes('resume docx');
-    if(nameShown || entry.el.isConnected && entry.el.files?.[0]?.name==='resume.docx')return {status:'done'};
+    // The field itself, or the box a button revealed when the resume went in.
+    const filled=entry.uploadInput?.isConnected?entry.uploadInput:entry.el;
+    if(nameShown || filled.isConnected && filled.files?.[0]?.name==='resume.docx')return {status:'done'};
     return {status:'failed',message:'The site did not keep resume.docx.'};
   }
   // Screens only the user can get past. Invisible reCAPTCHA badges don't count.
@@ -1377,12 +1488,13 @@
     return new Promise(resolve => {
       let quiet, observer;
       const finish = () => {clearTimeout(quiet);clearTimeout(limit);observer.disconnect();resolve(true);};
-      const schedule = () => {clearTimeout(quiet);quiet = setTimeout(finish,400);};
+      const schedule = () => {clearTimeout(quiet);quiet = setTimeout(finish,250);};
       observer = new MutationObserver(schedule);
       // Text-only changes (clocks, counters, animations) never settle and do not change the form.
       observer.observe(document.body,{childList:true,subtree:true});
-      // A page that keeps changing (ads, carousels) is used after 4 seconds rather than 8.
-      const limit = setTimeout(() => {clearTimeout(quiet);observer.disconnect();resolve(false);},4000);
+      // A page that keeps changing (ads, carousels) is used after 2 seconds rather than waiting
+      // for a quiet it will never have.
+      const limit = setTimeout(() => {clearTimeout(quiet);observer.disconnect();resolve(false);},2000);
       schedule();
     });
   }

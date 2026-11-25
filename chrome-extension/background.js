@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, answersPrompt, parseAnswers, declinedResume, eligibilityError, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -222,7 +222,7 @@ async function rememberSubmitted(message,sender) {
 // The form going away is only taken as a submission when the page it was on is gone too and
 // stays gone over several checks (SUBMIT_GONE_CHECKS), so a step that loaded slowly, or one
 // holding a single question, never closes an application that is not finished.
-const SUBMIT_CHECK_MS = 2000, SUBMIT_CLOSE_MS = 10000, SUBMIT_VERIFY_MS = 30000, SUBMIT_GONE_CHECKS = 3;
+const SUBMIT_CHECK_MS = 2000, SUBMIT_CLOSE_MS = 4000, SUBMIT_VERIFY_MS = 30000, SUBMIT_GONE_CHECKS = 3;
 const watchingSubmit = new Set();
 async function submitClicked(message,sender) {
   const tabId=sender.tab?.id;
@@ -349,6 +349,7 @@ async function endAsFailed(id,message) {
 async function declineResume(id,reason) {
   return endAsFailed(id,`No resume for this job: ${reason}`);
 }
+
 // The resume cannot be exported because the save folder already has a folder for this company:
 // another application to the same company. Nothing in this job can resolve that, so it ends as
 // Failed with the reason instead of waiting for someone, and its slot in automatic mode is
@@ -560,7 +561,6 @@ async function startResponseMonitor(id,kind,receipt) {
 }
 // A job running by itself: Full auto (what automatic mode starts for each job too) or an
 // auto-fill pass. Nobody is watching these, so a refusal has to end them on its own.
-const handsOff = run => !!(run?.fullAuto?.active || run?.autopilot?.active);
 const SETTLED_FAILURE_MS=2*60*1000;
 async function collectMonitoredResponse(message,sender) {
   const run=(await runs())[message.id],monitor=run?.responseMonitor;
@@ -579,12 +579,8 @@ async function collectMonitoredResponse(message,sender) {
         let result;
         try {result=await readResumeJson(run,detail.resumePrompt,{quiet:true});}
         catch(error) {
-          // A refusal naming what the posting requires is this job's answer: it ends as Failed.
-          // The prompt's own eligibility error (clearance, onsite or hybrid without a remote
-          // option) is the same answer, in words the prompt fixed, so it ends the job too -
-          // but only while it runs hands-off, where there is no one to show it to. A job you
-          // are working through yourself keeps the reason and waits for you.
-          const declined=declinedResume(error.reply) || (handsOff(run) ? eligibilityError(error.reply) : '');
+          // ChatGPT's answer is that this job cannot be taken: it ends as Failed with the reason.
+          const declined=refusedJob(error.reply);
           if(!declined)throw error;
           await declineResume(message.id,declined);
           return {collected:true};
@@ -634,11 +630,17 @@ async function collectMonitoredResponse(message,sender) {
     const failures=settledReply?(monitor.failures || 0)+1:0;
     const failingSince=settledReply?monitor.failingSince || Date.now():null;
     if(failures>=6 && Date.now()-failingSince>=SETTLED_FAILURE_MS) {
-      // The prompt's eligibility refusal, when the job is yours to finish: the reason itself,
-      // rather than "no resume JSON", so the card says why without opening ChatGPT.
+      // The prompt's eligibility refusal: this job is over, so it ends as Failed with the reason
+      // instead of sitting blocked for someone to move it there. Only before a resume was
+      // exported - a revised resume that refuses leaves the exported one, and the job, alone.
       const ineligible=message.kind==='resume'?eligibilityError(error.reply):'';
-      const reason=ineligible?`ChatGPT would not write a resume for this job: ${ineligible} Move the job to Failed, or change the job description and send the prompt again.`
-        :message.kind==='resume'?'ChatGPT finished, but its reply has no resume JSON (it may have refused). Check the ChatGPT tab, then send the resume prompt again.':'ChatGPT finished, but its reply has no answers JSON. Check the ChatGPT tab, then ask again.';
+      const job=ineligible?await request(jobPath(message.id)).catch(()=>null):null;
+      if(ineligible && job && !job.files) {
+        await declineResume(message.id,ineligible);
+        chrome.runtime.sendMessage({event:'response-collection-progress',id:message.id}).catch(()=>{});
+        return {stop:true};
+      }
+      const reason=message.kind==='resume'?'ChatGPT finished, but its reply has no resume JSON (it may have refused). Check the ChatGPT tab, then send the resume prompt again.':'ChatGPT finished, but its reply has no answers JSON. Check the ChatGPT tab, then ask again.';
       await saveRun(message.id,{autopilot:null,pickFields:null,responseMonitor:{...monitor,status:'error',message:reason,lastError:error.message},
         ...(run.fullAuto?.active?{fullAuto:null,fullAutoBlocker:{stage:message.kind==='resume'?'resume':'questions',message:reason,failed:message.kind==='resume',at:Date.now()}}:{})});
       chrome.runtime.sendMessage({event:'response-collection-progress',id:message.id}).catch(()=>{});
@@ -765,7 +767,27 @@ async function uploadResumeField(id,run,field) {
 // One click: read the form, upload the resume, get answers, fill, and repeat for
 // any questions the answers reveal, then Next. Submit stays with the user unless
 // "Auto-click Submit" is on (see lastPage).
+// While ChatGPT writes the resume, the job tab sits idle - and the slowest part of what comes
+// next is opening the application form: clicking Apply, waiting for the form to load, reading
+// its questions. Full auto starts that now, beside the reply instead of after it, and the step
+// that follows waits for it rather than beginning it from scratch. It only ever does what Full
+// auto would have done a minute later, and a failure is not reported: the real scan repeats it.
+const prefetching = new Map();
+function prefetchForm(id) {
+  if (prefetching.has(id)) return prefetching.get(id);
+  const task = (async () => {
+    const run = await getRun(id);
+    // Not for a job you are running by hand, and never over questions already read.
+    if (!run.fullAuto?.active || (run.fields || []).length) return;
+    await scanQuestions(id,{auto:true,quietStatus:true});
+  })().catch(() => {}).finally(() => prefetching.delete(id));
+  prefetching.set(id,task);
+  return task;
+}
+// Whatever was started beside the reply finishes first, so one page is never read twice at once.
+const settlePrefetch = id => prefetching.get(id) || Promise.resolve();
 async function startAutoFill(id,run) {
+  await settlePrefetch(id);
   await saveRun(id,{autoSummary:null,autopilot:{active:true,round:0,filled:0,failed:[],attempted:[],note:'',page:1,pageFailures:0,previousPage:null,waiting:null}});
   return autoFillPage(id);
 }
@@ -989,11 +1011,14 @@ const FULL_AUTO_MIN_JD = 200;
 // Full auto reads the JD as soon as the job page has loaded, but many sites draw the
 // description by script a few seconds later. Detect JD, clicked by hand, reads it after
 // that has happened. So the page is read again for a while before the JD counts as missing.
+// A posting that is still rendering is usually ready within a second, so the first retries come
+// quickly and only a page that keeps us waiting is given the long gaps.
 const FULL_AUTO_JD_TRIES = 8, FULL_AUTO_JD_WAIT_MS = 2500;
+const jdRetryWait = (attempt, waitMs) => Math.min(waitMs, Math.round(600 * 1.6 ** (attempt - 1)));
 async function fullAutoPosting(id, {tries = FULL_AUTO_JD_TRIES, waitMs = FULL_AUTO_JD_WAIT_MS} = {}) {
   let best = null, lastError = null;
   for (let attempt = 0; attempt < tries; attempt++) {
-    if (attempt) await new Promise(resolve => setTimeout(resolve, waitMs));
+    if (attempt) await new Promise(resolve => setTimeout(resolve, jdRetryWait(attempt, waitMs)));
     if (!(await getRun(id)).fullAuto?.active) break;
     try {
       const {job, message} = await command({action:'extract',id});
@@ -1057,6 +1082,8 @@ async function fullAutoContinue(id) {
       if (description.length < FULL_AUTO_MIN_JD) return stopFullAuto(id,stage,description ? 'The job description read from the page looks incomplete.' : 'No job description was found on the page.');
       // No company is needed here: ChatGPT names it in the resume JSON, or it stays blank.
       await command({action:'sendResume',id,job:{company:'',title:String(posting.title || '').trim(),description}});
+      // The reply takes a minute or more: the application form is opened and read meanwhile.
+      prefetchForm(id);
       const receipt = (await getRun(id)).resumeReceipt || {};
       return {message:receipt.manualSend || receipt.sendUnconfirmed
         ? 'Resume prompt inserted in ChatGPT, but sending was not confirmed. Press Send there if it has not gone; Full auto carries on when the reply finishes.'
@@ -1091,6 +1118,11 @@ async function exportPendingResume(id,response) {
   const source=run?.pendingResumeMatched?'matched':'unmatched';
   try {await request(jobPath(id)+'/resume',{response,source});}
   catch (error) {
+    // ChatGPT's resume names no hiring company: it is yours to type, on the job in Resume
+    // Manager. Nothing was written, nothing failed, and the job carries on by itself once it
+    // has a company - so the resume ChatGPT wrote is kept for that.
+    if(error?.code==='COMPANY_NEEDED')
+      return stopFullAuto(id,'resume',"This job has no hiring company: ChatGPT's resume names none. Type it on this job in Resume Manager and it carries on by itself.");
     const ended=await failDuplicateCompany(id,error);
     if(ended)return {message:ended.message,blocked:'resume'};
     return stopFullAuto(id,'resume',`The resume could not be exported: ${error.message}`,{failed:true});
@@ -1108,8 +1140,9 @@ async function requireReady(run) {
   const tab = await chrome.tabs.get(run.jobTabId);
   if (!tab.url || !await chrome.permissions.contains({origins:[new URL(tab.url).origin + '/*']})) throw new Error('Grant access to the current job-site origin from Open / check tabs.');
   if (!run.ready) {
-    const settled = await Promise.all([page(run.jobTabId,'settled'),page(run.chatTabId,'settled')]);
-    if (settled.some(x => !x)) throw new Error('A page is still loading. Wait and check the pages again.');
+    // Only the job page is waited on. ChatGPT's own page never stops moving (its composer,
+    // sidebar and animations), so settling it only ever spent the wait and then said no.
+    if (!await page(run.jobTabId,'settled')) throw new Error('The job page is still loading. Wait and check the pages again.');
     if (run.id) {await saveRun(run.id,{ready:true,needsSiteAccess:false});await request(jobPath(run.id)+'/status',{status:'tabs-ready'});}
   }
   return tab;
@@ -1418,7 +1451,7 @@ function startWatcher() {
   })();
 }
 
-async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=2}={}) {
+async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=2,quietStatus=false}={}) {
   const run = await getRun(id);await requireReady(run);
   // The form may hold the user's own corrections: keep them before reading it again.
   await harvestAnswers(id,run).catch(()=>{});
@@ -1438,7 +1471,7 @@ async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=2}={}) {
   // "Apply" links to other jobs are left alone.
   // Up to two clicks: Workday's Apply opens a dialog whose Autofill with Resume opens the form.
   if(openForm>0 && !(run.fields || []).length && fields.length<2 && !fields.some(field=>field.type==='file') && await openApplicationForm(id,run))
-    return scanQuestions(id,{fillOutcomes,auto,openForm:openForm-1});
+    return scanQuestions(id,{fillOutcomes,auto,openForm:openForm-1,quietStatus});
   if(run.responseMonitor?.kind==='answers')await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
   // Same page rescanned: keep what was already asked and answered for each question.
   const carried=carryPageState(run,fields);
@@ -1457,10 +1490,14 @@ async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=2}={}) {
   const seen=new Map();for(const field of known.fields)seen.set(outcomeKey(field),(seen.get(outcomeKey(field)) || 0)+1);
   const marked=known.fields.map(field=>seen.get(outcomeKey(field))===1 && fillOutcomes?.has(outcomeKey(field))?{...field,fillResult:fillOutcomes.get(outcomeKey(field))}:field);
   await saveRun(id,{fields:marked,answers,answersAt:answers.some(item=>item.answer!=null && item.answer!=='' && !(Array.isArray(item.answer) && !item.answer.length))?Date.now():null,askedIds,fixedIds:[...known.fixed],answerReceipt:null,answerFieldIds:null,answerRetried:false,pickFields:null,pendingFillResults:null,...(fillOutcomes || auto?{}:{autopilot:null}),...(run.responseMonitor?.kind==='answers'?{responseMonitor:null}:{})});
-  if(!fillOutcomes)await request(jobPath(id) + '/status',{status:'questions-scanned'});
+  if(!fillOutcomes && !quietStatus)await request(jobPath(id) + '/status',{status:'questions-scanned'});
   const earlier=answerableQuestions(fields).length-recalled.unasked.length;
   const notes=[earlier?`Reused ${earlier} earlier answer${earlier===1?'':'s'}.`:'',reusedIds.length?`${reusedIds.length} filled from your profile or saved site answers.`:''].filter(Boolean).join(' ');
-  return {newQuestions:unasked.length,message:`Scanned ${fields.length} fields.${notes?' '+notes:''} ${unasked.length?'Click Ask ChatGPT to generate answers.':'Review the answers below.'}${warning}`};
+  // Boxes on the page that look like questions but could not be read. Nothing can fill them, so
+  // they are named here rather than left to be noticed as an empty field after submitting.
+  const unread=results.flatMap(result=>(result.result && result.result.missed) || []);
+  const unreadNote=unread.length?` ${unread.length} box${unread.length===1?'':'es'} on this page could not be read, so ${unread.length===1?'it stays':'they stay'} yours to fill: ${unread.slice(0,4).map(item=>`${item.label} (${item.reason})`).join('; ')}${unread.length>4?`; and ${unread.length-4} more`:''}.`:'';
+  return {newQuestions:unasked.length,message:`Scanned ${fields.length} fields.${notes?' '+notes:''} ${unasked.length?'Click Ask ChatGPT to generate answers.':'Review the answers below.'}${unreadNote}${warning}`};
 }
 async function refreshQuestionOptions(id,run,ids) {
   await requireReady(run);
@@ -1573,11 +1610,12 @@ async function command(message) {
     } else if(message.response) response=resumeResponse(message.response);
     else {
       let result;
-      // Read by hand, and ChatGPT refused over something the posting requires: the job ends as
-      // Failed with that reason, the same as it would on its own.
+      // Read by hand, and ChatGPT refused over something the posting requires - in its own
+      // words or as the prompt's eligibility error: the job ends as Failed with that reason,
+      // the same as it would on its own.
       try {result=await readResumeJson(run,detail.resumePrompt);}
       catch(error) {
-        const declined=!detail.files && declinedResume(error.reply);
+        const declined=!detail.files && refusedJob(error.reply);
         if(!declined)throw error;
         return declineResume(id,declined);
       }

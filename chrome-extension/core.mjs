@@ -592,6 +592,15 @@ export function eligibilityError(reply) {
   }
   return '';
 }
+// ChatGPT's answer that this job cannot be taken: a refusal in its own words naming what the
+// posting requires (declinedResume), or the eligibility error whose wording the resume prompt
+// fixes (eligibilityError). Both mean the same thing, and nothing about the job can change it,
+// so wherever the reply is read - by Full auto, by automatic mode, or by a step you pressed
+// yourself - the job ends as Failed with the reason. Any other error JSON ("no job description
+// given") is yours to fix and is left with its own message.
+export function refusedJob(reply) {
+  return declinedResume(reply) || eligibilityError(reply);
+}
 export function resumeResponse(response) {
   for(const candidate of jsonCandidates(response).reverse()) {
     let data;try{data=JSON.parse(candidate);}catch(_){continue;}

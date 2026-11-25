@@ -184,6 +184,19 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     // The hiring company comes from the resume ChatGPT writes, never from the posting: the
     // fixture's own "Acme" in its JobPosting data must leave the job's company blank here.
     assert.equal(bridge.dashboard(profile.id).jobs.find(j=>j.id===job.id).company,'');
+    // The form is read beside the reply, not after it: by the time the resume is still being
+    // written, Full auto has already opened the application and knows its questions.
+    let readDuringReply=0;
+    for(let attempt=0;attempt<40 && !readDuringReply;attempt++) {
+      const now=await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`);
+      // Both at the same moment: questions already read, and the reply still being waited for.
+      if(now.run.responseMonitor?.status==='waiting' && (now.run.fields || []).length)readDuringReply=(now.run.fields || []).length;
+      else if(now.run.responseMonitor?.status!=='waiting')break;
+      await delay(250);
+    }
+    assert.ok(readDuringReply,'the application questions were read while ChatGPT was still writing');
+    // Reading it early must not report the job further along than it is.
+    assert.equal(bridge.dashboard(profile.id).jobs.find(j=>j.id===job.id).status,'jd-received');
     // If the long request is omitted entirely, require human confirmation instead of blocking export.
     await evaluate(`chrome.scripting.executeScript({target:{tabId:${live.run.chatTabId}},func:()=>{const user=[...document.querySelectorAll('[data-message-author-role="user"]')].at(-1);user.textContent='Virtualized long request';}})`);
     await delay(1000);

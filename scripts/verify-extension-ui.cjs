@@ -263,6 +263,16 @@ app.whenReady().then(async () => {
     assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-job-list [data-column=\\"waiting\\"] .job-card.job-attention .job-card-title").textContent'),'Staff Engineer');
     assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-job-list [data-column=\\"waiting\\"] .ext-column-count").textContent'),'1');
     assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-job-list .job-card").tagName'),'ARTICLE');
+    // Bringing a window to the front in Chrome is not work on the application: while Chrome has
+    // that step waiting, the card stays in Waiting on You and keeps saying what it needs. A
+    // click on a card sends exactly that step, and it used to send the card to In Progress until
+    // Chrome had run it, and then back again.
+    bridgeState.jobs[0]={...bridgeState.jobs[0],commands:[{id:'f1',action:'focus',at:Date.now()}]};
+    await new Promise(resolve=>setTimeout(resolve,3500));
+    assert.equal(await manager.webContents.executeJavaScript(`document.querySelector('#extension-job-list .job-card[data-url="https://jobs.example.test/job"]').closest('[data-column]').dataset.column`),'waiting','a waiting focus step does not move the card');
+    assert.equal(await manager.webContents.executeJavaScript(`document.querySelector('#extension-job-list [data-column="progress"] .ext-column-count').textContent`),'0');
+    bridgeState.jobs[0]={...bridgeState.jobs[0],commands:[]};
+    await new Promise(resolve=>setTimeout(resolve,3500));
     // A job left 'working' from before, whose browser is now offline, shows as paused, not as working.
     const savedJob={...bridgeState.jobs[0]};
     bridgeState.connections[0]={...bridgeState.connections[0],connected:false};
@@ -429,6 +439,16 @@ app.whenReady().then(async () => {
     await new Promise(resolve=>setTimeout(resolve,3500));
     assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.classList.contains("is-arrived")`),false);
     assert.equal(await manager.webContents.executeJavaScript(`!${jobCard}.querySelector(".job-moved-tag") && !${jobCard}.closest("[data-column]").classList.contains("is-receiving") && !document.querySelector(".job-move-ghost")`),true);
+    // Refreshes that change nothing leave the card itself alone: rebuilding it would drop the
+    // hover of a card you are pointing at for an instant, so the card looked like it sparked on
+    // every refresh while automatic mode ran. The clock on the card ("just now", "1 min ago") is
+    // the other thing that redraws it, so the job is given a fresh time and a moment to settle,
+    // then the card is marked and left for three refreshes.
+    bridgeState.jobs[0]={...bridgeState.jobs[0],events:[{at:Date.now(),text:'Resume exported',level:'info'}]};
+    await new Promise(resolve=>setTimeout(resolve,3500));
+    await manager.webContents.executeJavaScript(`${jobCard}.dataset.kept="yes"`);
+    await new Promise(resolve=>setTimeout(resolve,3500));
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.dataset.kept||""`),'yes','an unchanged card is not drawn again');
     // A step you start turns a circle on its own button, so which step is running is clear.
     assert.equal(await manager.webContents.executeJavaScript(`(()=>{const button=${jobCard}.querySelector('[data-action="auto"]');button.click();return !!button.querySelector(".job-spinner");})()`),true);
     await wait(manager,'/Auto-fill sent to/.test(document.querySelector("#extension-dispatch-status").textContent)');
@@ -452,6 +472,8 @@ app.whenReady().then(async () => {
     // Answers ChatGPT wrote that are not on the form yet offer Fill form.
     bridgeState.jobs[0]={...bridgeState.jobs[0],status:'questions-scanned',progress:{text:'3 answers ready. Fill the form, or check them first with Show details.',level:'idle',key:'answers-ready',at:Date.now()}};
     await wait(manager,`${stepButtons}==="fill,ask"`);
+    // A card whose job did move on is drawn again, mark and all.
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.dataset.kept||""`),'','a card that changed is drawn again');
     await manager.webContents.executeJavaScript(`${jobCard}.querySelector('[data-action="fill"]').click()`);
     for(let i=0;i<50 && commands.at(-1).action!=='fill';i++)await new Promise(resolve=>setTimeout(resolve,100));
     assert.equal(commands.at(-1).action,'fill');
