@@ -47,6 +47,29 @@ test('replacement clears missing old values instead of copying saved profile val
   assert.deepEqual(mergeGeneratedAnswers([{id:'name',label:'First Name',type:'text'}],[],{firstName:'Old saved name'}),[{id:'name',answer:null}]);
 });
 
+// A form that asks how old I am is answered from the profile's date of birth: the age box, the
+// age range to choose from, and the date of birth itself. Without the date it stays a fact the
+// profile does not supply, and such questions are declined.
+test('age and date-of-birth questions are answered from the profile date of birth',async()=>{
+  const {answersPrompt,personalContext}=await core;
+  const fields=[{id:'dob',label:'Date of birth',type:'date'},{id:'range',label:'Age range',type:'select',options:['18-24','25-34','35-44','45+']}];
+  const born=new Date();born.setFullYear(born.getFullYear()-30);
+  const dob=born.toISOString().slice(0,10);
+  const supplied=personalContext({firstName:'Test',dob},fields);
+  assert.equal(supplied.dateOfBirth,dob);
+  assert.equal(supplied.age,'30');
+  const prompt=answersPrompt({profile:{firstName:'Test',dob,applicationDetails:{}}},fields);
+  assert.match(prompt,/personalInfo.dateOfBirth and personalInfo.age/);
+  // The decline rule stops naming age once the date is there, so it is not declined.
+  assert.doesNotMatch(prompt,/does not supply \(age, /);
+  // A form that asks nothing about age is not told my date of birth.
+  assert.equal(personalContext({firstName:'Test',dob},[{id:'name',label:'First name',type:'text'}]).dateOfBirth,undefined);
+  // No date of birth saved: age stays a fact the profile does not supply, and is declined.
+  const without=answersPrompt({profile:{firstName:'Test',applicationDetails:{}}},fields);
+  assert.match(without,/does not supply \(age, /);
+  assert.doesNotMatch(without,/personalInfo.dateOfBirth/);
+});
+
 test('GPT receives all answerable questions including saved facts and manual dropdowns',async()=>{
   const {answerableQuestions,answersPrompt}=await core;
   const fields=[
