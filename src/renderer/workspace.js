@@ -1107,6 +1107,9 @@
       }
 
       input.value = initialValue || '';
+      // Shared with the extension flow, which shows a refused name's reason here.
+      const said = $('company-error');
+      if (said) {said.textContent = '';said.hidden = true;}
 
       let settled = false;
       const cleanup = () => {

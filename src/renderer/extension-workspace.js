@@ -144,7 +144,7 @@
     return [NEXT_STEPS[job.status] || statusLabel(job.status), 'idle'];
   }
   // What a job is doing, in a few words: its details panel's headline and its card's tooltip.
-  const HEADLINES = {'chatgpt-working':'ChatGPT is writing', 'auto-filling':'Filling the application', 'waiting-on-page':'Waiting for you on the job page', 'confirm-resume':'Resume ready for your review', 'answers-ready':'Answers ready to fill', 'full-auto':'Full auto is running', 'full-auto-blocked':'Full auto stopped', 'open-error':'The job could not be opened', 'site-access':'Needs access to the job site'};
+  const HEADLINES = {'chatgpt-error':"ChatGPT's reply could not be read", 'chatgpt-working':'ChatGPT is writing', 'auto-filling':'Filling the application', 'waiting-on-page':'Waiting for you on the job page', 'confirm-resume':'Resume ready for your review', 'answers-ready':'Answers ready to fill', 'full-auto':'Full auto is running', 'full-auto-blocked':'Full auto stopped', 'open-error':'The job could not be opened', 'site-access':'Needs access to the job site'};
   const STATUS_HEADLINES = {'assigned':'Opening in Chrome', 'tabs-opened':'Ready to read the job', 'tabs-ready':'Ready to read the job', 'jd-received':'Ready to write the resume', 'resume-exported':'Resume ready', 'questions-scanned':'Questions read', 'answers-reviewed':'Answers ready', 'filled':'Form filled: check it and submit it'};
   function headline(job) {
     if (!job) return 'Not sent yet';
@@ -614,6 +614,7 @@
     [/\bsite access\b|\bgrant .{0,20}access\b|\bneeds access\b/i, 'Access'],
     [/\bchrome is offline\b|\boffline\b/i, 'Offline'],
     [/\bstopped by you\b/i, 'Stopped'],
+    [/\bhiring company\b|\bcompany name\b/i, 'Company'],
     [/\breview the resume\b|\bcorrect resume\b|\bresume ready for your review\b/i, 'Review'],
     [/\bno resume json\b|\bno answers json\b|\bcould not be read\b|\bcould not be matched\b|\bunreadable\b/i, 'Unreadable'],
     [/\bnot confirmed submitted\b|\bcould not be confirmed\b|\bsubmit\b/i, 'Submit'],
@@ -692,7 +693,9 @@
     if (!identity.title) title.classList.add('!font-medium', '!text-jr-subtlest');
     const system = siteOf(link).name;
     const who = el('span', 'flex min-w-0 items-center gap-1 text-xs text-jr-subtle');
-    who.append(el('span', 'job-card-company min-w-0 truncate', identity.company || identity.host || '—'));
+    who.append(job && job.needsCompany && window.api && window.api.extensionSetCompany
+      ? companyEditor(job, identity.company)
+      : el('span', 'job-card-company min-w-0 truncate', identity.company || identity.host || '—'));
     if (system) who.append(el('span', 'job-card-site shrink-0 text-jr-subtlest', `· ${system}`));
     names.append(title, who);
     const tools = el('div', 'job-row-tools -mr-1 -mt-0.5 flex flex-none justify-end opacity-0 transition-opacity focus-within:opacity-100 group-hover/card:opacity-100 has-[[aria-expanded=true]]:opacity-100 [&_.btn]:h-7 [&_.btn]:min-w-7 [&_.btn]:rounded-md [&_.btn]:border-0 [&_.btn]:bg-transparent [&_.btn]:px-1.5 [&_.btn]:text-jr-subtle [&_.btn:hover]:bg-jr-neutral-hover');
