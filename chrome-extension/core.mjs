@@ -558,7 +558,9 @@ export function answersPrompt(job, fields, allFields = fields) {
   ].filter(Boolean).join('\n\n');
 }
 
-export function resumeResponse(response) {
+// Every JSON object a reply could hold, newest last: fenced blocks first, then the whole
+// reply, then each balanced object found inside it.
+function jsonCandidates(response) {
   const source = String(response || '').trim();
   const candidates = [...source.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map(match=>match[1]);
   candidates.push(source);
@@ -570,7 +572,28 @@ export function resumeResponse(response) {
     if(quoted){if(escaped)escaped=false;else if(c==='\\')escaped=true;else if(c==='"')quoted=false;continue;}
     if(c==='"')quoted=true;else if(c==='{')depth++;else if(c==='}' && --depth===0){candidates.push(source.slice(start,i+1));start=-1;}
   }
-  for(const candidate of candidates.reverse()) {
+  return candidates;
+}
+// The resume prompt (src/prompts/resume-new.md, section 2 JOB ELIGIBILITY) tells ChatGPT to
+// answer a posting this profile cannot take with nothing but an eligibility error, in fixed
+// words: {"error":"The position requires security clearance."}, or the same for onsite or
+// hybrid work without a fully remote option, combined when both apply. That is a refusal the
+// extension can read exactly instead of guessing at its wording, so a job running hands-off
+// ends as Failed on it rather than waiting for someone (see background.js). Any other error
+// JSON - no job description given, say - is something you can fix, so it is left to you with
+// its own message, as before.
+const ELIGIBILITY = /\bclearance\b|\bon-?site\b|\bhybrid\b|\bfully remote\b|\bremote option\b|\bpolygraph\b|\btop secret\b/i;
+export function eligibilityError(reply) {
+  for(const candidate of jsonCandidates(reply).reverse()) {
+    let data;try{data=JSON.parse(candidate);}catch(_){continue;}
+    if(!data || typeof data!=='object' || Array.isArray(data) || typeof data.error!=='string')continue;
+    const said=data.error.replace(/\s+/g,' ').trim();
+    return said && said.length<=300 && ELIGIBILITY.test(said) ? said : '';
+  }
+  return '';
+}
+export function resumeResponse(response) {
+  for(const candidate of jsonCandidates(response).reverse()) {
     let data;try{data=JSON.parse(candidate);}catch(_){continue;}
     if(data && typeof data==='object' && !Array.isArray(data)) {
       if(typeof data.error==='string')throw new Error(data.error);

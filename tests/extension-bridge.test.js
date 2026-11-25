@@ -162,6 +162,22 @@ test('automatic mode runs hands-off: no resume review and Submit is clicked, wha
   assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.autoSubmit,false);
 });
 
+test("the browser is told whether a finished job deletes its own ChatGPT conversation", async t => {
+  const s = await service(t), one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  const saved = profiles[0].deleteChat, savedAuto = profiles[0].autoPilot;
+  t.after(() => Object.assign(profiles[0],{deleteChat:saved, autoPilot:savedAuto}));
+  // A profile that has never set it: the conversation goes when the job ends.
+  delete profiles[0].deleteChat;
+  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.deleteChat,true);
+  // Turned off, the conversation is kept, and automatic mode does not override that: it is
+  // not one of the switches automatic mode decides.
+  profiles[0].deleteChat = false;
+  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.deleteChat,false);
+  profiles[0].autoPilot = 2;
+  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.deleteChat,false);
+});
+
 test('a job ended as failed keeps the reason the browser gave, on the card and in its history', async t => {
   const s = await service(t), one = await s.pair('One');
   const job = s.bridge.assign('p1','https://example.com/job',one.id);
@@ -427,4 +443,44 @@ test('job detail tells the extension whether to click Submit itself', async t =>
   profiles[0].autoSubmit = true;
   t.after(() => {delete profiles[0].autoSubmit;});
   assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.autoSubmit,true);
+});
+
+test('a duplicate company folder is named as such and its code reaches the browser', async t => {
+  const s = await service(t,{exportResume:async () => ({error:'A folder named "Acme" already exists in this save folder. Rename it or choose a different company name.', code:'DUPLICATE_FOLDER'})});
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'Acme',title:'Engineer',description:'Build services.'},one.token);
+  const resume = JSON.stringify({company:'Acme',title:'Engineer',summary:'Built services.',skills:[],experience:[{company:'Employer',title:'Engineer',period:'2020',overview:'Did work.',contributions:[]}],education:[]});
+  const refused = await s.send('/v1/jobs/'+job.id+'/resume',{response:resume},one.token);
+  // The code travels with the refusal, so the browser can end the job on it instead of retrying.
+  assert.equal(refused.status,409);
+  assert.equal(refused.body.code,'DUPLICATE_FOLDER');
+  assert.match(refused.body.error,/already exists in this save folder/);
+  // The card and the job's history say what it was, not just "export failed".
+  const shown = s.bridge.dashboard('p1').jobs.find(j => j.id === job.id);
+  assert.match(shown.failure.message,/^Duplicate company folder: /);
+  assert.ok(shown.events.some(event => /^Duplicate company folder: /.test(event.text) && event.level === 'error'),JSON.stringify(shown.events.map(e => e.text)));
+  // Any other export failure stays a plain failure, worth retrying.
+  const other = await service(t,{exportResume:async () => ({error:'Save folder does not exist: D:\gone'})});
+  const two = await other.pair('Two');
+  const second = other.bridge.assign('p1','https://example.com/job',two.id);
+  await other.send('/v1/jobs/'+second.id+'/jd',{company:'Acme',title:'Engineer',description:'Build services.'},two.token);
+  const plain = await other.send('/v1/jobs/'+second.id+'/resume',{response:resume},two.token);
+  assert.equal(plain.status,400);
+  assert.equal(plain.body.code,undefined);
+  assert.match(other.bridge.dashboard('p1').jobs.find(j => j.id === second.id).failure.message,/^Resume export failed: /);
+});
+
+test('Stop is a step the app can send to a running job', async t => {
+  const s = await service(t);
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  s.bridge.command('p1',job.id,'stop');
+  const queued = s.bridge.dashboard('p1').jobs.find(j => j.id === job.id).commands;
+  assert.deepEqual(queued.map(c => c.action),['stop']);
+  // The browser is handed it like any other step, and it is named in the job's history.
+  const state = await s.send('/v1/state',undefined,one.token);
+  assert.deepEqual(state.body.jobs[0].commands.map(c => c.action),['stop']);
+  assert.ok(s.bridge.dashboard('p1').jobs.find(j => j.id === job.id).events.some(event => event.text === 'You started: Stop'));
+  assert.throws(() => s.bridge.command('p1',job.id,'halt'),/Unknown command/);
 });

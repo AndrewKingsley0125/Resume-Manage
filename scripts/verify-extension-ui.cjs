@@ -287,6 +287,40 @@ app.whenReady().then(async () => {
     assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelector(".job-card-state")`),null);
     assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.dataset.state`),'Needs you: solve the CAPTCHA on the job page');
     assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelector(".job-pill").textContent`),'Needs you');
+    // Why it stopped, in one word, beside the lozenge: the whole reason stays in its tooltip.
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelector(".job-stop-reason").textContent`),'CAPTCHA');
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelector(".job-stop-reason").title`),'Needs you: solve the CAPTCHA on the job page');
+    // The card is exactly the same size while you point at it, while it is the selected card,
+    // and while it works: nothing about it moves, grows or wraps.
+    const cardSize = `(()=>{const r=${jobCard}.getBoundingClientRect();return Math.round(r.width)+'x'+Math.round(r.height);})()`;
+    const restSize = await manager.webContents.executeJavaScript(cardSize);
+    const spot = await manager.webContents.executeJavaScript(`(()=>{const r=${jobCard}.getBoundingClientRect();return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)};})()`);
+    manager.webContents.sendInputEvent({type:'mouseMove',x:spot.x,y:spot.y});
+    await new Promise(resolve=>setTimeout(resolve,400));
+    assert.equal(await manager.webContents.executeJavaScript(cardSize),restSize,'pointing at a card does not change its size');
+    await manager.webContents.executeJavaScript(`${jobCard}.classList.add('is-selected','is-active')`);
+    await new Promise(resolve=>setTimeout(resolve,200));
+    assert.equal(await manager.webContents.executeJavaScript(cardSize),restSize,'the selected card is the same size');
+    await manager.webContents.executeJavaScript(`${jobCard}.classList.remove('is-selected','is-active')`);
+    manager.webContents.sendInputEvent({type:'mouseMove',x:4,y:4});
+    // Working on its own: the card keeps its size, says so in one word, and offers Stop.
+    bridgeState.jobs[0]={...savedJob,progress:{text:'Auto-filling page 2',level:'busy',key:'auto-filling',at:Date.now()}};
+    await wait(manager,`!!${jobCard} && ${jobCard}.classList.contains("job-busy")`);
+    assert.equal(await manager.webContents.executeJavaScript(cardSize),restSize,'a working card is the same size');
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelector(".job-stop-reason")`),null,'nothing stopped, so no reason badge');
+    assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelector('.job-card-actions [data-action="stop"]').textContent`),'Stop');
+    const beforeStop=commands.length;
+    await manager.webContents.executeJavaScript(`${jobCard}.querySelector('.job-card-actions [data-action="stop"]').click()`);
+    for(let i=0;i<50 && commands.length===beforeStop;i++)await new Promise(resolve=>setTimeout(resolve,100));
+    assert.deepEqual({jobId:commands.at(-1).jobId,action:commands.at(-1).action},{jobId:'j1',action:'stop'});
+    // The checks below count steps of their own: this one is already accounted for.
+    commands.length=0;
+    // Stopped by you: the badge says so, and the card is still the same size.
+    bridgeState.jobs[0]={...savedJob,progress:{text:'Stopped by you: Full auto, the wait for ChatGPT. Carry on with the steps yourself, or start it again.',level:'attention',key:'auto-finished',at:Date.now()}};
+    await wait(manager,`${jobCard}?.querySelector(".job-stop-reason")?.textContent==="Stopped"`);
+    assert.equal(await manager.webContents.executeJavaScript(cardSize),restSize,'a stopped card is the same size');
+    bridgeState.jobs[0]=savedJob;
+    await wait(manager,`${jobCard}?.querySelector(".job-stop-reason")?.textContent==="CAPTCHA"`);
     const stepButtons=`[...${jobCard}.querySelectorAll(".job-card-actions button")].map(b=>b.dataset.action).join()`;
     // Where the job stands: a slim stage bar and count on the card.
     assert.equal(await manager.webContents.executeJavaScript(`${jobCard}.querySelectorAll(".job-stage.is-done").length`),1);
@@ -473,6 +507,13 @@ app.whenReady().then(async () => {
     for(let i=0;i<30 && data[1].fullAutoReviewResume!==true;i++)await new Promise(resolve=>setTimeout(resolve,100));
     assert.equal(data[1].fullAutoReviewResume,true);
     console.log('PASS: the Full auto resume review switch is saved on the profile.');
+    // "Delete ChatGPT chat when done" starts on, since a profile that has never set it keeps no
+    // conversations, and turning it off is saved on the profile.
+    assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-delete-chat").checked'),true);
+    await manager.webContents.executeJavaScript('document.querySelector("#extension-delete-chat").click()');
+    for(let i=0;i<30 && data[1].deleteChat!==false;i++)await new Promise(resolve=>setTimeout(resolve,100));
+    assert.equal(data[1].deleteChat,false);
+    console.log("PASS: the switch for deleting an ended job's own ChatGPT conversation is saved on the profile.");
     // Every column but To do puts the card sent first at its top, so each column is worked
     // through in the order its jobs were pushed, whatever order their links sit in.
     bridgeState.jobs=[bridgeState.jobs[0],
@@ -500,7 +541,9 @@ app.whenReady().then(async () => {
     // forced and locked while automatic mode runs.
     await manager.webContents.executeJavaScript(`(()=>{document.querySelector('#extension-autopilot-count').value='1';document.querySelector('#extension-autopilot').click();})()`);
     await held(()=>data[1].autoPilot===1,'automatic mode is saved on the profile');
-    assert.equal(await manager.webContents.executeJavaScript('(()=>{const r=document.querySelector("#extension-review-resume"),s=document.querySelector("#extension-auto-submit");return [r.checked,r.disabled,s.checked,s.disabled,!document.querySelector("#extension-autopilot-note").hidden].join()})()'),'false,true,true,true,true');
+    const switches='(()=>{const r=document.querySelector("#extension-review-resume"),s=document.querySelector("#extension-auto-submit");return [r.checked,r.disabled,s.checked,s.disabled].join()})()';
+    await wait(manager,`${switches}==="false,true,true,true"`);
+    assert.equal(await manager.webContents.executeJavaScript(switches),'false,true,true,true');
     // It sends the first To do card by itself.
     await held(()=>assigns.length===1,'automatic mode sends the first card');
     assert.equal(assigns[0].url,'https://jobs.example.test/a');
@@ -523,7 +566,9 @@ app.whenReady().then(async () => {
     // Off again: the switches it decided for you go back to what you had saved.
     await manager.webContents.executeJavaScript('document.querySelector("#extension-autopilot").click()');
     await held(()=>data[1].autoPilot===0,'automatic mode is saved off');
-    assert.equal(await manager.webContents.executeJavaScript('(()=>{const r=document.querySelector("#extension-review-resume"),s=document.querySelector("#extension-auto-submit");return [r.checked,r.disabled,s.checked,s.disabled].join()})()'),'true,false,false,false');
+    // The saved value is recorded before the screen redraws the switches: wait for them.
+    await wait(manager,`${switches}==="true,false,false,false"`);
+    assert.equal(await manager.webContents.executeJavaScript(switches),'true,false,false,false');
     const settledAssigns=assigns.length;
     await new Promise(resolve=>setTimeout(resolve,4000));
     assert.equal(assigns.length,settledAssigns,'nothing is sent once automatic mode is off');

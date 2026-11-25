@@ -70,6 +70,8 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     assert.equal(paired.ok,true,JSON.stringify(paired));
     const connection=bridge.dashboard().connections[0];assert.ok(connection.connected);
     console.log('PASS: real Chrome service worker paired with the authenticated localhost bridge.');
+    // Every conversation delete the extension sends, so only the job's own one is ever deleted.
+    const chatDeletes=[];
     const beforeAction=await evaluate('chrome.tabs.query({}).then(tabs=>tabs.length)');
     const browserTabs=await send('Target.getTargets',{filter:[{type:'tab',exclude:false},{exclude:true}]});
     assert.ok(browserTabs.targetInfos.length);
@@ -97,7 +99,16 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     assert.equal(detail.job.profile.firstName,'Fixture');
     onEvent = message => {
       if(message.method==='Fetch.requestPaused') {
-        const html=message.params.request.url.startsWith('https://chatgpt.com/')?fixtureChatHtml:fixtureJobHtml;
+        const {url,method,postData}=message.params.request;
+        // ChatGPT's own account and conversation endpoints, answered as the real site would, so
+        // deleting a finished job's conversation can be watched exactly as the page sends it.
+        if(url==='https://chatgpt.com/api/auth/session' || url.startsWith('https://chatgpt.com/backend-api/conversation/')) {
+          if(method==='PATCH')chatDeletes.push({url,body:postData || ''});
+          const body=url.endsWith('/api/auth/session')?{accessToken:'fixture-token'}:{success:true};
+          send('Fetch.fulfillRequest',{requestId:message.params.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify(body)).toString('base64')},message.sessionId).catch(console.error);
+          return;
+        }
+        const html=url.startsWith('https://chatgpt.com/')?fixtureChatHtml:fixtureJobHtml;
         send('Fetch.fulfillRequest',{requestId:message.params.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'text/html'}],body:Buffer.from(html).toString('base64')},message.sessionId).catch(console.error);
       }
     };
@@ -170,7 +181,9 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     // is on here, so it stops for the review.
     profile.fullAutoReviewResume=true;
     const sent=await evaluate(`chrome.runtime.sendMessage({action:'fullAuto',id:${JSON.stringify(job.id)}})`);assert.equal(sent.ok,true,JSON.stringify(sent));assert.match(sent.message,/Resume prompt sent/);
-    assert.equal(bridge.dashboard(profile.id).jobs.find(j=>j.id===job.id).company,'Acme');
+    // The hiring company comes from the resume ChatGPT writes, never from the posting: the
+    // fixture's own "Acme" in its JobPosting data must leave the job's company blank here.
+    assert.equal(bridge.dashboard(profile.id).jobs.find(j=>j.id===job.id).company,'');
     // If the long request is omitted entirely, require human confirmation instead of blocking export.
     await evaluate(`chrome.scripting.executeScript({target:{tabId:${live.run.chatTabId}},func:()=>{const user=[...document.querySelectorAll('[data-message-author-role="user"]')].at(-1);user.textContent='Virtualized long request';}})`);
     await delay(1000);
@@ -327,6 +340,14 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     const secondPage=await evaluate(`chrome.scripting.executeScript({target:{tabId:${live.run.jobTabId}},world:'MAIN',func:()=>({submitted:globalThis.submitted,second:document.querySelector('#second')?.value,next:!!document.querySelector('#next-page')})})`);
     assert.equal(secondPage[0].result.next,false);assert.ok(secondPage[0].result.second?.length>0,JSON.stringify(secondPage[0].result));assert.equal(secondPage[0].result.submitted,false);
     console.log('PASS: Auto-fill clicks Next on a completed page, answers the next page, and never submits.');
+    // ChatGPT gives the conversation its own /c/<id> address once it has replied. The extension
+    // records that id for the job, and nothing has been deleted while the job is still open.
+    const conversation='8f1c7b2e-4a55-4f0a-9c6d-2b31d7e5a904';
+    await evaluate(`chrome.tabs.update(${live.run.chatTabId},{url:${JSON.stringify('https://chatgpt.com/c/'+conversation)}})`);
+    let recorded;
+    for(let i=0;i<50;i++){recorded=(await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`)).run.chatConversation;if(recorded)break;await delay(100);}
+    assert.equal(recorded,conversation,'the job remembers its own conversation');
+    assert.deepEqual(chatDeletes,[],'nothing is deleted while the job is open');
     const completed=await evaluate(`chrome.runtime.sendMessage({action:'complete',id:${JSON.stringify(job.id)},confirmed:true})`);
     assert.equal(completed.ok,true);assert.equal(bridge.dashboard().jobs[0].status,'completed');
     // Marking it ended closes the job's tabs.
@@ -334,6 +355,12 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     for(let i=0;i<30;i++){left=await evaluate(`chrome.tabs.query({}).then(tabs=>tabs.filter(t=>[${live.run.jobTabId},${live.run.chatTabId}].includes(t.id)).length)`);if(!left)break;await delay(100);}
     assert.equal(left,0,'the job tab and ChatGPT tab are closed');
     console.log('PASS: app job delivery, profile detail retrieval, and manual completion through the real extension worker.');
+    // The ended job's own conversation, deleted from the account with the same request
+    // ChatGPT's own Delete sends, and no other conversation touched.
+    assert.equal(chatDeletes.length,1,JSON.stringify(chatDeletes));
+    assert.equal(chatDeletes[0].url,'https://chatgpt.com/backend-api/conversation/'+conversation);
+    assert.deepEqual(JSON.parse(chatDeletes[0].body),{is_visible:false});
+    console.log("PASS: an ended job deletes its own ChatGPT conversation, and only that one, before its tabs close.");
   } finally {
     if(socket && socket.readyState===WebSocket.OPEN){try{await send('Browser.close');}catch(_){}socket.close();}
     if(child && child.exitCode===null){await Promise.race([new Promise(resolve=>child.once('exit',resolve)),delay(3000)]);if(child.exitCode===null)child.kill();}

@@ -15,7 +15,7 @@ const jdStamp = jd => {const words = String(jd || '').replace(/\s+/g, ' ').trim(
 // Automatic mode's limit on a profile: how many applications it runs at once (0, or missing, is
 // off). Saved profiles are plain JSON, so it is read the same careful way everywhere.
 const autoPilot = profile => {const count = Math.trunc(Number(profile && profile.autoPilot) || 0);return count > 0 ? Math.min(count, 10) : 0;};
-const fail = (message, status = 400) => Object.assign(new Error(message), {status});
+const fail = (message, status = 400, code = '') => Object.assign(new Error(message), {status, ...(code ? {code} : {})});
 const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
 
 function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, now = Date.now}) {
@@ -56,9 +56,9 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   const safeConnection = c => ({id:c.id, name:c.name, connected:c.lastSeen > 0 && now() - c.lastSeen < 90000, lastSeen:c.lastSeen, pairedAt:c.pairedAt || null, profileId:c.profileId || null});
   const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null});
   // Steps the app can start for a job; its extension runs them and reports back.
-  const COMMANDS = ['open','fullAuto','prepare','confirmResume','replaceResume','auto','scan','ask','fill','complete','fail','focus','details'];
+  const COMMANDS = ['open','fullAuto','prepare','confirmResume','replaceResume','auto','scan','ask','fill','complete','fail','focus','details','stop'];
   const pendingCommands = job => (job.commands || []).filter(c => !c.done);
-  const COMMAND_NAMES = {focus:'Show in Chrome', details:'Show details in Chrome', open:'Reopen windows', prepare:'Detect JD & write resume', confirmResume:'Confirm resume', auto:'Auto-fill', scan:'Scan questions', ask:'Ask ChatGPT', fill:'Fill form', complete:'Complete', fail:'Mark as failed', replaceResume:'Use revised resume'};
+  const COMMAND_NAMES = {focus:'Show in Chrome', details:'Show details in Chrome', open:'Reopen windows', prepare:'Detect JD & write resume', confirmResume:'Confirm resume', auto:'Auto-fill', scan:'Scan questions', ask:'Ask ChatGPT', fill:'Fill form', complete:'Complete', fail:'Mark as failed', replaceResume:'Use revised resume', stop:'Stop'};
   const STATUS_EVENTS = {'tabs-opened':'Job window opened', 'tabs-ready':'Job page and ChatGPT ready', 'questions-scanned':'Questions scanned', 'answers-reviewed':'Answers approved for filling', 'filled':'Answers filled on the form'};
   function logEvent(job, text, level = 'info') {
     const message = String(text || '').trim();
@@ -189,6 +189,10 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), resume:job.resume || null,
       fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,
       autoSubmit:hands || profile?.autoSubmit === true,
+      // Whether a job that has ended deletes its own ChatGPT conversation from the account.
+      // On unless this profile turned it off, automatic mode included: it is about tidiness,
+      // not about how the application is run.
+      deleteChat:profile?.deleteChat !== false,
       files:job.files ? {pdf:job.files.path, docx:job.files.docxPath, jd:job.files.jdPath} : null};
   }
   async function action(client, id, kind, body) {
@@ -273,7 +277,10 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       busy.add(id);
       try {
         const result = await exportResume(profileFor(job), text(body.response), job, {replace:replacing});
-        if (!result || result.error) throw fail(result && result.error || 'Resume export failed.');
+        // A save folder that already holds a folder for this company means another application
+        // to the same company: there is nowhere to write this resume, and no step here can
+        // resolve it. The code travels to the browser, which ends the job as Failed.
+        if (!result || result.error) throw fail(result && result.error || 'Resume export failed.', result && result.code === 'DUPLICATE_FOLDER' ? 409 : 400, (result && result.code) || '');
         // The hiring company ChatGPT named in the resume JSON is the job's company.
         if (String(result.resume && result.resume.company || '').trim()) job.company = text(result.resume.company, 250).trim();
         job.files = result.files;job.resume = result.resume;job.status = replacing && job.status !== 'jd-received' ? job.status : 'resume-exported';job.error = '';delete job.failure;
@@ -285,7 +292,14 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         job.docxStamp = {at:now(), jd:jdStamp(job.jd), source, ...(fileStamp(job.files && job.files.docxPath) || {})};
         if (source) logEvent(job, `Resume written from ${sources[source]}`, source === 'unmatched' ? 'attention' : 'info');
         logEvent(job, replacing ? 'Resume replaced with the revised one (PDF and DOCX)' : 'Resume exported (PDF and DOCX)');persist();return detail(job);
-      } catch (e) {job.error = e.message;job.failure = {message:`Resume export failed: ${e.message}`, at:now()};logEvent(job, `Resume export failed: ${e.message}`, 'error');persist();throw fail(e.message, e.status || 400);} finally {busy.delete(id);}
+      } catch (e) {
+        // A duplicate company folder is named as what it is, on the card and in the history,
+        // and its code is kept on the way out so the browser can end the job on it.
+        const duplicate = e.code === 'DUPLICATE_FOLDER';
+        const said = duplicate ? `Duplicate company folder: ${e.message}` : `Resume export failed: ${e.message}`;
+        job.error = e.message;job.failure = {message:said, at:now()};logEvent(job, said, 'error');persist();
+        throw fail(e.message, e.status || 400, e.code || '');
+      } finally {busy.delete(id);}
     }
     if (kind === 'status') {
       if (!['tabs-opened','tabs-ready','questions-scanned','answers-reviewed','filled'].includes(body.status)) throw fail('Invalid job status.');
@@ -367,7 +381,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|progress|command-result))?$/.exec(req.url);
       if (!match || req.method !== (!match[2] || match[2]==='docx' ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
-    } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.'});if (!e.status) console.error('Extension bridge:', e);}
+    } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
   }
   async function start(port = PORT) {
     if (server) return;

@@ -534,3 +534,30 @@ test('a resume ChatGPT refused to write over a job requirement is recognised, wi
   // The refusal has to be what the reply opens with, not a word deep inside a long answer.
   assert.equal(declinedResume('Here is the resume. '.repeat(40) + "I can't verify the security clearance."),'');
 });
+
+test("the prompt's own eligibility refusal is read from its error JSON, and nothing else is", async () => {
+  const {eligibilityError} = await core;
+  // src/prompts/resume-new.md, section 2: the only answer an ineligible posting gets, in the
+  // words the prompt fixed. Fenced or bare, and both reasons at once.
+  assert.equal(eligibilityError('{"error":"The position requires security clearance."}'),'The position requires security clearance.');
+  assert.equal(eligibilityError('```json\n{"error":"The position requires onsite or hybrid work without a fully remote option."}\n```'),
+    'The position requires onsite or hybrid work without a fully remote option.');
+  assert.match(eligibilityError('{"error":"The position requires security clearance. The position requires onsite or hybrid work without a fully remote option."}'),
+    /^The position requires security clearance\. The position requires onsite/);
+  // An error about something you can fix is not an eligibility refusal: that job waits for you.
+  assert.equal(eligibilityError('{"error":"No job description was provided."}'),'');
+  assert.equal(eligibilityError('{"error":"The resume JSON could not be completed."}'),'');
+  // Neither is a resume, prose, or nothing at all.
+  assert.equal(eligibilityError('{"company":"Acme","title":"Engineer","summary":"Held a security clearance","skills":[],"experience":[],"education":[]}'),'');
+  assert.equal(eligibilityError('I cannot write this resume: the role requires an active clearance.'),'');
+  assert.equal(eligibilityError(''),'');
+  assert.equal(eligibilityError(null),'');
+});
+
+test('a resume reply still parses, and its eligibility error still throws, around the new reader', async () => {
+  const {resumeResponse} = await core;
+  const resume = '{"company":"Acme","title":"Engineer","summary":"s","skills":[],"experience":[],"education":[]}';
+  assert.equal(JSON.parse(resumeResponse('```json\n' + resume + '\n```')).company,'Acme');
+  assert.throws(() => resumeResponse('{"error":"The position requires security clearance."}'),/requires security clearance/);
+  assert.throws(() => resumeResponse('Here is a thought, but no JSON.'),/No complete resume JSON/);
+});

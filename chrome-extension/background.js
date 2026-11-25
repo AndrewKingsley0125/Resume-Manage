@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, answersPrompt, parseAnswers, declinedResume, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, answersPrompt, parseAnswers, declinedResume, eligibilityError, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -8,14 +8,16 @@ const request = async (path, body, publicRequest = false) => {
   const {credentials} = await chrome.storage.local.get('credentials');
   if (!credentials && !publicRequest) throw new Error('Pair this extension with Resume Manager first.');
   const res = await fetch(APP_URL + path, {method:body === undefined ? 'GET' : 'POST', headers:{'Content-Type':'application/json', ...(!publicRequest ? {Authorization:`Bearer ${credentials.token}`} : {})}, body:body === undefined ? undefined : JSON.stringify(body), signal:AbortSignal.timeout(120000)});
-  const data = await res.json();if (!res.ok) throw new Error(data.error || `App returned ${res.status}`);return data;
+  const data = await res.json();
+  if (!res.ok) throw Object.assign(new Error(data.error || `App returned ${res.status}`), data.code ? {code:data.code} : {});
+  return data;
 };
 async function runs() {return (await chrome.storage.session.get('runs')).runs || {};}
 async function saveRun(id, patch) {
   const saved = runWrites.then(async () => {const all = await runs();all[id] = {...all[id],id,...patch};await chrome.storage.session.set({runs:all});
     const {runAnchors={}}=await chrome.storage.local.get('runAnchors');
     const run=all[id], anchor={session:await browserSession()};
-    for(const key of ['jobTabId','chatTabId','groupId'])if(run[key]!==undefined)anchor[key]=run[key];
+    for(const key of ['jobTabId','chatTabId','groupId','deleteChat','chatConversation'])if(run[key]!==undefined)anchor[key]=run[key];
     for(const key of ['resumeReceipt','answerReceipt'])if(run[key])anchor[key]=Object.fromEntries(['marker','userMessageId','conversationPath','sentAt','responseBaseline'].filter(k=>run[key][k]!==undefined).map(k=>[k,run[key][k]]));
     if(run.responseMonitor?.status==='waiting')anchor.responseMonitor=run.responseMonitor;
     runAnchors[id]=anchor;await chrome.storage.local.set({runAnchors});return run;});
@@ -73,6 +75,38 @@ chrome.tabs.onUpdated.addListener(async (tabId, change) => {
     }
   }
 });
+// Which conversation ChatGPT opened for a job, remembered the moment its tab first has a
+// /c/<id> URL. Only the first one is kept: that is the conversation this job's prompts went
+// to, so it stays the only one the job may ever delete, whatever the tab shows later.
+const conversationOf = url => {
+  const found = /^https:\/\/chatgpt\.com\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i.exec(url || '');
+  return found ? found[1].toLowerCase() : '';
+};
+chrome.tabs.onUpdated.addListener(async (tabId, change) => {
+  const conversation = conversationOf(change.url);
+  if (!conversation) return;
+  for (const [id, run] of Object.entries(await runs()))
+    if (run.chatTabId === tabId && !run.chatConversation) await saveRun(id,{chatConversation:conversation});
+});
+// The job's own ChatGPT conversation, deleted from the signed-in account once the job ends,
+// unless the profile turned that off. Sent while the tab is still open, and only for the
+// conversation recorded above, so no other chat in the account is touched. A conversation
+// deleted here leaves ChatGPT's history and cannot be brought back from this app.
+async function deleteJobChat(id, run) {
+  // The run as it stands now: a conversation id recorded after this job's close was scheduled
+  // is still the one to delete.
+  const current = {...run, ...((await runs())[id] || {})};
+  if (!run || current.deleteChat === false || !Number.isInteger(current.chatTabId)) return;
+  const conversation = current.chatConversation || conversationOf((await chrome.tabs.get(current.chatTabId).catch(() => null))?.url);
+  if (!conversation) return;
+  const say = message => chrome.runtime.sendMessage({event:'fill-progress',id,message}).catch(() => {});
+  try {
+    await chat(current.chatTabId,'deleteConversation',conversation);
+    say('Its ChatGPT conversation was deleted from your ChatGPT history.');
+  } catch (error) {
+    say(`Its ChatGPT conversation could not be deleted (${error.message}). Delete it in ChatGPT yourself if you want it gone.`);
+  }
+}
 // Tab and window ids are only valid until Chrome quits: after a restart the same numbers
 // belong to other tabs, or to none. Every browser session gets its own mark, and ids saved
 // in another session are never reused.
@@ -273,31 +307,29 @@ async function onSubmitSucceeded(id,watch,state) {
   }
   const how=state.confirmation?`The site confirmed your application ("${state.confirmation}").`:`Your application was submitted ("${watch.clicked}").`;
   chrome.runtime.sendMessage({event:'fill-progress',id,message:`${how} Moved to Done; these windows close in a few seconds.`}).catch(()=>{});
-  closeRunWindows(run,SUBMIT_CLOSE_MS);
+  closeRunWindows(run,SUBMIT_CLOSE_MS,id);
 }
 // Closes a finished job's application tab, its ChatGPT tab and its Resume Apply window. Only
 // these, so other tabs sharing the window stay; an empty window closes by itself. Delayed,
 // since the request may come from that window, or so a confirmation page can be seen.
-function closeRunWindows(run,delay) {
+function closeRunWindows(run,delay,id) {
   if(!run)return;
   const tabs=[run.jobTabId,run.chatTabId].filter(Number.isInteger);
-  setTimeout(()=>{
+  setTimeout(async ()=>{
+    // The conversation goes first: once its tab is closed there is nothing left to delete it from.
+    await deleteJobChat(id,run).catch(()=>{});
     if(run.panelWindowId)chrome.windows.remove(run.panelWindowId).catch(()=>{});
     if(tabs.length)closeJobTabs(tabs);
   },delay);
 }
-// ChatGPT refused to write a resume because the posting demands something this profile cannot
-// meet (a clearance, onsite or hybrid attendance, relocation, work authorisation). There is
-// nothing to apply with and nothing for you to fix, so the job is ended as Failed with that
-// reason and its windows close, exactly as "Move to Failed" does by hand. Full auto and any
-// monitors stop with it, which frees a place in automatic mode.
-async function declineResume(id,reason) {
+// Ends the job as Failed in the app with the reason given, stops everything it was doing and
+// closes its windows: how a job that cannot go on finishes, whatever stopped it.
+async function endAsFailed(id,message) {
   const run=(await runs())[id];
   if(run?.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
   await saveRun(id,{fullAuto:null,autopilot:null,fullAutoBlocker:null,submitWatch:null,
     pendingResumeResponse:null,pendingResumeUrl:null,pendingResumeMatched:false,
     ...(run?.responseMonitor?{responseMonitor:{...run.responseMonitor,status:'cancelled'}}:{})});
-  const message=`No resume for this job: ${reason}`;
   // Only close its windows once the app has actually taken it as Failed: a card still showing
   // as open must keep the windows it refers to.
   try {await request(jobPath(id)+'/complete',{confirmed:true,outcome:'failed',reason:message});}
@@ -306,8 +338,39 @@ async function declineResume(id,reason) {
     return {message,declined:true};
   }
   chrome.runtime.sendMessage({event:'fill-progress',id,message:`${message} Moved to Failed; these windows close in a few seconds.`}).catch(()=>{});
-  closeRunWindows(run,SUBMIT_CLOSE_MS);
+  closeRunWindows(run,SUBMIT_CLOSE_MS,id);
   return {message,declined:true};
+}
+// ChatGPT refused to write a resume because the posting demands something this profile cannot
+// meet (a clearance, onsite or hybrid attendance, relocation, work authorisation). There is
+// nothing to apply with and nothing for you to fix, so the job is ended as Failed with that
+// reason and its windows close, exactly as "Move to Failed" does by hand. Full auto and any
+// monitors stop with it, which frees a place in automatic mode.
+async function declineResume(id,reason) {
+  return endAsFailed(id,`No resume for this job: ${reason}`);
+}
+// The resume cannot be exported because the save folder already has a folder for this company:
+// another application to the same company. Nothing in this job can resolve that, so it ends as
+// Failed with the reason instead of waiting for someone, and its slot in automatic mode is
+// freed. Any other export failure is left as it was: those are worth retrying.
+async function failDuplicateCompany(id,error) {
+  if(error?.code!=='DUPLICATE_FOLDER')return null;
+  return endAsFailed(id,`Duplicate company folder: ${error.message}`);
+}
+// Stops whatever this job is doing right now - Full auto, an auto-fill pass, the wait for a
+// ChatGPT reply, the watch on a Submit it clicked - and leaves it where it stands. Its windows
+// stay open and every step stays available, so you can carry on by hand or start it again.
+async function stopRun(id) {
+  const run=(await runs())[id] || {};
+  if(run.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
+  const stopped=[run.fullAuto?.active&&'Full auto',run.autopilot?.active&&'auto-fill',
+    run.responseMonitor?.status==='waiting'&&'the wait for ChatGPT',run.submitWatch&&'the Submit watch'].filter(Boolean);
+  if(!stopped.length)return {message:'Nothing is running for this job.'};
+  await saveRun(id,{fullAuto:null,autopilot:null,pickFields:null,fullAutoBlocker:null,submitWatch:null,
+    ...(run.responseMonitor?{responseMonitor:{...run.responseMonitor,status:'cancelled'}}:{}),
+    autoSummary:{text:`Stopped by you: ${stopped.join(', ')}. Carry on with the steps yourself, or start it again.`,needsYou:true}});
+  chrome.runtime.sendMessage({event:'fill-progress',id,message:`Stopped ${stopped.join(', ')}.`}).catch(()=>{});
+  return {message:`Stopped ${stopped.join(', ')}. The windows stay open: carry on by hand, or start it again.`};
 }
 async function resumeSubmitWatches() {
   for(const [id,run] of Object.entries(await runs()))if(run.submitWatch)watchSubmission(id).catch(()=>{});
@@ -405,7 +468,7 @@ async function runChat(tabId, method, args, takeFocus) {
 async function runChatScript(tabId, method, args) {
   // Native editor commands must run in the page's editing context.
   // Keep response monitoring isolated so it can still use chrome.runtime.
-  const world = method === 'send' ? 'MAIN' : 'ISOLATED';
+  const world = method === 'send' || method === 'deleteConversation' ? 'MAIN' : 'ISOLATED';
   await chrome.scripting.executeScript({target:{tabId},world,files:['chatgpt-tools.js']});
   const result = await chrome.scripting.executeScript({target:{tabId},world,func:async (name,values) => {try{return {value:await globalThis.ResumeApplyChat[name](...values)};}catch(e){return {error:e.message};}},args:[method,args]});
   const output = result[0] && result[0].result;
@@ -495,6 +558,9 @@ async function startResponseMonitor(id,kind,receipt) {
   try {await quietChat((await getRun(id)).chatTabId,'watchResponse',{id,kind,receipt});}
   catch(error){await saveRun(id,{responseMonitor:{kind,marker:receipt.marker,status:'waiting',startedAt:Date.now(),lastError:error.message}});}
 }
+// A job running by itself: Full auto (what automatic mode starts for each job too) or an
+// auto-fill pass. Nobody is watching these, so a refusal has to end them on its own.
+const handsOff = run => !!(run?.fullAuto?.active || run?.autopilot?.active);
 const SETTLED_FAILURE_MS=2*60*1000;
 async function collectMonitoredResponse(message,sender) {
   const run=(await runs())[message.id],monitor=run?.responseMonitor;
@@ -514,7 +580,11 @@ async function collectMonitoredResponse(message,sender) {
         try {result=await readResumeJson(run,detail.resumePrompt,{quiet:true});}
         catch(error) {
           // A refusal naming what the posting requires is this job's answer: it ends as Failed.
-          const declined=declinedResume(error.reply);
+          // The prompt's own eligibility error (clearance, onsite or hybrid without a remote
+          // option) is the same answer, in words the prompt fixed, so it ends the job too -
+          // but only while it runs hands-off, where there is no one to show it to. A job you
+          // are working through yourself keeps the reason and waits for you.
+          const declined=declinedResume(error.reply) || (handsOff(run) ? eligibilityError(error.reply) : '');
           if(!declined)throw error;
           await declineResume(message.id,declined);
           return {collected:true};
@@ -564,7 +634,11 @@ async function collectMonitoredResponse(message,sender) {
     const failures=settledReply?(monitor.failures || 0)+1:0;
     const failingSince=settledReply?monitor.failingSince || Date.now():null;
     if(failures>=6 && Date.now()-failingSince>=SETTLED_FAILURE_MS) {
-      const reason=message.kind==='resume'?'ChatGPT finished, but its reply has no resume JSON (it may have refused). Check the ChatGPT tab, then send the resume prompt again.':'ChatGPT finished, but its reply has no answers JSON. Check the ChatGPT tab, then ask again.';
+      // The prompt's eligibility refusal, when the job is yours to finish: the reason itself,
+      // rather than "no resume JSON", so the card says why without opening ChatGPT.
+      const ineligible=message.kind==='resume'?eligibilityError(error.reply):'';
+      const reason=ineligible?`ChatGPT would not write a resume for this job: ${ineligible} Move the job to Failed, or change the job description and send the prompt again.`
+        :message.kind==='resume'?'ChatGPT finished, but its reply has no resume JSON (it may have refused). Check the ChatGPT tab, then send the resume prompt again.':'ChatGPT finished, but its reply has no answers JSON. Check the ChatGPT tab, then ask again.';
       await saveRun(message.id,{autopilot:null,pickFields:null,responseMonitor:{...monitor,status:'error',message:reason,lastError:error.message},
         ...(run.fullAuto?.active?{fullAuto:null,fullAutoBlocker:{stage:message.kind==='resume'?'resume':'questions',message:reason,failed:message.kind==='resume',at:Date.now()}}:{})});
       chrome.runtime.sendMessage({event:'response-collection-progress',id:message.id}).catch(()=>{});
@@ -1016,7 +1090,11 @@ async function exportPendingResume(id,response) {
   const run=await getRun(id).catch(()=>null);
   const source=run?.pendingResumeMatched?'matched':'unmatched';
   try {await request(jobPath(id)+'/resume',{response,source});}
-  catch (error) {return stopFullAuto(id,'resume',`The resume could not be exported: ${error.message}`,{failed:true});}
+  catch (error) {
+    const ended=await failDuplicateCompany(id,error);
+    if(ended)return {message:ended.message,blocked:'resume'};
+    return stopFullAuto(id,'resume',`The resume could not be exported: ${error.message}`,{failed:true});
+  }
   await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,pendingResumeMatched:false});
   return null;
 }
@@ -1183,6 +1261,7 @@ async function openTabs(id, {checkReady = true} = {}) {
   // Each job gets its own window with the job site and its own new ChatGPT conversation
   // side by side, and its own Resume Apply window docked on the right.
   if (!jobTab) jobTab = await openJobWindow(job.url,id);
+  const freshChat = !chatTab;
   if (!chatTab) chatTab = await chrome.tabs.create({url:'https://chatgpt.com/',windowId:jobTab.windowId,active:false});
   // A Resume Apply tab from an earlier layout is replaced by the docked window.
   if (run.panelTabId) {await chrome.tabs.remove(run.panelTabId).catch(() => {});}
@@ -1191,7 +1270,7 @@ async function openTabs(id, {checkReady = true} = {}) {
   if (run.panelWindowId) {try {await chrome.windows.get(run.panelWindowId);panelWindowId = (await openPanelWindow(id,jobTab.windowId,run.panelWindowId)).id;} catch (_) { /* closed */ }}
   await chrome.tabGroups.update(layout.groupId,{title:(job.company || job.title || 'Job application').slice(0,80),color:'blue',collapsed:false});
   const hasAccess = await chrome.permissions.contains({origins:[new URL(job.url).origin+'/*']});
-  run = await saveRun(id,{jobTabId:jobTab.id,chatTabId:chatTab.id,panelTabId:null,panelWindowId,windowId:jobTab.windowId,...layout,layoutNotice:layout.layoutNotice || '',ready:false,autoOpened:true,needsSiteAccess:!hasAccess,autoOpenError:''});
+  run = await saveRun(id,{jobTabId:jobTab.id,chatTabId:chatTab.id,panelTabId:null,panelWindowId,windowId:jobTab.windowId,deleteChat:job.deleteChat !== false,...(freshChat ? {chatConversation:''} : {}),...layout,layoutNotice:layout.layoutNotice || '',ready:false,autoOpened:true,needsSiteAccess:!hasAccess,autoOpenError:''});
   await chrome.storage.session.set({activeJobId:id});
   await request(jobPath(id)+'/status',{status:'tabs-opened'});
   await chrome.tabs.update(jobTab.id,{active:true});
@@ -1236,6 +1315,8 @@ const APP_COMMANDS = {
   // Reads ChatGPT's revised resume for review; confirming it replaces the exported one.
   replaceResume: id => command({action:'readResume',id}),
   details: id => showDetails(id),
+  // Stop what this job is doing now, from its card in the app.
+  stop: id => command({action:'stop',id}),
   // Brings the job's window to the front with its application tab showing; its Resume Apply
   // window comes up with it.
   focus: async id => {
@@ -1260,8 +1341,9 @@ function runAppCommands(state) {
     (async () => {
       let outcome;
       // Waits while the same job is busy with a step started from its window. Showing the
-      // window changes nothing in the job, so it never waits.
-      const quick = queued.action === 'focus' || queued.action === 'details';
+      // window changes nothing in the job, so it never waits - and Stop must not wait for the
+      // very step it is there to stop.
+      const quick = queued.action === 'focus' || queued.action === 'details' || queued.action === 'stop';
       for (let i = 0; !quick && i < 600 && locks.has(job.id); i++) await new Promise(resolve => setTimeout(resolve, 500));
       // Still busy after five minutes: report it rather than run two steps of one job at once.
       const busy = !quick && locks.has(job.id);
@@ -1296,6 +1378,7 @@ function cleanUpJobs(ids) {
       try {
         const all = await runs(), run = all[id] || ((await chrome.storage.local.get('runAnchors')).runAnchors || {})[id] || {};
         if (run.chatTabId) await chat(run.chatTabId,'stopResponseWatch').catch(() => {});
+        await deleteJobChat(id,run).catch(() => {});
         if (run.panelWindowId) await chrome.windows.remove(run.panelWindowId).catch(() => {});
         const tabs = [run.jobTabId, run.chatTabId, run.panelTabId].filter(Number.isInteger);
         if (tabs.length) await closeJobTabs(tabs);
@@ -1425,10 +1508,11 @@ async function command(message) {
     if(previous?.chatTabId)await chat(previous.chatTabId,'stopResponseWatch').catch(()=>{});
     if(previous?.responseMonitor)await saveRun(id,{responseMonitor:{...previous.responseMonitor,status:'cancelled'}});
     await request(jobPath(id) + '/complete',{confirmed:true,...(['submitted','failed'].includes(message.outcome) ? {outcome:message.outcome} : {})});
-    closeRunWindows(previous,300);
+    closeRunWindows(previous,300,id);
     return {message:"Application marked ended in Resume Manager. Its tabs are closed."};
   }
   if (action === 'fullAuto') return startFullAuto(id);
+  if (action === 'stop') return stopRun(id);
   if (action === 'stopFullAuto') {await saveRun(id,{fullAuto:null,autopilot:null,fullAutoBlocker:null});return {message:'Full auto stopped. Continue with the steps yourself.'};}
   // Background checks never open windows; a step you start does.
   const run = action === 'readResume' && message.response ? (await runs())[id] || {} : ['pollAnswers','autoResume'].includes(action) ? await getRun(id) : await ensureRun(id);
@@ -1514,7 +1598,13 @@ async function command(message) {
     // traced back: you reviewed and confirmed it, or it is ChatGPT's reply to this job's own
     // request (a reply that could not be matched is never exported without your confirmation).
     const source=action==='confirmResume' || message.response ? 'confirmed' : 'matched';
-    const job=await request(jobPath(id)+'/resume',{response,source,...(detail.files?{replace:true}:{}),...(company?{company}:{})});
+    let job;
+    try {job=await request(jobPath(id)+'/resume',{response,source,...(detail.files?{replace:true}:{}),...(company?{company}:{})});}
+    catch(error) {
+      const ended=await failDuplicateCompany(id,error);
+      if(ended)return ended;
+      throw error;
+    }
     // Full auto stopped only so you could review this resume: it carries on with the application.
     if(action==='confirmResume' && run.fullAutoBlocker?.stage==='resume' && run.fullAutoBlocker.review && !detail.files) {
       await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,fullAuto:{active:true,stage:'questions',startedAt:Date.now()},fullAutoBlocker:null,...(run.responseMonitor?.kind==='resume'?{responseMonitor:{...run.responseMonitor,status:'ready'}}:{})});

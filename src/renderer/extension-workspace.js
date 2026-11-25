@@ -33,10 +33,13 @@
   const HISTORY_TEXT = {attention:'text-lz-warning', error:'text-lz-danger'};
   // A card is for scanning the board: the site's icon, the role in bold, the company, one
   // status lozenge, a slim progress bar, when it last changed, and the next steps at its foot.
-  // Everything else opens in the job's details panel. Raised on Atlassian's soft shadow, it
-  // lifts a little when you point at it; an inset ring marks the selected or open card, so a
-  // card never changes size. The lane marker (job-attention, ...) is kept for scripts and tests.
-  const CARD_BASE = 'job-card group/card relative flex flex-col gap-3 rounded-l-none rounded-r-xl border-l-[3px] border-solid bg-jr-card p-3 pl-3.5 text-[13px] text-jr-text shadow-jr transition-[box-shadow,background-color,transform] duration-150 [&.is-clickable]:cursor-pointer [&.is-clickable:hover]:-translate-y-px [&.is-clickable:hover]:shadow-[0_6px_16px_-4px_rgba(9,30,66,0.25),0_0_1px_rgba(9,30,66,0.31)] [&.is-selected]:shadow-[inset_0_0_0_2px_var(--jr-selected-line)] [&.is-active]:bg-jr-selected [&.is-active]:shadow-[inset_0_0_0_2px_var(--jr-selected-line)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-jr-selected-line';
+  // Everything else opens in the job's details panel. Raised on Atlassian's soft shadow, which
+  // deepens when you point at it; an inset ring marks the selected or open card. Nothing moves,
+  // grows or wraps: the title keeps a two-line box, the status row and the row of steps keep
+  // their height, and that row never wraps, so a card is exactly the same size while you point
+  // at it, click it, and while it works. The lane marker (job-attention, ...) is kept for
+  // scripts and tests.
+  const CARD_BASE = 'job-card group/card relative flex flex-col gap-3 rounded-l-none rounded-r-xl border-l-[3px] border-solid bg-jr-card p-3 pl-3.5 text-[13px] text-jr-text shadow-jr transition-[box-shadow,background-color,transform] duration-150 [&.is-clickable]:cursor-pointer [&.is-clickable:hover]:shadow-[0_6px_16px_-4px_rgba(9,30,66,0.25),0_0_1px_rgba(9,30,66,0.31)] [&.is-selected]:shadow-[inset_0_0_0_2px_var(--jr-selected-line)] [&.is-active]:bg-jr-selected [&.is-active]:shadow-[inset_0_0_0_2px_var(--jr-selected-line)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-jr-selected-line';
   const CARD_CLASS = {
     attention: `${CARD_BASE} job-attention`,
     busy: `${CARD_BASE} job-busy`,
@@ -220,8 +223,15 @@
   }
   // Steps the app can start for a job that is open in Chrome. Its browser runs each one
   // exactly like the same button in the job's Resume Apply window, and reports back here.
-  const COMMAND_LABELS = {fail:'Failed', replaceResume:'Use revised resume', open:'Reopen windows', fullAuto:'Full auto', prepare:'Detect JD & write resume', confirmResume:'Confirm resume', scan:'Scan questions', ask:'Ask ChatGPT', auto:'Auto-fill', fill:'Fill form', complete:'Complete', details:'Show details in Chrome', focus:'Show in Chrome', review:'Review resume'};
-  const COMMAND_HINTS = {fail:'The application did not go through: move it to Failed and close its Chrome tabs', replaceResume:"Read the revised resume ChatGPT wrote after you asked for changes, review it, then replace the exported one", open:'Reopen or rearrange the job window, ChatGPT and its Resume Apply window', fullAuto:'Do every step by itself: read the JD, write and export the resume, then fill the application. It stops at the first step that needs you, and clicks Submit only when Auto-click Submit is on.', prepare:"Read the job description from the job page and send the resume prompt to this job's ChatGPT", confirmResume:'Export the resume ChatGPT wrote (PDF and DOCX)', scan:'Read the questions on the application page', ask:'Send the unanswered questions to ChatGPT', auto:'Fill the application page by page; it stops before Submit unless Auto-click Submit is on', fill:"Put ChatGPT's answers on this page of the form. Nothing is submitted.", complete:'You submitted the application: move it to Done and close its Chrome tabs'};
+  const COMMAND_LABELS = {fail:'Failed', replaceResume:'Use revised resume', open:'Reopen windows', fullAuto:'Full auto', prepare:'Detect JD & write resume', confirmResume:'Confirm resume', scan:'Scan questions', ask:'Ask ChatGPT', auto:'Auto-fill', fill:'Fill form', complete:'Complete', details:'Show details in Chrome', focus:'Show in Chrome', review:'Review resume', stop:'Stop'};
+  const COMMAND_HINTS = {fail:'The application did not go through: move it to Failed and close its Chrome tabs', replaceResume:"Read the revised resume ChatGPT wrote after you asked for changes, review it, then replace the exported one", open:'Reopen or rearrange the job window, ChatGPT and its Resume Apply window', fullAuto:'Do every step by itself: read the JD, write and export the resume, then fill the application. It stops at the first step that needs you, and clicks Submit only when Auto-click Submit is on.', prepare:"Read the job description from the job page and send the resume prompt to this job's ChatGPT", confirmResume:'Export the resume ChatGPT wrote (PDF and DOCX)', scan:'Read the questions on the application page', ask:'Send the unanswered questions to ChatGPT', auto:'Fill the application page by page; it stops before Submit unless Auto-click Submit is on', fill:"Put ChatGPT's answers on this page of the form. Nothing is submitted.", complete:'You submitted the application: move it to Done and close its Chrome tabs', stop:'Stop what this job is doing now (Full auto, auto-fill, waiting for ChatGPT). Its Chrome windows stay open and every step stays available, so you can carry on by hand or start it again.'};
+  // A card is narrow, and its row of steps never wraps, so each step has a short name for the
+  // card. The button's tooltip still says what it does in full, and the details panel keeps
+  // the long names.
+  const CARD_LABELS = {fullAuto:'Full auto', prepare:'Resume', confirmResume:'Export', scan:'Scan',
+    ask:'Ask GPT', auto:'Auto-fill', fill:'Fill', open:'Reopen', replaceResume:'Revised',
+    details:'Details', focus:'Show'};
+  const cardLabel = action => CARD_LABELS[action] || COMMAND_LABELS[action];
   // Only the steps that make sense where the job is now. Nothing while it is working by
   // itself or waiting for you on the job page.
   function availableSteps(job) {
@@ -241,11 +251,11 @@
   // A step's button. While the browser is running that step its own button turns a circle, so
   // which step is in hand is clear without reading the card's status: from the click until the
   // board next shows it queued, and on for as long as it stays queued.
-  function commandButton(job, action, primary) {
+  function commandButton(job, action, primary, label = COMMAND_LABELS[action]) {
     const queued = (job.commands || []).some(c => c.action === action);
     const button = el('button', `btn btn-sm ${primary ? 'btn-primary' : 'btn-ghost'}`);
     button.type = 'button';button.dataset.action = action;
-    button.append(el('span', 'job-step-label', COMMAND_LABELS[action]));
+    button.append(el('span', 'job-step-label truncate', label));
     const working = on => {
       button.classList.toggle('is-working', on);
       if (on && !button.querySelector('.job-spinner')) button.prepend(spinner());
@@ -522,6 +532,56 @@
   // The lozenge for a job: its column's state, with Review for one waiting on your check.
   const lozengeKind = job => !job ? 'todo' : !isOpen(job) ? (failed(job) ? 'failed' : 'done') : reviewing(job) ? 'review' : lane(job);
   const lastChange = job => job && ((job.events || []).at(-1)?.at || (job.progress && job.progress.at));
+  // ---------- Why it stopped, in one word ----------
+  // A card that stopped carries a small badge beside its lozenge with the reason in a single
+  // word, so a column of cards can be read at a glance without opening any of them. The word
+  // comes from what the reason itself names - a clearance, onsite work, a CAPTCHA, a duplicate
+  // folder - and falls back to the step it stopped at. The full reason stays on the badge's
+  // tooltip and in the details panel.
+  const STOP_WORDS = [
+    [/\bclearance\b|\bpolygraph\b|\btop secret\b|\bts\s*\/\s*sci\b/i, 'Clearance'],
+    [/\bhybrid\b/i, 'Hybrid'],
+    [/\bon-?site\b|\bin-?office\b|\bin-?person\b|\bin the office\b/i, 'Onsite'],
+    [/\brelocat/i, 'Relocation'],
+    [/\bvisa\b|\bsponsorship\b|\bwork authori[sz]|\bauthori[sz]ed to work\b/i, 'Visa'],
+    [/\bduplicate\b|\balready exists\b/i, 'Duplicate'],
+    [/\bcaptcha\b/i, 'CAPTCHA'],
+    [/\bsign in\b|\bsign-in\b|\bsigned out\b|\blog in\b|\blogin\b/i, 'Sign-in'],
+    [/\bverification code\b|\bcode the job site sent\b/i, 'Code'],
+    [/\bsite access\b|\bgrant .{0,20}access\b|\bneeds access\b/i, 'Access'],
+    [/\bchrome is offline\b|\boffline\b/i, 'Offline'],
+    [/\bstopped by you\b/i, 'Stopped'],
+    [/\breview the resume\b|\bcorrect resume\b|\bresume ready for your review\b/i, 'Review'],
+    [/\bno resume json\b|\bno answers json\b|\bcould not be read\b|\bcould not be matched\b|\bunreadable\b/i, 'Unreadable'],
+    [/\bnot confirmed submitted\b|\bcould not be confirmed\b|\bsubmit\b/i, 'Submit'],
+    [/\btimed out\b|\bdid not finish in time\b|\btime out\b/i, 'Timeout'],
+    [/\bupload\b/i, 'Upload'],
+    [/\bexport failed\b|\bsave folder\b/i, 'Export'],
+    [/\bunlinked\b/i, 'Unlinked'],
+    [/\bwindow\b|\bcould not be opened\b/i, 'Window'],
+  ];
+  const STOP_STEPS = {'confirm-resume':'Review', 'waiting-on-page':'Page', 'site-access':'Access', 'open-error':'Window',
+    'chatgpt-error':'ChatGPT', 'full-auto-blocked':'Stopped', 'auto-finished':'Check'};
+  // '' while the job is working or has nothing wrong: the badge belongs to a stopped card only.
+  function stopWord(job) {
+    if (!job) return '';
+    const [said, level] = jobState(job);
+    // A job whose browser was unlinked did not stop at a step of its own, but it did stop.
+    if (!failed(job) && level !== 'attention' && job.status !== 'unlinked') return '';
+    const reason = `${said} ${(job.failure && job.failure.message) || ''} ${job.error || ''}`;
+    const named = STOP_WORDS.find(([pattern]) => pattern.test(reason));
+    if (named) return named[1];
+    return STOP_STEPS[(job.progress && job.progress.key) || ''] || (job.status === 'unlinked' ? 'Unlinked' : failed(job) ? 'Failed' : 'Stopped');
+  }
+  const STOP_BADGE = 'job-stop-reason inline-flex w-fit flex-none items-center rounded-[3px] px-1 text-[11px] font-bold uppercase leading-4 tracking-[0.02em]';
+  function stopBadge(job, word) {
+    const badge = el('span', `${STOP_BADGE} ${failed(job) ? 'bg-lz-danger-bg text-lz-danger' : 'bg-lz-warning-bg text-lz-warning'}`, word);
+    badge.title = jobState(job)[0];
+    return badge;
+  }
+  // Stops what the job is doing now. Shown only while something is running, so a card never
+  // offers a stop for work that already ended.
+  const running = job => isOpen(job) && (lane(job) === 'busy' || (job.progress && ['chatgpt-working','auto-filling','full-auto'].includes(job.progress.key)));
   // Sends a never-sent (or ended) job to Chrome.
   function sendButton(link, job) {
     const send = el('button', job ? 'btn btn-ghost btn-sm' : 'btn btn-primary btn-sm', job ? 'Send again' : 'Send');send.type = 'button';send.dataset.action = 'send';
@@ -549,7 +609,7 @@
     } catch (error) {if (active === token) $('extension-dispatch-status').textContent = error.message;return false;}
   }
   // Small Atlassian-style buttons: blue for the main step, subtle grey for the rest.
-  const BUTTONS = '[&_.btn]:h-7 [&_.btn]:rounded-md [&_.btn]:border-0 [&_.btn]:px-2.5 [&_.btn]:text-xs [&_.btn]:font-semibold [&_.btn-ghost]:bg-jr-neutral [&_.btn-ghost]:text-jr-subtle [&_.btn-ghost:hover]:bg-jr-neutral-hover [&_.btn-primary]:bg-jr-brand [&_.btn-primary]:text-jr-on-brand [&_.btn-primary:hover]:bg-jr-brand-hover';
+  const BUTTONS = '[&_.btn]:h-7 [&_.btn]:overflow-hidden [&_.btn]:rounded-md [&_.btn]:border-0 [&_.btn]:px-2.5 [&_.btn]:text-xs [&_.btn]:font-semibold [&_.btn-ghost]:bg-jr-neutral [&_.btn-ghost]:text-jr-subtle [&_.btn-ghost:hover]:bg-jr-neutral-hover [&_.btn-primary]:bg-jr-brand [&_.btn-primary]:text-jr-on-brand [&_.btn-primary:hover]:bg-jr-brand-hover';
   // One card per saved job. The board shows only what you need to scan it; the full story is
   // in the job's details panel, which a click on the card opens.
   function jobCard(link, job) {
@@ -565,7 +625,7 @@
     // Head: the site's icon, the role in bold, the company; the menu shows when you point at it
     const head = el('div', 'job-card-top flex items-start gap-2.5');
     const names = el('div', 'job-card-names flex min-w-0 flex-1 flex-col gap-0.5 pt-px');
-    const title = el('strong', 'job-card-title line-clamp-2 text-[14px] font-semibold leading-5 text-jr-text decoration-jr-subtlest decoration-1 underline-offset-[3px] [overflow-wrap:anywhere] group-[.is-clickable:hover]/card:underline', identity.title || 'Untitled job');
+    const title = el('strong', 'job-card-title line-clamp-2 min-h-10 text-[14px] font-semibold leading-5 text-jr-text decoration-jr-subtlest decoration-1 underline-offset-[3px] [overflow-wrap:anywhere] group-[.is-clickable:hover]/card:underline', identity.title || 'Untitled job');
     if (!identity.title) title.classList.add('!font-medium', '!text-jr-subtlest');
     const system = siteOf(link).name;
     const who = el('span', 'flex min-w-0 items-center gap-1 text-xs text-jr-subtle');
@@ -582,20 +642,23 @@
     }
     head.append(avatar(identity), names, tools);
     // Status: one lozenge, and how far it got
-    const meta = el('div', 'job-card-meta flex min-w-0 items-center gap-2.5');
+    const meta = el('div', 'job-card-meta flex h-5 min-w-0 items-center gap-2.5');
     meta.append(pill(lozengeKind(job)));
+    const word = stopWord(job);
+    if (word) meta.append(stopBadge(job, word));
     if (job && (open || !failed(job))) meta.append(progressBar(job));
     // Foot: when it last changed on the left, the next steps on the right
-    const foot = el('div', 'job-card-foot flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1.5');
+    const foot = el('div', 'job-card-foot flex h-8 flex-nowrap items-center justify-between gap-x-2 overflow-hidden');
     const changed = lastChange(job);
-    foot.append(el('span', 'job-card-updated shrink-0 whitespace-nowrap text-[11px] text-jr-subtlest', changed ? ago(changed) : ''));
-    const actions = el('div', `job-card-actions ml-auto flex flex-wrap justify-end gap-1.5 ${BUTTONS}`);
+    foot.append(el('span', 'job-card-updated min-w-0 shrink truncate whitespace-nowrap text-[11px] text-jr-subtlest', changed ? ago(changed) : ''));
+    const actions = el('div', `job-card-actions ml-auto flex flex-none flex-nowrap justify-end gap-1.5 [&_.btn]:min-w-0 ${BUTTONS}`);
     let steps = 0;
     if (open && window.api && window.api.extensionCommand) {
       const queued = (job.commands || []).map(command => command.action);
       // Working on its own, with no step of yours left to press: the circle stands in for them.
       if (lanes === 'busy' && !availableSteps(job).some(action => !queued.includes(action))) {actions.append(workingChip(job));steps++;}
-      availableSteps(job).forEach((action, index) => {actions.append(action === 'review' ? reviewButton(job) : commandButton(job, action, index === 0));steps++;});
+      if (running(job)) {actions.append(commandButton(job, 'stop', false, cardLabel('stop')));steps++;}
+      availableSteps(job).forEach((action, index) => {actions.append(action === 'review' ? reviewButton(job) : commandButton(job, action, index === 0, cardLabel(action)));steps++;});
     } else if (window.api && window.api.extensionAssign) {actions.append(sendButton(link, job));steps++;}
     actions.addEventListener('click', event => event.stopPropagation());
     foot.append(actions);
@@ -1275,11 +1338,13 @@
       }
       count.disabled = !on || !saveSetting;
     }
-    const note = $('extension-autopilot-note');if (note) note.hidden = !on;
     const review = $('extension-review-resume');
     if (review) {review.checked = on ? false : profile.fullAutoReviewResume === true;review.disabled = on || !saveSetting;}
     const submit = $('extension-auto-submit');
     if (submit) {submit.checked = on ? true : profile.autoSubmit === true;submit.disabled = on || !saveSetting;}
+    // Not one of automatic mode's: it stays yours while automatic mode is on.
+    const chatDelete = $('extension-delete-chat');
+    if (chatDelete) {chatDelete.checked = profile.deleteChat !== false;chatDelete.disabled = !saveSetting;}
   }
   async function setAutoPilot(count) {
     const limit = Math.min(10, Math.max(0, Math.trunc(Number(count) || 0)));
@@ -1390,6 +1455,16 @@
       try {
         await saveSetting({autoSubmit:on});
         $('extension-dispatch-status').textContent = on ? 'Auto-fill now clicks Submit itself once every page is filled with nothing left for you.' : 'Auto-fill now stops before Submit; you submit each application yourself.';
+      } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
+    });
+    $('extension-delete-chat')?.addEventListener('change', async event => {
+      const on = event.target.checked;
+      try {
+        await saveSetting({deleteChat:on});
+        if (currentProfile) currentProfile.deleteChat = on;
+        $('extension-dispatch-status').textContent = on
+          ? 'A job that ends now deletes its own ChatGPT conversation from your ChatGPT history.'
+          : 'Jobs that end now leave their ChatGPT conversations in your ChatGPT history.';
       } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
     });
     if (document.querySelectorAll && document.addEventListener) {

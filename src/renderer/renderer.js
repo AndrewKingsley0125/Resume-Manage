@@ -246,6 +246,9 @@
       fullAutoReviewResume: p.fullAutoReviewResume === true,
       // Auto-fill clicks the final Submit itself (off: it stops there for you to submit).
       autoSubmit: p.autoSubmit === true,
+      // A job that has ended deletes its own ChatGPT conversation from your ChatGPT history
+      // (off: the conversation stays there). On for a profile that has never set it.
+      deleteChat: p.deleteChat !== false,
       // Automatic mode on the Auto apply board: how many applications it sends and runs at the
       // same time. 0 (the default) is off, and the board waits for you to press Send and Full auto.
       autoPilot: Math.min(10, Math.max(0, Math.trunc(Number(p.autoPilot) || 0))),

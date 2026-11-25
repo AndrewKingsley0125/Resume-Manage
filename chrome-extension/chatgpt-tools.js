@@ -1,5 +1,5 @@
 (() => {
-  const version = 16;
+  const version = 17;
   if (globalThis.ResumeApplyChat && globalThis.ResumeApplyChat.version === version) return;
   globalThis.ResumeApplyChat?.stopResponseWatch?.();
   const visible = el => !!el && el.getClientRects().length > 0;
@@ -397,5 +397,81 @@
     watch.timeout=setTimeout(()=>{if(responseWatch===watch){chrome.runtime.sendMessage({event:'chat-response-timeout',id,kind,marker:receipt.marker}).catch(()=>{});stopResponseWatch();}},20*60*1000);
     responseWatch=watch;return {watching:true};
   }
-  globalThis.ResumeApplyChat = {version,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState};
+  // ---------- Deleting the job's own conversation ----------
+  // ChatGPT ids a conversation with a UUID, in the tab's /c/<id> path. Accepts that path, a
+  // full conversation URL, or the bare id, and nothing else: anything unrecognised deletes
+  // nothing rather than guessing.
+  const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  function conversationId(value) {
+    const raw = String(value || '').trim();
+    const found = (raw.match(/\/c\/([^/?#]+)/) || raw.match(/^([^/?#]+)$/) || [])[1] || '';
+    return CONVERSATION_ID.test(found) ? found.toLowerCase() : '';
+  }
+  async function accessToken() {
+    const res = await fetch('/api/auth/session', {credentials:'include', headers:{accept:'application/json'}});
+    if (!res.ok) throw new Error(`ChatGPT would not confirm the signed-in account (${res.status}).`);
+    const token = (await res.json().catch(() => null))?.accessToken;
+    if (!token) throw new Error('No signed-in ChatGPT account in this tab.');
+    return token;
+  }
+  // The same request ChatGPT's own Delete button sends: the conversation leaves the account's
+  // history. It is not an archive and cannot be undone from the app.
+  async function apiDelete(id) {
+    const res = await fetch(`/backend-api/conversation/${id}`, {method:'PATCH', credentials:'include',
+      headers:{'Content-Type':'application/json', authorization:`Bearer ${await accessToken()}`},
+      body:JSON.stringify({is_visible:false})});
+    if (!res.ok) throw new Error(`ChatGPT refused to delete the conversation (${res.status}).`);
+    if ((await res.json().catch(() => ({})))?.success === false) throw new Error('ChatGPT refused to delete the conversation.');
+  }
+  const press = node => {
+    node.scrollIntoView({block:'center'});
+    for (const type of ['pointerover','pointerdown','pointerup']) node.dispatchEvent(new PointerEvent(type,{bubbles:true}));
+    node.click();
+  };
+  const labelOf = node => [node.getAttribute('aria-label'),node.getAttribute('title'),node.getAttribute('data-testid'),node.textContent].filter(Boolean).join(' ');
+  const sidebarLink = id => [...document.querySelectorAll(`a[href="/c/${id}"],a[href$="/c/${id}"]`)].find(visible);
+  // The sidebar route, for when the request above is blocked. Every step starts from this one
+  // conversation's own row, so another chat is never the one deleted.
+  async function menuDelete(id) {
+    const link = sidebarLink(id);
+    if (!link) return false;
+    const row = link.closest('li,[data-testid^="history-item"]') || link.parentElement;
+    const options = [...row.querySelectorAll('button,[role="button"]')].find(button => /option|more|menu|ellips/i.test(labelOf(button)));
+    if (!options) return false;
+    press(options);
+    let item;
+    for (let attempt = 0; attempt < 20 && !item; attempt++) {
+      await pause(100);
+      item = queryAll('[role="menuitem"],[role="option"],button').filter(visible)
+        .find(node => /^delete(\s+(chat|conversation))?$/i.test((node.innerText || node.textContent || '').trim()));
+    }
+    if (!item) {document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));return false;}
+    press(item);
+    // The confirmation dialog, whose own Delete finishes it.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await pause(100);
+      const dialog = queryAll('[role="dialog"],[role="alertdialog"]').filter(visible).at(-1);
+      const confirm = dialog && [...dialog.querySelectorAll('button,[role="button"]')].filter(visible)
+        .find(button => /^delete(\s+(chat|conversation))?$/i.test((button.innerText || button.textContent || '').trim()));
+      if (confirm) {press(confirm);break;}
+    }
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await pause(100);
+      if (!sidebarLink(id)) return true;
+    }
+    return false;
+  }
+  async function deleteConversation(target) {
+    if (location.hostname !== 'chatgpt.com') throw new Error('The assigned ChatGPT tab is no longer on chatgpt.com.');
+    const id = conversationId(target);
+    if (!id) throw new Error('No ChatGPT conversation was recorded for this job, so nothing was deleted.');
+    try {
+      await apiDelete(id);
+      return {deleted:true,how:'request',id};
+    } catch (error) {
+      if (await menuDelete(id).catch(() => false)) return {deleted:true,how:'sidebar',id};
+      throw error;
+    }
+  }
+  globalThis.ResumeApplyChat = {version,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation};
 })();

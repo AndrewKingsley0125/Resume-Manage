@@ -166,3 +166,79 @@ test('a reply that is only a thinking status counts as still generating',()=>{
   chat.assistant.innerText=chat.assistant.textContent='Looking at this role, here is the resume.';
   assert.equal(chat.state().generating,false);
 });
+
+// ---------- Deleting the job's own conversation ----------
+const CONVERSATION = '11111111-2222-3333-4444-555555555555';
+function chatTab({patchStatus = 200, patchBody = {success:true}, sessionBody = {accessToken:'tok'}, sidebar = true} = {}) {
+  const requests = [], clicked = [];
+  const page = {menuOpen:false, dialogOpen:false, deleted:false};
+  const node = (extra = {}) => ({getClientRects:() => [{}], scrollIntoView(){}, dispatchEvent(){}, click(){}, getAttribute:() => null,
+    textContent:'', innerText:'', querySelectorAll:() => [], closest:() => null, ...extra});
+  const confirmButton = node({innerText:'Delete', click(){clicked.push('confirm');page.deleted = true;page.dialogOpen = false;}});
+  const dialog = node({querySelectorAll:() => [confirmButton]});
+  const item = node({innerText:'Delete', click(){clicked.push('menuitem');page.menuOpen = false;page.dialogOpen = true;}});
+  const options = node({getAttribute:name => name === 'aria-label' ? 'Open conversation options' : null,
+    click(){clicked.push('options');page.menuOpen = true;}});
+  const row = node({querySelectorAll:() => [options]});
+  const link = node({closest:() => row});
+  const context = vm.createContext({
+    location:{hostname:'chatgpt.com', pathname:`/c/${CONVERSATION}`},
+    setTimeout(fn){fn();}, setInterval(){}, clearInterval(){}, clearTimeout(){},
+    crypto:{randomUUID:() => 'test'}, MutationObserver:class {observe(){} disconnect(){}},
+    Node:{DOCUMENT_POSITION_FOLLOWING:4}, chrome:{runtime:{sendMessage:async () => ({})}},
+    PointerEvent:class {constructor(type){this.type = type;}}, KeyboardEvent:class {constructor(type){this.type = type;}},
+    async fetch(url, options = {}) {
+      requests.push({url, method:options.method || 'GET', headers:options.headers || {}, body:options.body});
+      if (url === '/api/auth/session') return {ok:!!sessionBody, status:sessionBody ? 200 : 401, json:async () => sessionBody};
+      return {ok:patchStatus < 400, status:patchStatus, json:async () => patchBody};
+    },
+    document:{querySelectorAll(selector) {
+      if (selector.startsWith('a[href="/c/')) return sidebar && !page.deleted ? [link] : [];
+      if (selector === '[role="menuitem"],[role="option"],button') return page.menuOpen ? [item] : [];
+      if (selector === '[role="dialog"],[role="alertdialog"]') return page.dialogOpen ? [dialog] : [];
+      return [];
+    }, body:{dispatchEvent(){}}}
+  });
+  vm.runInContext(source,context);
+  return {deleteConversation:context.ResumeApplyChat.deleteConversation, requests, clicked};
+}
+
+test("the finished job's conversation is deleted with ChatGPT's own request, for that id alone",async()=>{
+  const tab = chatTab();
+  // The result crosses out of the page's own realm, so its fields are checked one by one.
+  const result = await tab.deleteConversation(`/c/${CONVERSATION}`);
+  assert.equal(result.deleted,true);assert.equal(result.how,'request');assert.equal(result.id,CONVERSATION);
+  const patch = tab.requests.find(request => request.method === 'PATCH');
+  assert.equal(patch.url,`/backend-api/conversation/${CONVERSATION}`);
+  assert.equal(patch.headers.authorization,'Bearer tok');
+  assert.deepEqual(JSON.parse(patch.body),{is_visible:false});
+  // Nothing was clicked: the sidebar route is only for when the request fails.
+  assert.deepEqual(tab.clicked,[]);
+});
+
+test('nothing is deleted when the job recorded no conversation of its own',async()=>{
+  for (const target of ['','https://chatgpt.com/','/c/not-a-conversation',undefined]) {
+    const tab = chatTab();
+    await assert.rejects(tab.deleteConversation(target),/No ChatGPT conversation was recorded/);
+    assert.deepEqual(tab.requests,[],String(target));
+    assert.deepEqual(tab.clicked,[]);
+  }
+});
+
+test("a refused request falls back to that conversation's own Delete in the sidebar",async()=>{
+  const tab = chatTab({patchStatus:403});
+  const result = await tab.deleteConversation(CONVERSATION);
+  assert.equal(result.deleted,true);assert.equal(result.how,'sidebar');assert.equal(result.id,CONVERSATION);
+  assert.deepEqual(tab.clicked,['options','menuitem','confirm']);
+});
+
+test('a conversation that neither route could delete is reported, not reported as deleted',async()=>{
+  const tab = chatTab({patchStatus:500, sidebar:false});
+  await assert.rejects(tab.deleteConversation(CONVERSATION),/refused to delete the conversation \(500\)/);
+  assert.deepEqual(tab.clicked,[]);
+});
+
+test('a conversation is not called deleted while it is still signed out',async()=>{
+  const tab = chatTab({sessionBody:null, sidebar:false});
+  await assert.rejects(tab.deleteConversation(CONVERSATION),/would not confirm the signed-in account/);
+});

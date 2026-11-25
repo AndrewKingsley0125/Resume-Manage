@@ -426,7 +426,6 @@
                 <span>at once</span>
                 <input id="extension-autopilot-count" type="number" min="1" max="10" step="1" value="2" class="w-14 rounded-lg border border-line bg-bg px-2 py-1 text-[13px] tabular-nums text-ink outline-none focus:border-accent disabled:opacity-50" />
               </label>
-              <span id="extension-autopilot-note" class="muted small max-w-[260px] leading-snug" hidden>Resumes are not reviewed and Submit is clicked for you while automatic mode is on.</span>
               <label class="toggle-switch m-0" title="On: Full auto stops after ChatGPT writes the resume so you can check or edit it, and carries on after you confirm. Off: it exports the resume and goes straight on to the application.">
                 <input type="checkbox" id="extension-review-resume" />
                 <span class="toggle-track"></span>
@@ -436,6 +435,11 @@
                 <input type="checkbox" id="extension-auto-submit" />
                 <span class="toggle-track"></span>
                 <span class="toggle-label text-[13px]">Auto-click Submit</span>
+              </label>
+              <label class="toggle-switch m-0" title="On: when a job ends (submitted, failed, or started over), the ChatGPT conversation it used is deleted from your ChatGPT history. Only that job's own conversation, and it cannot be undone from here. Off: finished jobs leave their conversations in ChatGPT.">
+                <input type="checkbox" id="extension-delete-chat" />
+                <span class="toggle-track"></span>
+                <span class="toggle-label text-[13px]">Delete ChatGPT chat when done</span>
               </label>
               <span class="muted small"><span id="extension-job-count">0</span> links</span>
               <button id="extension-links-edit" class="btn btn-primary btn-sm" type="button">+ Add links</button>
