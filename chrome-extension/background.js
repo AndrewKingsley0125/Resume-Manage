@@ -562,6 +562,19 @@ async function startResponseMonitor(id,kind,receipt) {
 // A job running by itself: Full auto (what automatic mode starts for each job too) or an
 // auto-fill pass. Nobody is watching these, so a refusal has to end them on its own.
 const SETTLED_FAILURE_MS=2*60*1000;
+// What ChatGPT has said in this job's tab, when its reply was never collected - the watch gave
+// up, or the page showed an error. A refusal is still an answer: without this, a job whose reply
+// said "the position requires onsite or hybrid work" sat in Waiting on You as a timeout, with
+// the answer on screen all along. Returns the reason to end the job on, or '' for anything else.
+async function refusalOnScreen(id,run) {
+  try {
+    const detail=await request(jobPath(id));
+    // A job that already has its resume is not ended by what a later reply says.
+    if(detail.files)return '';
+    await readResumeJson(run,detail.resumePrompt,{quiet:true});
+    return '';
+  }catch(error){return refusedJob(error.reply);}
+}
 async function collectMonitoredResponse(message,sender) {
   const run=(await runs())[message.id],monitor=run?.responseMonitor;
   if(!run || sender.tab?.id!==run.chatTabId || !sender.url?.startsWith('https://chatgpt.com/') || monitor?.marker!==message.marker || monitor.kind!==message.kind || monitor.status!=='waiting')return {stop:true};
@@ -569,6 +582,12 @@ async function collectMonitoredResponse(message,sender) {
   locks.add(message.id);
   try {
     if(message.event==='chat-response-timeout' || message.event==='chat-response-error') {
+      // The reply on screen may be the answer itself: ChatGPT's refusal, or the eligibility
+      // error the resume prompt fixes the words of. Read it before calling this a timeout.
+      if(message.kind==='resume') {
+        const refused=await refusalOnScreen(message.id,run);
+        if(refused){await declineResume(message.id,refused);return {stop:true};}
+      }
       const reason=message.event==='chat-response-error'?`ChatGPT showed an error: ${String(message.text || '').slice(0,300)} Retry in the ChatGPT tab, or send the prompt again.`:'Automatic collection timed out. Use Read or paste the completed response.';
       await saveRun(message.id,{autopilot:null,pickFields:null,responseMonitor:{...monitor,status:'error',message:reason},
         ...(run.fullAuto?.active?{fullAuto:null,fullAutoBlocker:{stage:message.kind==='resume'?'resume':'questions',message:message.event==='chat-response-error'?reason:'ChatGPT did not finish in time.',failed:message.kind==='resume',at:Date.now()}}:{})});

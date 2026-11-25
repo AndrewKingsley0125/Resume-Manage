@@ -1,5 +1,5 @@
 (() => {
-  const version=44;
+  const version=45;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
