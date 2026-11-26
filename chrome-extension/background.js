@@ -1383,7 +1383,6 @@ async function openJobWindow(url, id, {focus = true, minimize = false, hide = fa
     const hidden = await chrome.windows.create({url, type:'normal', focused:false, state:'minimized'})
       .catch(() => chrome.windows.create({url, type:'normal', focused:false}));
     await saveRun(id,{windowId:hidden.id, windowSlot:null});
-    if (hide) await takeOutOfSight(id, hidden.tabs[0].id);
     return hidden.tabs[0];
   }
   const area = await appArea();
@@ -1518,7 +1517,11 @@ async function renderedPosting(url, windowId) {
     return description.length >= 200 ? {title:found.title || '', company:found.company || '', description} : null;
   } finally {await chrome.tabs.remove(tab.id).catch(() => {});}
 }
-async function openTabs(id, {checkReady = true} = {}) {
+// Opening a job's windows. They open out of the way - minimized, and out of sight altogether
+// where the profile asked for that - whoever started the job: the board is where a job is
+// watched, and a click on its card brings its window up. Only "Reopen windows", which you press
+// to see them, opens them in front of you.
+async function openTabs(id, {checkReady = true, show = false} = {}) {
   const job = await request(jobPath(id));
   let run = (await runs())[id] || await recoverRun(id) || {};
   let jobTab, chatTab;
@@ -1526,7 +1529,7 @@ async function openTabs(id, {checkReady = true} = {}) {
   try {chatTab = await chrome.tabs.get(run.chatTabId);} catch (_) { /* not opened yet */ }
   // Each job gets its own window with the job site and its own new ChatGPT conversation
   // side by side, and its own Resume Apply window docked on the right.
-  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:!job.handsOff, minimize:!!job.handsOff, hide:!!job.handsOff && !!job.hideWindows});
+  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:show, minimize:!show});
   const freshChat = !chatTab;
   if (!chatTab) chatTab = await chrome.tabs.create({url:'https://chatgpt.com/',windowId:jobTab.windowId,active:false});
   // A Resume Apply tab from an earlier layout is replaced by the docked window.
@@ -1540,9 +1543,19 @@ async function openTabs(id, {checkReady = true} = {}) {
   await chrome.storage.session.set({activeJobId:id});
   await request(jobPath(id)+'/status',{status:'tabs-opened'});
   await chrome.tabs.update(jobTab.id,{active:true});
-  // Automatic mode opens windows while you work elsewhere: they are not brought to the front,
-  // so nothing takes the keyboard from you. A job you sent yourself still comes up.
-  if (!job.handsOff) await chrome.windows.update(jobTab.windowId,{focused:true});
+  // Nothing takes the keyboard from what you are doing: the window stays where it opened unless
+  // you asked for it.
+  if (show) await chrome.windows.update(jobTab.windowId,{focused:true});
+  else {
+    // Put away last of all. Arranging the job beside its ChatGPT can move both tabs into
+    // another window - Chrome does that to make their split view - so the window to put away is
+    // the one the job tab is in now, not the one that was opened for it.
+    const settled = await chrome.tabs.get(jobTab.id).catch(() => null);
+    const windowId = settled?.windowId ?? jobTab.windowId;
+    await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
+    await saveRun(id,{windowId});
+    if (job.hideWindows) await takeOutOfSight(id, jobTab.id);
+  }
   if (checkReady) await requireReady(run);
   return {message:layout.layout === 'split' ? 'Job site and ChatGPT are side by side.' : layout.layoutNotice,layout:layout.layout};
 }
@@ -1766,7 +1779,7 @@ async function command(message) {
   if (action === 'state') {const state = await request('/v1/state');rememberAppArea(state);return {...state,runs:await runs(),...(await chrome.storage.session.get(['suggestedTab','activeJobId']))};}
   if (action === 'forget') {await chrome.storage.local.remove(['credentials','runAnchors']);await chrome.storage.session.clear();return {message:'Local credentials removed. Unlink the slot in the app to free it.'};}
   if (!id) throw new Error('Select an assigned job first.');
-  if (action === 'open') return openTabs(id);
+  if (action === 'open') return openTabs(id,{show:true});
   if (action === 'adopt') {
     const {suggestedTab} = await chrome.storage.session.get('suggestedTab');
     if (!suggestedTab || !/^https?:/.test(suggestedTab.url) || new URL(suggestedTab.url).hostname === 'chatgpt.com') throw new Error('Click the extension icon from the application tab first.');

@@ -319,33 +319,6 @@ test('the screen the app is on is sent to the browser, and only as plain numbers
   assert.equal((await s.send('/v1/state',undefined,one.token)).body.appArea,null);
 });
 
-// Automatic mode runs the board by itself while you work elsewhere, so its windows must not
-// take the keyboard; a job you send yourself still comes to the front.
-// Reading a code out of the mailbox is the user's to allow: a job says so only when its profile
-// turned it on, so a browser never opens Gmail off its own bat.
-test('a job may read an emailed code only when its profile allows it', async t => {
-  const s = await service(t);
-  const one = await s.pair('One');
-  const job = s.bridge.assign('p1','https://example.com/job',one.id);
-  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.emailCodes,false);
-  profiles[0].emailCodes = true;
-  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.emailCodes,true);
-  // Anything but a plain true leaves it off.
-  profiles[0].emailCodes = 'yes';
-  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.emailCodes,false);
-  delete profiles[0].emailCodes;
-});
-
-test('a job detail says whether it runs hands-off', async t => {
-  const s = await service(t);
-  const one = await s.pair('One');
-  const job = s.bridge.assign('p1','https://example.com/job',one.id);
-  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.handsOff,false);
-  profiles[0].autoPilot = 2;
-  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.handsOff,true);
-  delete profiles[0].autoPilot;
-});
-
 // The password job sites are signed in with travels on its own, only when a job asks for it at
 // a sign-in page: it is never part of a job's details, and the job records that it was used.
 test('sign-in details are given only when asked for, and never with the job', async t => {

@@ -95,17 +95,15 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     }
     assert.ok(automatic && automatic.autoOpened,JSON.stringify(automatic));
     assert.equal(automatic.layout,'split',JSON.stringify(automatic));
-    // Multiple monitors: the job's window opens on the screen the app says it is on, not
-    // wherever Chrome last had focus. The screen the app reports reaches the worker, and the
-    // window it opened overlaps it. (One monitor here, so overlap is all this machine can show;
-    // what it guards is the chain from the app through the bridge to the window.)
+    // Every job window opens out of the way, whoever started the job: minimized, so nothing
+    // lands in front of what you are doing - on this desktop or any other. Where the app is
+    // reaches the worker too, which is what places the window when you ask to see it.
     assert.deepEqual(await evaluate(`chrome.storage.session.get('appArea').then(saved=>saved.appArea)`),appArea,
       "the app's screen did not reach the extension worker");
-    const placed=await evaluate(`chrome.windows.get(${automatic.windowId})`);
-    const overlaps=(placed.left||0)<appArea.left+appArea.width && (placed.left||0)+(placed.width||0)>appArea.left
-      && (placed.top||0)<appArea.top+appArea.height && (placed.top||0)+(placed.height||0)>appArea.top;
-    assert.ok(overlaps,`job window at ${JSON.stringify(placed)} is not on the app's screen ${JSON.stringify(appArea)}`);
-    console.log("PASS: the job's window opens on the screen the app is on.");
+    const fresh=(await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`)).run;
+    const placed=await evaluate(`chrome.windows.get(${fresh.windowId})`);
+    assert.equal(placed.state,'minimized',`the job window opened ${placed.state}, not out of the way`);
+    console.log("PASS: a job's window opens out of the way, whoever started the job.");
     console.log('PASS: assignment automatically opens the job in its own window.');
     const detail=await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`);
     assert.equal(detail.job.profile.firstName,'Fixture');
