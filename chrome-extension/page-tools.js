@@ -1,5 +1,5 @@
 (() => {
-  const version=50;
+  const version=51;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -51,7 +51,9 @@
   }
   // One selector list from the general rules and every site whose rules apply here. A site that
   // is not on this page adds nothing, so the list is exactly what it was before these files.
-  const selectorsFor = (name, general) => [general, ...sites().map(site => site[name]).filter(value => typeof value === 'string' && value)].join(', ');
+  // An empty part would leave a stray comma, which is not a selector at all, and an empty list
+  // must never be queried: '' matches nothing and throws.
+  const selectorsFor = (name, general) => [general, ...sites().map(site => site[name])].filter(value => typeof value === 'string' && value.trim()).join(', ');
   const rule = hostRule();
   const adapter = [rule?.host || null, rule?.name || GENERAL.name, rule?.description || GENERAL.description,
     rule?.title || GENERAL.title, rule?.form || GENERAL.form, rule?.sections === true];
@@ -190,7 +192,7 @@
       if (posting && posting.description) break;
     }
     // Job boards whose posting sits in a container of their own, on any employer's domain.
-    const boards = selectorsFor('board', '').replace(/^,\s*/, '');
+    const boards = selectorsFor('board', '');
     const board = () => boards ? [...document.querySelectorAll(boards)].filter(visible).sort((a,b) => text(b).length - text(a).length)[0] : null;
     const siteMatches = () => adapter[1] === 'generic' ? [] : [...document.querySelectorAll(adapter[2])].filter(visible);
     await expandDescription([board(), ...siteMatches(), ...document.querySelectorAll('[class*="description" i], [id*="description" i]')].slice(0,6));
@@ -696,6 +698,10 @@
         if(site.optionsStatus)field.optionsStatus=site.optionsStatus;
         if(site.options)field.options=site.options;
         if(site.answered!==undefined)field.answered=site.answered;
+        // Anything else the site said about this control (how its search is run, whether typed
+        // text stands on its own) travels with the question, for the filling to read.
+        const {kind:_kind,freeText:_freeText,answerFormat:_format,fillMode:_mode,optionsStatus:_status,options:_options,answered:_answered,...traits}=site;
+        Object.assign(field,traits);
       } else add(el,type,[el],[]);
     }
     // Choices drawn as a pair of buttons over a hidden checkbox: the buttons are the question.
@@ -725,7 +731,8 @@
     // Workday puts every question in a formField block. One that yielded nothing holds a control
     // this scanner does not know yet: its markup is logged to the page console so it can be added.
     const found=fields.map(field=>scanned.get(field.id)?.el).filter(Boolean);
-    const missed=[...root.querySelectorAll('[data-automation-id^="formField-"]')].filter(block=>visible(block) && !found.some(el=>block.contains(el)));
+    const blockSelector=selectorsFor('blocks', '');
+    const missed=blockSelector?[...root.querySelectorAll(blockSelector)].filter(block=>visible(block) && !found.some(el=>block.contains(el))):[];
     if(missed.length)console.warn('[Resume Apply] questions with no recognised control:',missed.map(block=>({question:text(block.querySelector('label,legend')) || text(block).slice(0,120),html:block.outerHTML.slice(0,2000)})));
     // Many sites offer an upload that reads your resume and fills the application from it:
     // Workable's "Autofill application", Workday's "Autofill with Resume", or wording such as
@@ -1032,7 +1039,8 @@
         matches=available.filter(option=>street(text(option)).startsWith(street(value)+' '));
       }
       if(matches.length>1) {
-        if(field.controlKind==='oracle-free-text')return null;
+        // A control whose typed text stands on its own does not have to pick between them.
+        if(field.typedIsEnough)return null;
         throw new Error('More than one matching dropdown option. Choose it manually.');
       }
       return matches[0];
@@ -1108,7 +1116,8 @@
         const enter=()=>{for(const type of ['keydown','keypress','keyup'])input.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true,composed:true}));};
         for(const value of queries) {
           setValue(input,value);
-          if(field.controlKind==='workday-prompt')enter();
+          // A search that only runs when it is submitted (the site says so in its own file).
+          if(field.searchSubmit==='enter')enter();
           const shown=await results();
           if(!shown.length)continue;
           const found=closestOption(shown,typed,field);
@@ -1163,7 +1172,7 @@
         }
         if(!option && !field.allowFreeText)option=await seek(value);
         if(!option) {
-          if(field.allowFreeText && !multiple && input && normalized(input.value)===normalized(value) && (field.controlKind==='oracle-free-text' || !options().some(visible)))continue;
+          if(field.allowFreeText && !multiple && input && normalized(input.value)===normalized(value) && (field.typedIsEnough || !options().some(visible)))continue;
           throw new Error('No matching dropdown option appeared. Check this field manually.');
         }
         const label=text(option),code=option.getAttribute('data-value') || option.getAttribute('value');
@@ -1452,21 +1461,29 @@
   // tab (Ashby). Asked for only when the page shows no application form yet. Never a button
   // that could submit a form, and never "Apply with LinkedIn / Indeed".
   function openApplication() {
-    if(/(^|\.)ashbyhq\.com$/.test(location.hostname)) {
-      const parts=location.pathname.split('/').filter(Boolean);
-      if(parts.length===2) {
-        const target=`${location.origin}/${parts.map(encodeURIComponent).join('/')}/application${location.search}`;
-        setTimeout(()=>location.assign(target),50);
-        return {clicked:'Application',url:target};
-      }
+    // A site that opens its own application - its form is at an address of its own, or behind a
+    // control the general wording does not name.
+    const own=ask('apply',document,toolkit());
+    if(own && typeof own==='object' && own.url && !(own instanceof Element)) {
+      const target=String(own.url);
+      setTimeout(()=>location.assign(target),50);
+      return {clicked:own.clicked || 'Application',url:target};
+    }
+    if(own instanceof Element) {
+      const clicked=(text(own) || own.value || own.getAttribute('aria-label') || 'Apply').replace(/\s+/g,' ').trim();
+      const url=own.matches('a[href]')?own.href:'';
+      setTimeout(()=>clickChoice(own),50);
+      return {clicked,url};
     }
     const name=el=>(text(el) || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
     const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && el.getAttribute('data-disabled')!=='true' && !el.closest('footer,[id*="cookie" i],[class*="cookie" i]')
       && !(el.closest('form')?.querySelector('input:not([type="hidden"]),textarea,select'));
     const controls=[...document.querySelectorAll('a[href],button,[role="button"],[role="tab"],input[type="button"]')].filter(usable);
-    // Workday asks how to start after Apply: Autofill with Resume is chosen, so Workday reads
-    // the generated resume (uploaded on the next step) rather than starting from a blank form.
-    const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| for this (?:job|position|role)| to (?:this )?(?:job|position|role))?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i];
+    // The wording that opens an application. A site whose own step comes first (a site that
+    // asks how to start, and is told to read the resume it is given) puts its wording in its
+    // file, where it is tried before these.
+    const site=sites().flatMap(rule=>Array.isArray(rule.applyWords)?rule.applyWords:[]).filter(pattern=>pattern instanceof RegExp);
+    const wanted=[...site,/^apply(?: now| for this (?:job|position|role)| to (?:this )?(?:job|position|role))?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i];
     for(const pattern of wanted) {
       const control=controls.find(el=>pattern.test(name(el)));
       if(!control)continue;

@@ -57,3 +57,18 @@ fill its own site without reaching into the scanner, and a site that shares noth
 HTML forms - questions as divs, answers as tiles, a link instead of a Next button - is taught by
 one file. There is a fixture of exactly that shape in scripts/verify-question-scan.cjs.
 
+Two more a file may add:
+
+applyWords   wording that opens this site's application, tried before the general wording
+apply(doc)   the application is somewhere else entirely: return the element to click, or
+             {clicked, url} for a site whose form lives at an address of its own
+
+And a file may put traits on the controls it describes, which travel with the question to the
+filling: typedIsEnough (typed text stands on its own, so an ambiguous suggestion list is not an
+error) and searchSubmit: 'enter' (its search only runs when the typed text is submitted). Any
+other field a control() returns travels the same way, so a new trait needs no change here.
+
+No site is named in the scanner's code any more. The site names that remain in its comments
+describe shapes - a heading above a field, a button over a hidden select, a pair of buttons
+standing in for a checkbox - and name the site that first showed the shape.
+

@@ -35,6 +35,10 @@
     if (!input || input.getAttribute('data-uxi-widget-type') !== 'selectinput') return null;
     const box = el.closest('[data-automation-id^="formField-"]') || el.closest('[data-automation-id="multiselectInputContainer"]')?.parentElement;
     const chosen = [...(box?.querySelectorAll('[data-automation-id="selectedItem"]') || [])].some(item => (item.innerText || '').trim());
-    return {kind: 'workday-prompt', answerFormat: 'text', fillMode: 'search', optionsStatus: 'not-applicable', options: [], answered: chosen};
+    // Its search only runs when the typed text is submitted.
+    return {kind: 'workday-prompt', answerFormat: 'text', fillMode: 'search', optionsStatus: 'not-applicable', options: [], answered: chosen, searchSubmit: 'enter'};
   },
+  // It asks how to start after Apply. Autofill with Resume is taken, so it reads the resume
+  // this job uploads on the next step instead of starting from a blank form.
+  applyWords: [/^autofill with (?:my )?resume$/i],
 });

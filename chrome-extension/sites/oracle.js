@@ -19,8 +19,9 @@
   control(el, {input, lists}) {
     const grid = el.getAttribute('aria-haspopup') === 'grid' || input?.getAttribute('aria-haspopup') === 'grid'
       || !!input?.matches('.cx-select-input') || (lists || []).some(list => list.matches('[role="grid"],.cx-select__list'));
-    if (grid) return {kind: 'grid-text', freeText: true, answerFormat: 'text', fillMode: 'text', optionsStatus: 'not-applicable'};
+    // Typed text stands on its own in both: the suggestion list is a help, not the answer.
+    if (grid) return {kind: 'grid-text', freeText: true, answerFormat: 'text', fillMode: 'text', optionsStatus: 'not-applicable', typedIsEnough: true};
     const suggest = !!input && !input.readOnly && (input.matches('.cx-select-input--auto-suggest') || !!input.closest('.cx-single-select-combo-box,cx-autosuggest-form-element'));
-    return suggest ? {kind: 'oracle-free-text', freeText: true, answerFormat: 'text'} : null;
+    return suggest ? {kind: 'oracle-free-text', freeText: true, answerFormat: 'text', typedIsEnough: true} : null;
   },
 });
