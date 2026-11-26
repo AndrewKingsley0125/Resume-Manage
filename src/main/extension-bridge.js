@@ -184,7 +184,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     client.lastSeen = now();return client;
   }
   function questionProfile(profile) {
-    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','workHistory','education','certifications'].map(key => [key,profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
+    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','workHistory','education','certifications','customAnswers'].map(key => [key,profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
   }
   function detail(job) {
     const profile = profileFor(job);

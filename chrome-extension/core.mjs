@@ -271,11 +271,36 @@ function educationKind(field) {
   }
   return null;
 }
+// Questions the user answered themselves, in the profile: ones a site asks that nothing else
+// here fills. They are matched on the question's own words - the same wording, or one wording
+// inside the other once both are stripped to their words - and they win over every other source,
+// because they were written for exactly this. Being answered here also keeps them from ChatGPT.
+export function ownAnswers(profile={}) {
+  const list=Array.isArray(profile.customAnswers)?profile.customAnswers:[];
+  return list.map(item=>({question:norm(item?.question || ''),answer:item?.answer}))
+    .filter(item=>item.question.length>=6 && item.answer!=null && item.answer!=='');
+}
+export function ownAnswerFor(field,own) {
+  const asked=norm(questionPart(field.label || ''));
+  if(asked.length<6 || !own.length)return null;
+  const exact=own.find(item=>item.question===asked);
+  if(exact)return exact.answer;
+  // One wording inside the other, and long enough that it cannot be a coincidence.
+  const near=own.filter(item=>item.question.length>=12 && (asked.includes(item.question) || item.question.includes(asked)));
+  return near.length===1?near[0].answer:null;
+}
 export function profileAnswers(fields,profile={}) {
   const asked=answerableQuestions(fields),answers=[],fixed=[],seen=new Map();
+  const own=ownAnswers(profile);
   const value=key=>typeof profile[key]==='string' && profile[key].trim()?profile[key].trim():null;
   const education=(Array.isArray(profile.education)?profile.education:[]).filter(entry=>entry && (entry.institution || entry.period));
   for(const field of asked) {
+    // Your own answer to this question, written in the profile: used as it stands.
+    const mine=ownAnswerFor(field,own);
+    if(mine!=null) {
+      const value=optionAnswer(field,mine);
+      if(value!=null){fixed.push(field.id);answers.push({id:field.id,answer:value});continue;}
+    }
     const contact=contactKind(field,fields);
     if(contact) {
       const answer=contact==='fullName'?[value('firstName'),value('lastName')].filter(Boolean).join(' ') || null:value(contact);

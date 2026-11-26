@@ -7,6 +7,9 @@
   const modal = document.getElementById('modal');
   const modalTitle = document.getElementById('modal-title');
   const previewAvatar = document.getElementById('preview-avatar');
+  document.getElementById('own-answer-add')?.addEventListener('click', () => {
+    document.getElementById('own-answers')?.append(ownAnswerRow());
+  });
   const rerollBtn = document.getElementById('reroll-color');
   const saveBtn = document.getElementById('save-profile');
 
@@ -252,6 +255,15 @@
       // A job waiting for a code the site emailed reads it from the Gmail its Chrome profile is
       // signed in to (off, unless you turn it on: it reads your mailbox).
       emailCodes: p.emailCodes === true,
+      // Questions you answered yourself, for the ones application forms ask that nothing else
+      // here fills. Each is used wherever that question comes up again.
+      customAnswers: (Array.isArray(p.customAnswers) ? p.customAnswers : [])
+        .map((item) => ({
+          question: typeof item?.question === 'string' ? item.question.slice(0, 300) : '',
+          answer: typeof item?.answer === 'string' ? item.answer.slice(0, 2000) : '',
+        }))
+        .filter((item) => item.question.trim() && item.answer.trim())
+        .slice(0, 100),
       // Automatic mode on the Auto apply board: how many applications it sends and runs at the
       // same time. 0 (the default) is off, and the board waits for you to press Send and Full auto.
       autoPilot: Math.min(10, Math.max(0, Math.trunc(Number(p.autoPilot) || 0))),
@@ -691,6 +703,43 @@
 
   // ---------- Editor (create / edit) ----------
 
+  // ---------- Questions you answer yourself ----------
+  // A question an application asked that nothing else here filled, with the answer to use
+  // wherever it comes up again (chrome-extension/core.mjs decides when it comes up again).
+  function ownAnswerRow(question = '', answer = '') {
+    const row = document.createElement('div');
+    row.className = 'own-answer flex flex-wrap items-start gap-2';
+    const make = (kind, placeholder, max) => {
+      const box = document.createElement('input');
+      box.className = 'field-input min-w-0 flex-[2_1_200px]';
+      box.type = 'text';box.maxLength = max;box.placeholder = placeholder;box.dataset.own = kind;
+      box.autocomplete = 'off';
+      return box;
+    };
+    const ask = make('question', 'Question, as the form asks it', 300);
+    const said = make('answer', 'Your answer', 2000);
+    ask.value = question;said.value = answer;
+    const remove = document.createElement('button');
+    remove.type = 'button';remove.className = 'btn btn-ghost btn-sm shrink-0';
+    remove.textContent = '\u00d7';remove.title = 'Remove this question';
+    remove.addEventListener('click', () => row.remove());
+    row.append(ask, said, remove);
+    return row;
+  }
+  function writeOwnAnswers(list) {
+    const box = document.getElementById('own-answers');
+    if (!box) return;
+    const rows = (Array.isArray(list) ? list : []).filter((item) => item && (item.question || item.answer));
+    box.replaceChildren(...(rows.length ? rows : [{question:'', answer:''}]).map((item) => ownAnswerRow(item.question || '', item.answer || '')));
+  }
+  function readOwnAnswers() {
+    const box = document.getElementById('own-answers');
+    if (!box) return [];
+    return [...box.querySelectorAll('.own-answer')].map((row) => ({
+      question: (row.querySelector('[data-own="question"]')?.value || '').trim(),
+      answer: (row.querySelector('[data-own="answer"]')?.value || '').trim(),
+    })).filter((item) => item.question && item.answer);
+  }
   function readForm() {
     const out = {};
     for (const key of Object.keys(fieldIds)) {
@@ -704,6 +753,7 @@
     out.applicationMode = document.getElementById('profile-extension-mode').checked ? 'extension' : 'manual';
     out.resumePromptMode = promptCustomRadio.checked ? 'custom' : 'profile';
     out.customResumePrompt = customPromptInput.value;
+    out.customAnswers = readOwnAnswers();
     return out;
   }
 
@@ -740,6 +790,7 @@
       // A value the profile never saved takes the switch's default.
       if (el) el.checked = typeof profile[key] === 'boolean' ? profile[key] : boolDefault(key);
     }
+    writeOwnAnswers(profile.customAnswers);
   }
 
   function clearForm() {

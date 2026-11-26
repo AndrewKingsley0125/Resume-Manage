@@ -540,6 +540,39 @@ test('the posting is looked for behind the tab link, the opened link and links o
 // automatic mode, or by a step you pressed yourself. Before, the prompt's own error JSON only
 // ended the job while it ran hands-off, so the same reply left the card Failed one time and
 // waiting the next.
+// Questions the user answered themselves, kept on the profile: used wherever that question
+// comes up again, never sent to ChatGPT, and never stretched to a question they did not answer.
+test('a question you answered yourself is filled from the profile', async () => {
+  const {profileAnswers} = await core;
+  const profile = {customAnswers:[
+    {question:'How many years of Kubernetes experience do you have?', answer:'6'},
+    {question:'What is your desired salary?', answer:'$180,000'}]};
+  const fields = [
+    {id:'k', label:'How many years of Kubernetes experience do you have?', type:'text'},
+    {id:'k2', label:'How many years of Kubernetes experience do you have? *', type:'text'},
+    {id:'other', label:'How many years of Terraform experience do you have?', type:'text'}]; 
+  const {answers, fixed} = profileAnswers(fields, profile);
+  const byId = new Map(answers.map(item => [item.id, item.answer]));
+  assert.equal(byId.get('k'),'6');
+  // The same question with the form's own decoration is the same question.
+  assert.equal(byId.get('k2'),'6');
+  // A question you did not answer is left for ChatGPT.
+  assert.equal(byId.has('other'),false);
+  // Answered here means never asked there.
+  assert.ok(fixed.includes('k'));
+});
+
+test('your own answer is not stretched to a different question', async () => {
+  const {profileAnswers} = await core;
+  const profile = {customAnswers:[{question:'Are you willing to relocate?', answer:'Yes'}]};
+  const fields = [{id:'a', label:'Are you willing to travel?', type:'text'},
+    {id:'b', label:'Why?', type:'text'}];
+  const {answers} = profileAnswers(fields, profile);
+  assert.deepEqual(answers.filter(item => item.answer != null).map(item => item.id),[]);
+  // A question too short to be sure of matches nothing either.
+  assert.deepEqual(profileAnswers([{id:'c',label:'Why?',type:'text'}],{customAnswers:[{question:'Why?',answer:'Because'}]}).answers.filter(item => item.answer != null),[]);
+});
+
 test('the eligibility error and a refusal in ChatGPT own words both end the job', async () => {
   const {refusedJob} = await core;
   assert.match(refusedJob('{"error":"The position requires security clearance."}'),/requires security clearance/);
