@@ -1,5 +1,5 @@
 (() => {
-  const version=46;
+  const version=47;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -417,6 +417,36 @@
       target.dispatchEvent(new FocusEvent('blur',{composed:true}));
       target.dispatchEvent(new FocusEvent('focusout',{bubbles:true,composed:true}));
     }
+  }
+  // A choice is "clicked" in whatever way the control actually listens for. A plain click is
+  // what most dropdowns take, and it stays first so a control that works today works the same
+  // way. Libraries that decide on mousedown (and cancel the click that follows) never saw it,
+  // which left the list open with the option merely highlighted - chosen, but not selected.
+  // The keyboard is the last resort: the arrow keys walk the list to the option, then Enter.
+  function pressChoice(option) {
+    // The deepest node under the pointer is what a real click lands on.
+    const spot=option.querySelector('span,div,li,a,label,p') || option;
+    const fire=(Type,name,init)=>spot.dispatchEvent(new Type(name,{bubbles:true,cancelable:true,composed:true,button:0,...init}));
+    fire(PointerEvent,'pointerover');fire(MouseEvent,'mouseover');fire(MouseEvent,'mousemove');
+    fire(PointerEvent,'pointerdown',{buttons:1});fire(MouseEvent,'mousedown',{buttons:1});
+    fire(PointerEvent,'pointerup');fire(MouseEvent,'mouseup');
+  }
+  // Walks the open list with the arrow keys until the option is the active one, then Enter.
+  // Used only when neither clicking nor pressing committed the choice.
+  async function keyChoice(target,option,check) {
+    if(!target)return;
+    const active=()=>{
+      const id=target.getAttribute('aria-activedescendant');
+      return id?document.getElementById(id):document.querySelector('[aria-selected="true"],[class*="focused" i],[class*="highlight" i]');
+    };
+    focusControl(target);
+    for(let step=0;step<40;step++) {
+      check();
+      if(active()===option)break;
+      arrowDown(target);
+      await pause(40);
+    }
+    for(const type of ['keydown','keypress','keyup'])target.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true,composed:true}));
   }
   function dismissCombo(el) {
     const input=comboInput(el),target=input || el;
@@ -1119,15 +1149,29 @@
         }
         const label=text(option),code=option.getAttribute('data-value') || option.getAttribute('value');
         const beforeDisplay=display();
-        if(!multiple || !selected(option))click(option);
-        const kept=await waitFor(()=>{
+        const took=()=>{
           check();
           // Some sites show a short form of the chosen option, such as +1 for "United States +1".
           const shown=normalized(display());
           const valueMatches=choiceKey(display(),field)===choiceKey(label,field) || choiceKey(display(),field)===choiceKey(value,field) || code && display()===code || !!shown && normalized(label).includes(shown);
           const selectionChanged=display()!==beforeDisplay || !option.isConnected || !visible(option) || el.getAttribute('aria-expanded')==='false';
           return option.isConnected && selected(option) || !multiple && valueMatches && selectionChanged;
-        });
+        };
+        let kept=true;
+        if(!multiple || !selected(option)) {
+          click(option);
+          kept=await waitFor(took);
+          // Clicked, and the site did not take it: the control listens for the press itself, or
+          // only for the keyboard. Each is tried once, and the choice is checked after each.
+          if(!kept && option.isConnected) {
+            check();pressChoice(option);
+            kept=await waitFor(took);
+          }
+          if(!kept && option.isConnected) {
+            await keyChoice(input || el.querySelector('button[aria-haspopup="listbox"],button[aria-expanded]') || el,option,check);
+            kept=await waitFor(took);
+          }
+        }
         if(!kept)throw new Error('The site did not confirm the dropdown selection. Check manually.');
       }
       if(multiple) {

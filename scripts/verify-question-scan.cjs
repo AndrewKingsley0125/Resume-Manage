@@ -343,6 +343,46 @@ const cases=[
     fill:`()=>[]`,
     after:`()=>({blocked:ResumeApplyPage.blocker()?.kind||'',put:ResumeApplyPage.fillCode('483920')})`,
     check:result=>{assert.equal(result.after.blocked,'');assert.equal(result.after.put.filled,false);}},
+  // Chosen but not selected: a control that decides on the press itself, or only on Enter, was
+  // left with its list open and the option merely highlighted. Each way is tried in turn now.
+  {name:'a dropdown that decides on mousedown takes the choice',
+    html:`<form><label id="l1">Country</label><div role="combobox" id="c1" aria-expanded="false" aria-controls="m1" aria-labelledby="l1" tabindex="0"><span class="single-value"></span></div><div id="m1" role="listbox" hidden><div role="option" id="o1"><span>Canada</span></div><div role="option" id="o2"><span>United States</span></div></div></form>`,
+    setup:`const box=document.getElementById('c1'), menu=document.getElementById('m1');
+box.addEventListener('mousedown',()=>{menu.hidden=false;box.setAttribute('aria-expanded','true');});
+box.addEventListener('click',event=>event.preventDefault());
+for(const option of menu.querySelectorAll('[role=option]')) {
+  // Decides here, and cancels the click that would follow: a plain click never arrives.
+  option.addEventListener('mousedown',event=>{event.preventDefault();
+    box.querySelector('.single-value').textContent=option.textContent;
+    option.setAttribute('aria-selected','true');menu.hidden=true;box.setAttribute('aria-expanded','false');});
+  option.addEventListener('click',event=>event.preventDefault());
+}`,
+    fill:`fields=>[{...fields.find(field=>field.type==='combobox'),answer:'United States'}]`,
+    after:`()=>({shown:document.querySelector('#c1 .single-value').textContent,open:!document.getElementById('m1').hidden})`,
+    check:result=>{
+      assert.deepEqual(result.filled.map(item=>item.error || 'filled'),['filled']);
+      assert.equal(result.after.shown,'United States');
+      assert.equal(result.after.open,false,"the list was left open");
+    }},
+  {name:'a dropdown that only commits on Enter takes the choice',
+    html:`<form><label id="l2">Gender</label><input id="c2" role="combobox" aria-expanded="false" aria-controls="m2" aria-labelledby="l2" aria-activedescendant="" readonly><div id="m2" role="listbox" hidden><div role="option" id="k1">Man</div><div role="option" id="k2">Woman</div></div></form>`,
+    setup:`const input=document.getElementById('c2'), list=document.getElementById('m2');
+const rows=[...list.querySelectorAll('[role=option]')];let at=-1;
+const show=()=>{list.hidden=false;input.setAttribute('aria-expanded','true');};
+input.addEventListener('mousedown',show);input.addEventListener('click',show);
+input.addEventListener('keydown',event=>{
+  if(event.key==='ArrowDown'){show();at=Math.min(at+1,rows.length-1);input.setAttribute('aria-activedescendant',rows[at].id);}
+  // Only Enter commits; clicking a row does nothing at all.
+  if(event.key==='Enter' && at>=0){input.value=rows[at].textContent;rows[at].setAttribute('aria-selected','true');
+    list.hidden=true;input.setAttribute('aria-expanded','false');}
+});`,
+    fill:`fields=>[{...fields.find(field=>field.type==='combobox'),answer:'Woman'}]`,
+    after:`()=>({shown:document.getElementById('c2').value,open:!document.getElementById('m2').hidden})`,
+    check:result=>{
+      assert.deepEqual(result.filled.map(item=>item.error || 'filled'),['filled']);
+      assert.equal(result.after.shown,'Woman');
+      assert.equal(result.after.open,false,"the list was left open");
+    }},
   // After a submit attempt, "the form is gone" is what tells the background the application
   // went through when the site prints nothing. A step that merely came next must not read that
   // way, or a job still being applied for is marked Done and its windows close.
