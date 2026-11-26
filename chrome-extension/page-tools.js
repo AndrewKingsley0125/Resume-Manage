@@ -1,5 +1,5 @@
 (() => {
-  const version=48;
+  const version=49;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -39,8 +39,9 @@
   // name a `marker` - the markup that says "this is me" - and its rules are used wherever that
   // markup is. Checked again now and then, because a page draws its form after it loads.
   let matched = [], matchedAt = 0;
+  const forgetSites = () => {matchedAt = 0;};
   function sites() {
-    if (Date.now() - matchedAt < 1000) return matched;
+    if (matchedAt && Date.now() - matchedAt < 1000) return matched;
     matchedAt = Date.now();
     const here = hostRule();
     matched = registered().filter(site => site === here || typeof site.marker === 'string' && (() => {
@@ -233,7 +234,7 @@
       let nearest=true;
       for(let prev=node.previousSibling;prev;prev=prev.previousSibling) {
         if(prev.nodeType===3){const value=prev.textContent.replace(/\s+/g,' ').trim();if(value)return value;continue;}
-        if(prev.nodeType!==1 || prev.matches('script,style,template,button,'+popupSelector) || !visible(prev))continue;
+        if(prev.nodeType!==1 || prev.matches('script,style,template,button,'+popupSelector()) || !visible(prev))continue;
         // A small heading right above the field is its question (Breezy); a section title is not.
         if(nearest && prev.matches('h3,h4,h5,h6') && !prev.querySelector(questionControls)){const value=text(prev);if(value)return value.length<=500?value:'';}
         nearest=false;
@@ -342,19 +343,24 @@
   // label after interaction. A different question shares neither start nor text.
   const sameQuestion=(now,before)=>{const a=normalized(now),b=normalized(before);return a===b || !!b && (a.startsWith(b) || a.endsWith(b));};
   const comboInput=el=>el.matches('input,textarea')?el:el.querySelector('input:not([type="hidden"]),textarea');
-  // Oracle Candidate Experience exposes dropdown choices as a grid of cells,
-  // not listbox options. Restrict grid support to its selection-menu markup.
-  // Menus opened from a plain button (Gem's "Please select") list menu items instead.
-  const popupSelector='[role="listbox"],[role="menu"],menu,.cx-select__list';
-  // Workday's searchable prompts list their choices as multiselectlistitem rows.
-  const optionSelector='[role="option"],[role="menuitem"],[role="menuitemradio"],[role="gridcell"].cx-select__list-item,[data-uxi-widget-type="multiselectlistitem"]';
-  // Workday: a searchable prompt ("How did you hear about us?", school) is a text box whose
-  // choices appear after typing and Enter; the choice is shown as a "selected item" beside it.
-  const workdayPrompt=el=>!!el && el.getAttribute('data-uxi-widget-type')==='selectinput';
-  const workdayChosen=el=>{
-    const box=el.closest('[data-automation-id^="formField-"]') || el.closest('[data-automation-id="multiselectInputContainer"]')?.parentElement;
-    return [...(box?.querySelectorAll('[data-automation-id="selectedItem"]') || [])].map(text).filter(Boolean);
-  };
+  // The menu a control opens, and the rows inside it that are its choices. A site whose menus
+  // are drawn its own way adds them from its own file (Oracle's grids, Workday's prompt rows);
+  // the general ones are what every ARIA menu and listbox uses.
+  const popupSelector=()=>selectorsFor('popups', '[role="listbox"],[role="menu"],menu');
+  const optionSelector=()=>selectorsFor('optionRows', '[role="option"],[role="menuitem"],[role="menuitemradio"]');
+  // What a site makes of one control, when it is drawn in a way only that site uses: the kind,
+  // how it is answered and filled, and what it already holds. Sites are asked in turn and the
+  // first answer wins; with no answer the general rules below decide, as they always have.
+  const api={text,ownText:value=>typeof ownText==='function'?ownText(value):'',visible,ariaName,comboInput};
+  function ask(name,...args) {
+    for(const site of sites()) {
+      const fn=site[name];
+      if(typeof fn!=='function')continue;
+      let value;try{value=fn(...args,api);}catch(_){continue;}
+      if(value!==undefined && value!==null && value!==false)return value;
+    }
+    return null;
+  }
   // Workday keeps a hidden text box beside its "Select One" button, for validation only.
   // It is not always marked hidden; with no name of its own it is still only the button's shadow.
   const validationOnly=input=>input.getAttribute('aria-hidden')==='true' || input.tabIndex<0 || !input.labels?.length && !ariaName(input) && !input.placeholder;
@@ -387,13 +393,13 @@
   function comboLists(el) {
     const input=comboInput(el);
     const ids=[el,input].filter(Boolean).flatMap(node=>[node.getAttribute('aria-controls'),node.getAttribute('aria-owns')]).filter(Boolean).join(' ').split(/\s+/);
-    const prompt=workdayPrompt(input) && input.getAttribute('data-uxi-multiselect-id');
-    const promptLists=prompt?[...document.querySelectorAll(`[data-uxi-widget-type="multiselectlistitem"][data-uxi-multiselect-id="${CSS.escape(prompt)}"]`)].map(item=>item.parentElement).filter(Boolean):[];
-    return [...new Set([...ids.map(id=>document.getElementById(id)).filter(Boolean),...el.querySelectorAll(popupSelector),...promptLists,...(observedLists.get(el) || []).filter(list=>list.isConnected)])];
+    // Lists a site draws somewhere else on the page, away from the control that opens them.
+    const promptLists=ask('lists',el,input) || [];
+    return [...new Set([...ids.map(id=>document.getElementById(id)).filter(Boolean),...el.querySelectorAll(popupSelector()),...promptLists,...(observedLists.get(el) || []).filter(list=>list.isConnected)])];
   }
   // A listbox whose rows carry no role (Workday's "Select One" menus) lists its <li> rows.
   const listOptions=lists=>[...new Set(lists.flatMap(list=>{
-    const found=[...list.querySelectorAll(optionSelector)];
+    const found=[...list.querySelectorAll(optionSelector())];
     return found.length || !list.matches('[role="listbox"]')?found:[...list.querySelectorAll('li')];
   }))].filter(option=>option.getAttribute('aria-disabled')!=='true' && !option.disabled);
   // Libraries such as react-select open on mouse-down or an arrow key, never on
@@ -406,7 +412,7 @@
   const multiChoice=(el,lists,question)=>el.getAttribute('aria-multiselectable')==='true' || lists.some(list=>list.getAttribute('aria-multiselectable')==='true') || !!el.closest('[class*="--is-multi"]') || !!comboInput(el)?.closest('[class*="--is-multi"]') || /select all that apply/i.test(question);
   // Selected values often render beside the input rather than inside it.
   const comboControl=el=>el.closest('[class*="__control"],[class*="-control"]') || el.parentElement;
-  const singleValue=el=>text(comboControl(el)?.querySelector('[class*="single-value"],[class*="singleValue"]')) || (workdayPrompt(comboInput(el))?workdayChosen(el).join(', '):'');
+  const singleValue=el=>text(comboControl(el)?.querySelector('[class*="single-value"],[class*="singleValue"]')) || (ask('chosen',el) || []).join(', ');
   const multiValues=el=>[...(comboControl(el)?.querySelectorAll('[class*="multi-value__label"],[class*="multiValueLabel"]') || [])].map(text);
   // Pages behind a focused side panel can move activeElement without firing
   // focus events, and many controls only respond once they have seen one.
@@ -530,8 +536,9 @@
     return null;
   }
   function scan() {
+    forgetSites();
     scanned = new Map();scanUrl = location.href;scanId = crypto.randomUUID();
-    const countable = el => !el.disabled && !['hidden','button','submit','reset','image'].includes(el.type) && (el.type === 'file' || visible(el)) && !el.closest(popupSelector);
+    const countable = el => !el.disabled && !['hidden','button','submit','reset','image'].includes(el.type) && (el.type === 'file' || visible(el)) && !el.closest(popupSelector());
     // Search and newsletter boxes are site furniture, not application questions.
     const utilityForms = new Set([...document.querySelectorAll('form')].filter(form => {
       if (form.matches('[role="search"]')) return true;
@@ -600,10 +607,10 @@
       return [el];
     }
     for (const el of root.querySelectorAll(scanSelector)) {
-      const custom=el.getAttribute('role')==='combobox' || el.hasAttribute('aria-autocomplete') || workdayPrompt(el);
+      const custom=el.getAttribute('role')==='combobox' || el.hasAttribute('aria-autocomplete') || !!ask('isCombobox',el);
       if (el.matches('input') && validationOnly(el) && el.parentElement?.querySelector(listboxButton)) continue;
       if (selectShadow(el)) continue;
-      if (handled.has(el) || siteFurniture(el) || trapField(el) || el.disabled || el.getAttribute('aria-disabled')==='true' || el.readOnly && !custom || el.closest(popupSelector)) continue;
+      if (handled.has(el) || siteFurniture(el) || trapField(el) || el.disabled || el.getAttribute('aria-disabled')==='true' || el.readOnly && !custom || el.closest(popupSelector())) continue;
       const role=el.getAttribute('role') || '',native=el.matches('input,select,textarea');
       // Only the outermost editable box is the field; its paragraphs are editable too.
       if (!native && el.matches(editableSelector) && (!el.isContentEditable || el.parentElement?.isContentEditable)) continue;
@@ -615,7 +622,7 @@
       // Choices drawn as role="checkbox" / role="radio" elements outside a radiogroup.
       if (!native && ['radio','checkbox'].includes(type) && role!=='radiogroup') {
         if (type==='radio' && el.closest('[role="radiogroup"]')) continue;
-        const same=m=>!m.matches('input') && (type==='radio'?m.getAttribute('role')==='radio':['checkbox','switch'].includes(m.getAttribute('role'))) && !handled.has(m) && visible(m) && !m.closest(popupSelector);
+        const same=m=>!m.matches('input') && (type==='radio'?m.getAttribute('role')==='radio':['checkbox','switch'].includes(m.getAttribute('role'))) && !handled.has(m) && visible(m) && !m.closest(popupSelector());
         const box=el.closest('fieldset,[role="group"],[data-automation-id^="formField-"],.application-question');
         let members=box?[...box.querySelectorAll(ariaChoices)].filter(same):[];
         for (let node=el.parentElement,depth=0;members.length<2 && node && depth<3 && node!==root;node=node.parentElement,depth++)members=[...node.querySelectorAll(ariaChoices)].filter(same);
@@ -647,17 +654,20 @@
         if(!el.multiple && added.options.length>LONG_LIST){added.options=[];added.answerFormat='text';added.fillMode='local';added.optionsStatus='not-applicable';}
       } else if (type === 'combobox') {
         const input=comboInput(el),lists=comboLists(el);
-        const oracleFreeText=!!input && (input.matches('.cx-select-input--auto-suggest') || !!input.closest('.cx-single-select-combo-box,cx-autosuggest-form-element'));
-        const gridText=el.getAttribute('aria-haspopup')==='grid' || input?.getAttribute('aria-haspopup')==='grid' || !!input?.matches('.cx-select-input') || lists.some(list=>list.matches('[role="grid"],.cx-select__list'));
-        const freeText=gridText || !!input && !input.readOnly && (oracleFreeText || /address|street/i.test(label(el)) && !/country|state|province|city|county|postal|zip/i.test(label(el)));
-        const options=freeText?[]:[...new Set(listOptions(lists).map(text).filter(Boolean))];
+        // How this site draws the control, when it draws it its own way (Oracle's grid and
+        // free-text menus, Workday's searchable prompts); otherwise the general reading below.
+        const site=ask('control',el,{input,lists}) || {};
+        const freeText=site.freeText===true || !site.kind && !!input && !input.readOnly && /address|street/i.test(label(el)) && !/country|state|province|city|county|postal|zip/i.test(label(el));
+        const options=freeText || site.options?[]:[...new Set(listOptions(lists).map(text).filter(Boolean))];
         add(el,'combobox',[...new Set([el,input].filter(Boolean))],options);
-        const field=fields.at(-1);field.allowFreeText=freeText;field.controlKind=gridText?'grid-text':oracleFreeText?'oracle-free-text':'combobox';
+        const field=fields.at(-1);field.allowFreeText=freeText;field.controlKind=site.kind || 'combobox';
         // Its choices load only from a search, often in nested categories: answered as text,
         // then searched for on the page.
-        field.answerFormat=gridText?'text':multiChoice(el,lists,field.label)?'multiple':freeText?'text':'single';
-        if(gridText){field.fillMode='text';field.optionsStatus='not-applicable';}
-        if(workdayPrompt(input)){field.controlKind='workday-prompt';field.options=[];field.answerFormat='text';field.fillMode='search';field.optionsStatus='not-applicable';field.answered=!!workdayChosen(el).length;}
+        field.answerFormat=site.answerFormat || (multiChoice(el,lists,field.label)?'multiple':freeText?'text':'single');
+        if(site.fillMode)field.fillMode=site.fillMode;
+        if(site.optionsStatus)field.optionsStatus=site.optionsStatus;
+        if(site.options)field.options=site.options;
+        if(site.answered!==undefined)field.answered=site.answered;
       } else add(el,type,[el],[]);
     }
     for (const block of root.querySelectorAll('.ashby-application-form-field-entry, fieldset, [role="group"]')) {
@@ -672,7 +682,7 @@
     // Dropdowns drawn as a plain button that opens a floating menu (Gem's "Please select").
     // A button found once is remembered, so it is still read after a choice replaces its text.
     for (const button of root.querySelectorAll('button,[role="button"][aria-haspopup]')) {
-      if (handled.has(button) || !visible(button) || button.disabled || siteFurniture(button) || button.closest(popupSelector)) continue;
+      if (handled.has(button) || !visible(button) || button.disabled || siteFurniture(button) || button.closest(popupSelector())) continue;
       const popup=button.getAttribute('aria-haspopup');
       if (!button.hasAttribute('data-resume-apply-menu') && !placeholderText.test(text(button)) && !['listbox','menu'].includes(popup) && !(popup==='true' && shadowSelectOf(button))) continue;
       const beside=button.parentElement?.querySelector('input:not([type="hidden"]),select,textarea');
@@ -757,7 +767,7 @@
           return card;
         };
         const opener=[...document.querySelectorAll('button,[role="button"],label')]
-          .filter(node=>visible(node) && !node.disabled && !siteFurniture(node) && !node.closest(popupSelector) && !node.querySelector('input[type="file"]'))
+          .filter(node=>visible(node) && !node.disabled && !siteFurniture(node) && !node.closest(popupSelector()) && !node.querySelector('input[type="file"]'))
           .map(node=>({node,card:cardOf(node)}))
           .find(item=>{
             const own=`${text(item.node)} ${attrs(item.node)}`;
@@ -801,7 +811,7 @@
       if(read.has(el) || handled.has(el) || inside(el))continue;
       // Not questions: site search and newsletter boxes, honeypots, and the inside of an open
       // menu (which is read as part of the field that opens it).
-      if(siteFurniture(el) || trapField(el) || el.closest(popupSelector))continue;
+      if(siteFurniture(el) || trapField(el) || el.closest(popupSelector()))continue;
       if(el.disabled || el.getAttribute('aria-disabled')==='true')continue;
       // A box the page has not shown yet (a step or section still closed) is read once it opens.
       if(el.type!=='file' && !visible(el))continue;
@@ -886,7 +896,7 @@
       document.addEventListener('submit',preventSubmit,true);
       const watch=watchRequests();
       try {
-        const before=new Set([...document.querySelectorAll(popupSelector)].filter(visible));
+        const before=new Set([...document.querySelectorAll(popupSelector())].filter(visible));
         let lists=comboLists(el);
         if(!lists.some(visible)) {
           if(trigger.matches('button,input[type="submit"],input[type="image"]') && ['submit','image'].includes(trigger.type) && trigger.form)throw new Error('This dropdown trigger could submit the form.');
@@ -897,7 +907,7 @@
           ensure();if(attemptedSubmit)throw new Error('This dropdown tried to submit the form.');
           const owned=comboLists(el).filter(visible);
           if(owned.length && owned.some(list=>listOptions([list]).length))return owned;
-          const created=[...document.querySelectorAll(popupSelector)].filter(list=>visible(list) && !before.has(list));
+          const created=[...document.querySelectorAll(popupSelector())].filter(list=>visible(list) && !before.has(list));
           return created.length===1 && listOptions(created).length?created:null;
         };
         lists=await waitFor(openLists,500) || (arrowDown(trigger),await waitFor(openLists,2500)) || lists;
@@ -971,14 +981,14 @@
       check();
       const linked=[...comboLists(el),...openedLists.filter(list=>list.isConnected)];
       if(linked.some(list=>visible(list) && listOptions([list]).some(visible)))return;
-      const before=new Set([...document.querySelectorAll(popupSelector)].filter(visible));
+      const before=new Set([...document.querySelectorAll(popupSelector())].filter(visible));
       const trigger=input || el.querySelector('button[aria-haspopup="listbox"],button[aria-expanded]') || el;
       el.scrollIntoView({block:'center'});focusControl(trigger);if(!comboLists(el).some(visible)){pressControl(trigger);click(trigger);}
       const openLists=()=>{
         check();
         const owned=comboLists(el).filter(visible);
         if(owned.length)return owned;
-        const created=[...document.querySelectorAll(popupSelector)].filter(list=>visible(list) && !before.has(list));
+        const created=[...document.querySelectorAll(popupSelector())].filter(list=>visible(list) && !before.has(list));
         return created.length===1?created:null;
       };
       const lists=await waitFor(openLists,400) || (arrowDown(trigger),await waitFor(openLists,800));
@@ -1017,7 +1027,7 @@
       if(singleValue(el))return singleValue(el);
       if(input)return '';
       if(el.getAttribute('data-value'))return el.getAttribute('data-value');
-      const copy=el.cloneNode(true);copy.querySelectorAll(popupSelector+','+optionSelector).forEach(node=>node.remove());return text(copy);
+      const copy=el.cloneNode(true);copy.querySelectorAll(popupSelector()+','+optionSelector()).forEach(node=>node.remove());return text(copy);
     };
     try {
       if(field.fillMode==='text') {
@@ -1270,6 +1280,7 @@
         }
   }
   async function fill(items) {
+    forgetSites();
     if (!samePage()) throw new Error('The application page changed. Scan and review again.');
     const errors=new Map();
     const attempt=async item=>{try{await fillOne(item);errors.delete(item);}catch(error){errors.set(item,error);}};
@@ -1303,7 +1314,7 @@
   async function revealUpload(entry) {
     const uploads=()=>[...document.querySelectorAll('input[type="file"]')].filter(input=>!input.disabled);
     const before=new Set(uploads());
-    const openMenu=()=>[...document.querySelectorAll(popupSelector)].filter(visible).at(-1);
+    const openMenu=()=>[...document.querySelectorAll(popupSelector())].filter(visible).at(-1);
     const revealed=()=>{
       const menu=openMenu();
       return menu && uploads().find(input=>menu.contains(input))
@@ -1316,7 +1327,7 @@
     let box=await waitFor(revealed);
     if(!box) {
       const menu=openMenu();
-      const choices=menu?[...menu.querySelectorAll(`${optionSelector},button,a,label,li`)].filter(visible):[];
+      const choices=menu?[...menu.querySelectorAll(`${optionSelector()},button,a,label,li`)].filter(visible):[];
       const device=choices.find(node=>FROM_DEVICE.test(text(node)) && !FROM_ELSEWHERE.test(text(node)));
       if(device){device.click();box=await waitFor(revealed);}
     }
