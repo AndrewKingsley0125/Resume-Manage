@@ -1393,6 +1393,10 @@ async function openPanelWindow(id, jobWindowId, existingId) {
 async function showDetails(id) {
   const run = await ensureRun(id);
   let tab;try {tab = await chrome.tabs.get(run.jobTabId);} catch (_) {throw new Error("This job's window was closed. Choose Reopen windows.");}
+  // Its Resume Apply window docks to the job window's edge, so the job window is brought back
+  // first: docking against a minimized one would place it off the side of the screen.
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  if (win && win.state === 'minimized') await chrome.windows.update(tab.windowId,{state:'maximized'}).catch(() => {});
   const docked = await openPanelWindow(id, tab.windowId, run.panelWindowId);
   await saveRun(id,{panelWindowId:docked.id, panelShrink:(run.panelWindowId === docked.id ? run.panelShrink || 0 : 0) + docked.shrink});
   raising = Date.now();
@@ -1560,7 +1564,10 @@ const APP_COMMANDS = {
     // Resume Apply first, then the job window on top of it, so typing goes to the job page.
     // The focus handler that brings Resume Apply along is held off meanwhile.
     raising = Date.now();
-    if (win.state === 'minimized') await chrome.windows.update(tab.windowId,{state:'normal'});
+    // A click on its card shows the job the way you would want to see it: filling the screen
+    // it is on and in front of everything else. A window the board minimized when it started
+    // the job comes back maximized, not at whatever size it had before.
+    if (win.state !== 'fullscreen') await chrome.windows.update(tab.windowId,{state:'maximized'}).catch(() => {});
     await chrome.tabs.update(tab.id,{active:true});
     if (run.panelWindowId) await chrome.windows.update(run.panelWindowId,{focused:true}).catch(() => {});
     raising = Date.now();
