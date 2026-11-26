@@ -1351,7 +1351,30 @@ async function jobWindowArea() {
 // Each job window opens maximized, filling the screen the app is on. Chrome maximizes a window
 // onto the screen it already stands on, so it is placed inside that screen first. Without a
 // screen from the app it opens where Chrome chooses, as before.
-async function openJobWindow(url, id, {focus = true, minimize = false} = {}) {
+// A window taken off the screen altogether, for a profile that asked for it: Windows gives a
+// new window to whichever desktop is active, and no program may move another's window to a
+// different one, so the window is hidden instead - out of the screen, the taskbar and Alt+Tab,
+// with the job running inside it. The app finds it by a mark put on its title for the moment it
+// takes to hide it, and closes anything it hid when it closes, so nothing is left unreachable.
+async function takeOutOfSight(id, tabId) {
+  const marker = `RM-${String(id).replace(/-/g,'').slice(0,8)}`;
+  const mark = async () => chrome.scripting.executeScript({target:{tabId}, func:value => {
+    const was = document.title;
+    document.title = `${value} ${was}`;
+    return was;
+  }, args:[marker]}).then(result => result[0]?.result).catch(() => null);
+  // The page has to exist before its title can be marked; a page still loading gets a moment.
+  let was = await mark();
+  for (let tries = 0; was == null && tries < 10; tries++) {await new Promise(resolve => setTimeout(resolve, 300));was = await mark();}
+  if (was == null) return false;
+  let hidden = false;
+  try {await request(jobPath(id) + '/window',{action:'hide', marker});hidden = true;}
+  catch (error) {chrome.runtime.sendMessage({event:'fill-progress', id, message:`This job's window could not be hidden: ${error.message}`}).catch(() => {});}
+  // The mark comes off either way: it is only there to be found by.
+  await chrome.scripting.executeScript({target:{tabId}, func:value => {document.title = value;}, args:[was]}).catch(() => {});
+  return hidden;
+}
+async function openJobWindow(url, id, {focus = true, minimize = false, hide = false} = {}) {
   // A card the board started by itself opens straight into a minimized window: made minimized
   // rather than made and then minimized, so it never paints on the screen you are working on -
   // not even for the moment it takes to put it away. The work carries on inside it, and showing
@@ -1360,6 +1383,7 @@ async function openJobWindow(url, id, {focus = true, minimize = false} = {}) {
     const hidden = await chrome.windows.create({url, type:'normal', focused:false, state:'minimized'})
       .catch(() => chrome.windows.create({url, type:'normal', focused:false}));
     await saveRun(id,{windowId:hidden.id, windowSlot:null});
+    if (hide) await takeOutOfSight(id, hidden.tabs[0].id);
     return hidden.tabs[0];
   }
   const area = await appArea();
@@ -1502,7 +1526,7 @@ async function openTabs(id, {checkReady = true} = {}) {
   try {chatTab = await chrome.tabs.get(run.chatTabId);} catch (_) { /* not opened yet */ }
   // Each job gets its own window with the job site and its own new ChatGPT conversation
   // side by side, and its own Resume Apply window docked on the right.
-  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:!job.handsOff, minimize:!!job.handsOff});
+  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:!job.handsOff, minimize:!!job.handsOff, hide:!!job.handsOff && !!job.hideWindows});
   const freshChat = !chatTab;
   if (!chatTab) chatTab = await chrome.tabs.create({url:'https://chatgpt.com/',windowId:jobTab.windowId,active:false});
   // A Resume Apply tab from an earlier layout is replaced by the docked window.
@@ -1569,6 +1593,8 @@ const APP_COMMANDS = {
     const win = await chrome.windows.get(tab.windowId);
     // Resume Apply first, then the job window on top of it, so typing goes to the job page.
     // The focus handler that brings Resume Apply along is held off meanwhile.
+    // A window taken out of sight comes back before anything is done with it.
+    await request(jobPath(id) + '/window',{action:'show'}).catch(() => {});
     raising = Date.now();
     // A click on its card shows the job the way you would want to see it: on the screen the app
     // is on, filling it, and in front of everything else. A window that was minimized while the

@@ -1498,6 +1498,8 @@
     // Reading an emailed code is yours to allow, automatic mode included: it reads your mailbox.
     const codes = $('extension-email-codes');
     if (codes) {codes.checked = profile.emailCodes === true;codes.disabled = !saveSetting;}
+    const hide = $('extension-hide-windows');
+    if (hide) {hide.checked = profile.hideWindows === true;hide.disabled = !saveSetting;}
   }
   // Whether a password is saved for this profile's job-site accounts. The password itself is
   // never read back: the screen only ever learns that one is there.
@@ -1637,6 +1639,16 @@
       try {
         await saveSetting({autoSubmit:on});
         $('extension-dispatch-status').textContent = on ? 'Auto-fill now clicks Submit itself once every page is filled with nothing left for you.' : 'Auto-fill now stops before Submit; you submit each application yourself.';
+      } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
+    });
+    $('extension-hide-windows')?.addEventListener('change', async event => {
+      const on = event.target.checked;
+      try {
+        await saveSetting({hideWindows:on});
+        if (currentProfile) currentProfile.hideWindows = on;
+        $('extension-dispatch-status').textContent = on
+          ? 'A job the board starts by itself now works in a window out of sight. Click its card to see it; every hidden window is closed when Resume Manager closes.'
+          : 'Job windows now open minimized, as before.';
       } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
     });
     $('extension-email-codes')?.addEventListener('change', async event => {
