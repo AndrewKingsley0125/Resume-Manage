@@ -258,7 +258,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       if (!password) throw fail('No sign-in password is saved for this profile. Add one in Resume Manager, or sign in yourself.', 409);
       logEvent(job, `Sign-in details given to ${client.name || 'the browser'} for ${(() => {try {return new URL(job.url).hostname;} catch (_) {return 'the job site';}})()}`);
       persist();
-      return {email:String(profile.email || '').trim(), password, firstName:String(profile.firstName || '').trim(), lastName:String(profile.lastName || '').trim()};
+      return {email:String(profile.email || '').trim(), password, firstName:String(profile.firstName || '').trim(), lastName:String(profile.lastName || '').trim(), phone:String(profile.phone || '').trim()};
     }
     // What the job is doing right now, for the app's status view. Allowed during other work.
     if (kind === 'progress') {

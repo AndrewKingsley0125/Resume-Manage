@@ -891,51 +891,66 @@ async function fillEmailedCode(id, run) {
 // said. The password is asked for only here, is never written to the run, and never reaches
 // ChatGPT - the questions it answers never include one.
 async function signInToSite(id, run) {
-  const page = await page_(run, 'authPage');
-  if (!page) return false;
-  const already = (run.authTried || []).includes(pageKeyOf(run));
-  if (page.kind === 'guest') {
+  const said = message => chrome.runtime.sendMessage({event:'fill-progress', id, message}).catch(() => {});
+  const settle = async () => {
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    await waitComplete(run.jobTabId).catch(() => {});
+    await page(run.jobTabId, 'settled').catch(() => {});
+  };
+  let page_now = await page_(run, 'authPage');
+  if (!page_now) return {done:false};
+  // 1. Apply as a guest, wherever the site offers it.
+  if (page_now.kind === 'guest') {
     const went = await page_(run, 'fillAuth', [{}]);
-    if (went?.done) {
-      chrome.runtime.sendMessage({event:'fill-progress', id, message:`Applying as a guest ("${went.clicked}").`}).catch(() => {});
-      return true;
-    }
-    return false;
+    if (went?.done) {said(`Applying as a guest ("${went.clicked}").`);return {done:true};}
+    return {done:false};
   }
-  if (already) return false;
+  const tried = new Set(run.authTried || []);
+  const key = pageKeyOf(run);
+  if (tried.has(key)) return {done:false, reason:'This site did not accept the account. Sign in on the page; auto-fill carries on.'};
   let credentials;
   try {credentials = await request(jobPath(id) + '/credentials');}
   catch (error) {
-    chrome.runtime.sendMessage({event:'fill-progress', id, message:`This site wants an account: ${error.message}`}).catch(() => {});
-    return false;
+    return {done:false, reason:/No sign-in password/i.test(error.message)
+      ? 'This site wants an account, and no password is saved for it. Save one under "Password for job-site accounts" in Resume Manager (Pair a browser), and it signs up by itself.'
+      : `This site wants an account: ${error.message}`};
   }
-  await saveRun(id, {authTried:[...new Set([...(run.authTried || []), pageKeyOf(run)])]});
-  const done = await page_(run, 'fillAuth', [credentials]);
-  if (!done?.done) {
-    chrome.runtime.sendMessage({event:'fill-progress', id, message:`The sign-in could not be filled: ${done?.message || 'the page changed'}`}).catch(() => {});
-    return false;
+  await saveRun(id, {authTried:[...tried, key]});
+  // 2. Make an account. A sign-in page that offers to make one goes there first: an employer's
+  //    site seldom has an account for you yet (each Workday employer keeps its own).
+  if (page_now.kind === 'signin' && page_now.canSignUp) {
+    const moved = await page_(run, 'switchAuth', ['signup']);
+    if (moved?.done) {await settle();page_now = await page_(run, 'authPage') || page_now;}
   }
-  await new Promise(resolve => setTimeout(resolve, 1200));
-  await waitComplete(run.jobTabId).catch(() => {});
-  await page(run.jobTabId, 'settled').catch(() => {});
-  // Still asking: the site refused. An account it says it already has is signed in to instead,
-  // which is the one retry this ever makes.
-  const after = await page_(run, 'authPage');
-  if (after && after.kind !== 'guest') {
-    const said = await page_(run, 'authError') || '';
-    if (done.kind === 'signup' && /exist|already|registered|taken|in use/i.test(said)) {
-      const back = await page_(run, 'fillAuth', [credentials]);
-      if (back?.done) {
-        chrome.runtime.sendMessage({event:'fill-progress', id, message:`This site already had an account for ${credentials.email}; signed in instead.`}).catch(() => {});
-        await new Promise(resolve => setTimeout(resolve, 1200));
-        return true;
-      }
+  const submit = async () => {
+    const done = await page_(run, 'fillAuth', [credentials]);
+    if (!done?.done) return {done:false, kind:page_now.kind, message:done?.message || 'the page changed'};
+    // A slow site is given time: up to about ten seconds to move on, or to say what is wrong.
+    let refused = '';
+    for (let i = 0; i < 8; i++) {
+      await settle();
+      const after = await page_(run, 'authPage');
+      // Gone from the account pages - or on to a code it sent, which has its own step.
+      if (!after || after.kind === 'guest') return {done:true, kind:done.kind};
+      refused = await page_(run, 'authError') || '';
+      if (refused) break;
     }
-    chrome.runtime.sendMessage({event:'fill-progress', id, message:said ? `The site did not accept the sign-in: ${said}` : 'The site is still asking for an account. Sign in on the page; auto-fill carries on.'}).catch(() => {});
-    return false;
+    return {done:false, kind:done.kind, refused};
+  };
+  let result = await submit();
+  // 3. Sign in - where making the account was refused (most often: it exists already) and the
+  //    page offers to sign in instead. One try, so a wrong password never locks the account.
+  if (!result.done && result.kind === 'signup' && (page_now.canSignIn || /exist|already|registered|taken|in use|sign in/i.test(result.refused || ''))) {
+    const back = await page_(run, 'switchAuth', ['signin']);
+    if (back?.done) await settle();
+    page_now = await page_(run, 'authPage') || page_now;
+    if (page_now.kind === 'signin') result = await submit();
   }
-  chrome.runtime.sendMessage({event:'fill-progress', id, message:done.kind === 'signup' ? `Made an account for ${credentials.email} on this site.` : `Signed in as ${credentials.email}.`}).catch(() => {});
-  return true;
+  if (result.done) {
+    said(result.kind === 'signup' ? `Made an account for ${credentials.email} on this site.` : `Signed in as ${credentials.email}.`);
+    return {done:true};
+  }
+  return {done:false, reason:result.refused ? `The site did not accept the account: ${result.refused}` : `The account could not be filled in: ${result.message || 'the page changed'}`};
 }
 // The page a job stands on now, so a sign-in is tried once per page rather than in a loop.
 function pageKeyOf(run) {return String(run.jobTabId || '') + '|' + String(run.autopilot?.page || 0);}
@@ -956,10 +971,14 @@ async function autoFillPage(id) {
       }
       // A site that wants an account: as a guest where it offers one, otherwise with the
       // account Resume Manager keeps for this profile (see signInToSite).
-      if(blocked.kind==='login' && await signInToSite(id,run)) {
-        await waitComplete(run.jobTabId).catch(()=>{});
-        await page(run.jobTabId,'settled').catch(()=>{});
-        return autoFillPage(id);
+      if(blocked.kind==='login') {
+        const account=await signInToSite(id,run);
+        if(account.done) {
+          await waitComplete(run.jobTabId).catch(()=>{});
+          await page(run.jobTabId,'settled').catch(()=>{});
+          return autoFillPage(id);
+        }
+        if(account.reason)blocked.message=account.reason;
       }
       // A CAPTCHA is not a reason to leave a page unfilled. Sites often put one beside the
       // questions, and only you can solve it - but the questions beside it are still answered,
@@ -967,7 +986,7 @@ async function autoFillPage(id) {
       // (advanceOrFinish checks again), where solving it is what the form is waiting for.
       if(blocked.kind!=='captcha') {
         // The panel checks back and carries on once the user has finished.
-        await saveRun(id,{autopilot:{...run.autopilot,waiting:blocked.kind}});
+        await saveRun(id,{autopilot:{...run.autopilot,waiting:blocked.kind,waitingText:blocked.message}});
         return {message:blocked.message,waiting:true};
       }
     }
@@ -1106,12 +1125,16 @@ async function advanceOrFinish(id) {
       await page(run.jobTabId,'settled').catch(()=>{});
       return autoFillPage(id);
     }
-    if(blocked.kind==='login' && await signInToSite(id,run)) {
-      await waitComplete(run.jobTabId).catch(()=>{});
-      await page(run.jobTabId,'settled').catch(()=>{});
-      return autoFillPage(id);
+    if(blocked.kind==='login') {
+      const account=await signInToSite(id,run);
+      if(account.done) {
+        await waitComplete(run.jobTabId).catch(()=>{});
+        await page(run.jobTabId,'settled').catch(()=>{});
+        return autoFillPage(id);
+      }
+      if(account.reason)blocked.message=account.reason;
     }
-    await saveRun(id,{autopilot:{...autopilot,waiting:blocked.kind}});
+    await saveRun(id,{autopilot:{...autopilot,waiting:blocked.kind,waitingText:blocked.message}});
     // What was answered before stopping, so the card says the page is done but for this.
     const done=blocked.kind==='captcha' && autopilot.filled?` ${autopilot.filled} field${autopilot.filled===1?'':'s'} on this page ${autopilot.filled===1?'is':'are'} filled; only the CAPTCHA is left.`:'';
     return {message:blocked.message+done,waiting:true};
@@ -1172,7 +1195,7 @@ async function resumeWaitingAutoFill() {
     locks.add(id);
     try {
       if (await pageBlocker(run)) return;
-      await saveRun(id,{autopilot:{...run.autopilot,waiting:null}});
+      await saveRun(id,{autopilot:{...run.autopilot,waiting:null,waitingText:null}});
       const outcome = await autoFillPage(id);
       chrome.runtime.sendMessage({event:'fill-progress',id,message:outcome.message}).catch(() => {});
     } catch (_) { /* reported through the job's progress */ } finally {locks.delete(id);}
@@ -1965,7 +1988,7 @@ async function command(message) {
     if(!run.autopilot?.waiting)return {run};
     const blocked=await pageBlocker(run);
     if(blocked)return {message:blocked.message,waiting:true};
-    await saveRun(id,{autopilot:{...run.autopilot,waiting:null}});
+    await saveRun(id,{autopilot:{...run.autopilot,waiting:null,waitingText:null}});
     return autoFillPage(id);
   }
   throw new Error('Unknown command.');

@@ -446,6 +446,36 @@ input.addEventListener('keydown',event=>{
       assert.equal(result.after.done.clicked,'Sign in');
       assert.equal(result.after.email,'me@example.test');
     }},
+  // Workday: no <form>, a Sign In in the header, and each button covered by a click_filter
+  // that is the only thing listening. Its sign-in screen offers Create Account, which is taken
+  // first - each Workday employer keeps its own accounts, so there is seldom one yet.
+  {name:'a Workday sign-in screen offers making an account, and the switch is its own link',
+    html:`<header><button type="button" id="head">Sign In</button></header><div><h2>Sign In</h2><label for="e">Email Address</label><input type="text" id="e" data-automation-id="email"><label for="p">Password</label><input type="password" id="p" data-automation-id="password"><div style="position:relative"><button type="submit" data-automation-id="signInSubmitButton">Sign In</button><div data-automation-id="click_filter" role="button" aria-label="Sign In" style="position:absolute;inset:0"></div></div><button type="button" data-automation-id="createAccountLink" id="make">Create Account</button></div>`,
+    fill:`()=>[]`,
+    setup:`window.pressed=[];for(const id of ['head','make'])document.getElementById(id).addEventListener('click',()=>pressed.push(id));`,
+    after:`async()=>{const page=ResumeApplyPage.authPage();const moved=ResumeApplyPage.switchAuth('signup');await new Promise(r=>setTimeout(r,150));return {page,moved,pressed:window.pressed};}`,
+    check:result=>{
+      assert.equal(result.after.page.kind,'signin');
+      assert.equal(result.after.page.canSignUp,true,'the Create Account on the sign-in screen was not seen');
+      assert.equal(result.after.moved.done,true);
+      assert.deepEqual(result.after.pressed,['make'],'the switch pressed something other than Create Account');
+    }},
+  {name:'a Workday sign-up screen is filled, its terms ticked, and its covered button pressed',
+    html:`<div><h2>Create Account</h2><label for="e">Email Address</label><input type="text" id="e" data-automation-id="email"><label for="p">Password</label><input type="password" id="p" data-automation-id="password"><label for="p2">Verify New Password</label><input type="password" id="p2" data-automation-id="verifyPassword"><div><input type="checkbox" id="t" data-automation-id="createAccountCheckbox" style="opacity:0;position:absolute;width:1px;height:1px"><label for="t">Yes, I have read and consent to the terms and conditions</label></div><div style="position:relative"><button type="submit" data-automation-id="createAccountSubmitButton" id="go">Create Account</button><div data-automation-id="click_filter" role="button" aria-label="Create Account" id="cover" style="position:absolute;inset:0"></div></div><button type="button" data-automation-id="signInLink">Sign In</button></div>`,
+    fill:`()=>[]`,
+    setup:`window.pressed=[];document.getElementById('cover').addEventListener('click',()=>pressed.push('cover'));`,
+    after:`async()=>{const page=ResumeApplyPage.authPage();const done=await ResumeApplyPage.fillAuth({email:'me@example.test',password:'Secret1!'});await new Promise(r=>setTimeout(r,150));
+      return {page,done,pressed:window.pressed,email:document.getElementById('e').value,first:document.getElementById('p').value,second:document.getElementById('p2').value,terms:document.getElementById('t').checked};}`,
+    check:result=>{
+      assert.equal(result.after.page.kind,'signup');
+      assert.equal(result.after.page.canSignIn,true);
+      assert.equal(result.after.done.done,true);
+      assert.equal(result.after.email,'me@example.test');
+      assert.equal(result.after.first,'Secret1!');
+      assert.equal(result.after.second,'Secret1!','Verify New Password was left empty');
+      assert.equal(result.after.terms,true,'the terms were not ticked');
+      assert.deepEqual(result.after.pressed,['cover'],'the button under the click_filter was not pressed where Workday listens');
+    }},
   {name:'an ordinary application page is not taken for a sign-in',
     html:`<form><label>First name<input name="f"></label><label>Why us?<textarea name="w"></textarea></label></form>`,
     fill:`()=>[]`,

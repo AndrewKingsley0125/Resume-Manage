@@ -351,7 +351,7 @@ const keptProps=['answerFormat','fillMode','allowFreeText'];
 const WAITING_FOR_USER={'captcha':'Needs you: solve the CAPTCHA on the job page','login':'Needs you: sign in on the job site','verification-code':'Needs you: enter the code the job site sent you'};
 export function runProgress(run={}) {
   const auto=run.autopilot,monitor=run.responseMonitor;
-  if(auto?.waiting)return {text:WAITING_FOR_USER[auto.waiting] || 'Needs you on the job page',level:'attention',key:'waiting-on-page'};
+  if(auto?.waiting)return {text:auto.waitingText && auto.waiting==='login'?`Needs you: ${auto.waitingText}`:WAITING_FOR_USER[auto.waiting] || 'Needs you on the job page',level:'attention',key:'waiting-on-page'};
   if(monitor?.status==='waiting')return {text:monitor.kind==='resume'?'Waiting for ChatGPT to write the resume':'Waiting for ChatGPT to answer the questions',level:'busy',key:'chatgpt-working'};
   if(monitor?.status==='error')return {text:`Needs you: ${monitor.message || 'the ChatGPT reply could not be read'}`,level:'attention',key:'chatgpt-error'};
   if(auto?.active)return {text:`Auto-filling page ${auto.page || 1}`,level:'busy',key:'auto-filling'};

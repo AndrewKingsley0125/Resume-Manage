@@ -1,5 +1,5 @@
 (() => {
-  const version=49;
+  const version=50;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -1410,7 +1410,7 @@
   const SIGN_IN = /\bsign\s?in\b|\blog\s?in\b|\blogin\b|\bcontinue with (?:your )?(?:email|account)\b/i;
   const boxFor = (root, kinds) => [...root.querySelectorAll('input:not([type="hidden"])')].find(input => {
     if (!visible(input) || input.disabled || input.readOnly) return false;
-    const hint = `${input.type} ${input.name} ${input.id} ${input.getAttribute('autocomplete') || ''} ${input.placeholder || ''} ${label(input)}`;
+    const hint = `${input.type} ${input.name} ${input.id} ${input.getAttribute('autocomplete') || ''} ${input.getAttribute('data-automation-id') || ''} ${input.placeholder || ''} ${input.getAttribute('aria-label') || ''} ${label(input)}`;
     return kinds.test(hint);
   }) || null;
   // What this page is asking for, and the controls to do it with. Null when it asks for neither.
@@ -1438,6 +1438,10 @@
     return {
       kind: makesAccount ? 'signup' : 'signin',
       action: control ? named(control) : '',
+      // The other way in, offered from this page: Workday's sign-in screen has a Create Account
+      // control that brings up its sign-up form, and its sign-up form a Sign In one back.
+      canSignUp: !makesAccount && !!upControl,
+      canSignIn: makesAccount && !!inControl,
       // Only what the page asks for: a name is filled when it wants one, never invented.
       wantsName: !!boxFor(scope, /first ?name|given ?name/i),
       hasConfirm: !!confirm,
@@ -1470,17 +1474,62 @@
       if (first && values.firstName && !first.value) put(first, values.firstName);
       if (last && values.lastName && !last.value) put(last, values.lastName);
     }
+    // Anything else a sign-up form asks that the profile answers: a phone number.
+    const phone = page.kind === 'signup' ? boxFor(scope, /phone|mobile/i) : null;
+    if (phone && values.phone && !phone.value && phone.type !== 'password') put(phone, values.phone);
     // Agreements on a sign-up page are accepted, as they are on an application form.
-    for (const box of [...scope.querySelectorAll('input[type="checkbox"]')].filter(visible)) {
-      if (!box.checked && /agree|accept|terms|privacy|consent/i.test(`${box.name} ${box.id} ${label(box)}`)) clickChoice(box);
+    const shown = box => visible(box) || [...(box.labels || [])].some(visible) || visible(box.parentElement);
+    for (const box of [...scope.querySelectorAll('input[type="checkbox"]')].filter(shown)) {
+      if (!box.checked && /agree|accept|terms|privacy|consent|createAccountCheckbox/i.test(`${box.name} ${box.id} ${box.getAttribute('data-automation-id') || ''} ${label(box)}`)) clickChoice(box);
     }
     const wanted = page.kind === 'signup' ? SIGN_UP : SIGN_IN;
-    const inScope = controls.filter(el => !scope.matches('form') || el.closest('form') === scope);
-    const button = inScope.find(el => wanted.test(named(el))) || inScope.find(el => el.matches('button[type="submit"],input[type="submit"]')) || null;
+    const after = el => !!(passwords[0].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const inScope = controls.filter(el => (!scope.matches('form') || el.closest('form') === scope) && !el.closest('header,nav,[data-automation-id="utilityMenu"]'));
+    const own = document.querySelector(page.kind === 'signup' ? '[data-automation-id="createAccountSubmitButton"]' : '[data-automation-id="signInSubmitButton"]');
+    const submits = inScope.filter(el => el.matches('button[type="submit"],input[type="submit"],[data-automation-id$="SubmitButton"]'));
+    const button = (own && visible(own) ? own : null)
+      || submits.find(el => wanted.test(named(el)))
+      || inScope.find(el => wanted.test(named(el)) && after(el) && !/^a$/i.test(el.tagName))
+      || inScope.find(el => wanted.test(named(el)) && after(el))
+      || submits[0] || null;
     if (!button) return {done:false, message:'This page has no button to sign in with.'};
     const clicked = named(button) || (page.kind === 'signup' ? 'Create account' : 'Sign in');
-    setTimeout(() => button.click(), 50);
+    setTimeout(() => pressButton(button), 50);
     return {done:true, kind:page.kind, clicked};
+  }
+  // Presses a button the way a pointer does, on whatever is drawn on top of it. Workday lays a
+  // transparent click_filter over each of its buttons and listens there, so a plain click() on
+  // the button underneath does nothing at all.
+  function pressButton(el) {
+    el.scrollIntoView({block:'center'});
+    const box = el.getBoundingClientRect();
+    const x = box.left + box.width / 2, y = box.top + box.height / 2;
+    const top = document.elementFromPoint(x, y);
+    const near = top && (top === el || el.contains(top) || top.contains(el) || top.parentElement === el.parentElement || top.closest('[data-automation-id="click_filter"]'));
+    const target = near ? top : el;
+    const fire = (Type, name, init) => target.dispatchEvent(new Type(name, {bubbles:true, cancelable:true, composed:true, button:0, clientX:x, clientY:y, ...init}));
+    fire(PointerEvent, 'pointerover');fire(MouseEvent, 'mouseover');
+    fire(PointerEvent, 'pointerdown', {buttons:1});fire(MouseEvent, 'mousedown', {buttons:1});
+    fire(PointerEvent, 'pointerup');fire(MouseEvent, 'mouseup');
+    target.click();
+  }
+  // Goes to the other form a page offers - from signing in to making an account, or back.
+  // Only a control that says so; nothing is submitted by it.
+  function switchAuth(to) {
+    const named = el => (text(el) || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+    const wanted = to === 'signup' ? SIGN_UP : SIGN_IN;
+    const own = document.querySelector(to === 'signup' ? '[data-automation-id="createAccountLink"]' : '[data-automation-id="signInLink"]');
+    const controls = [...document.querySelectorAll('button,[role="button"],a[href],[role="link"],[role="tab"],input[type="button"]')]
+      .filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && wanted.test(named(el)))
+      // A switch is a link, a tab or a plain button - never the form's own submit button, nor
+      // the overlay drawn over one.
+      .filter(el => !el.matches('button[type="submit"],input[type="submit"],[data-automation-id="click_filter"],[data-automation-id$="SubmitButton"]'))
+      .filter(el => !el.closest('header,nav,[data-automation-id="utilityMenu"]'));
+    const control = own && visible(own) ? own : controls[0] || null;
+    if (!control) return {done:false, message:'This page offers no way to the other form.'};
+    const clicked = named(control);
+    setTimeout(() => pressButton(control), 50);
+    return {done:true, clicked};
   }
   // What the page says went wrong, for a sign-in that did not go through.
   function authError() {
@@ -1758,5 +1807,5 @@
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,authError,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
 })();
