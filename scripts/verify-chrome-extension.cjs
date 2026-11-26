@@ -141,6 +141,9 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     // No Resume Apply window opens with the job: the app runs it. Show details opens it on request.
     assert.equal(live.run.panelWindowId ?? null,null);
     assert.equal((await evaluate(`chrome.windows.getAll({windowTypes:['popup']})`)).length,0);
+    // Whether the pair gets a window of its own cannot be checked here: this browser runs with
+    // a single window and puts every tab in it, whatever is asked for. What is checked is that
+    // the two tabs are grouped and split together, which is what the window is for.
     console.log('PASS: each job window shows the job site and ChatGPT side by side, with no extra window.');
     bridge.command(profile.id,job.id,'details');
     let detailsRun;
