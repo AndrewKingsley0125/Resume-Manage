@@ -1,5 +1,5 @@
 (() => {
-  const version=49;
+  const version=50;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -154,7 +154,30 @@
     if(canonical)links.push(canonical);
     return [...new Set(links.filter(link=>/^https?:/i.test(link) && link.split('#')[0]!==here))].slice(0,4);
   }
+  // Everything a site file is given to work with, so a file can read and fill its own site
+  // without reaching into this one. Each hook is called with the step's own arguments and this
+  // toolkit last (sites/README.md).
+  const toolkit = () => ({
+    text, ownText, visible, ariaName, comboInput, label, pause, cleanLabel,
+    // Put a value in the way a page's own scripts expect to see it.
+    setValue(el, value) {
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
+      if (setter) setter.call(el, value); else el.value = value;
+      el.dispatchEvent(new Event('input', {bubbles:true}));
+      el.dispatchEvent(new Event('change', {bubbles:true}));
+    },
+    click: el => {el?.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}));el?.click();},
+    // Waits for something to appear, up to about a second and a half.
+    async waitFor(check, tries = 15) {
+      for (let attempt = 0; attempt < tries; attempt++) {const found = check();if (found) return found;await pause(100);}
+      return null;
+    },
+  });
   async function job() {
+    // A site that reads its own posting: {title, company, description} replaces what follows.
+    const own = await Promise.resolve(ask('jd', document, toolkit())).catch(() => null);
+    if (own && String(own.description || '').trim()) return {title:own.title || document.title, company:own.company || '', description:String(own.description).slice(0,200000),
+      source:adapter[1], found:'site', url:location.href, fields:fieldCount(document), postingLinks:postingLinks()};
     const walk = value => {
       if (!value || typeof value !== 'object') return null;
       if ([].concat(value['@type'] || []).includes('JobPosting')) return value;
@@ -264,6 +287,8 @@
   // shapes every form shares.
   const questionBlocks = () => selectorsFor('blocks', '.application-question, .form-group, fieldset, [role="group"], [role="radiogroup"]');
   const questionTitles = () => selectorsFor('titles', 'legend, .application-label, .question-title, label');
+  // Buttons that stand in for a choice, with the real control hidden behind them.
+  const optionButtons = () => selectorsFor('optionButtons', 'button[data-option]');
   function label(el) {
     const block = el.closest(questionBlocks());
     const blockLabel = block && text(block.querySelector(questionTitles()));
@@ -594,6 +619,9 @@
       // CAPTCHA, a drawn signature (unsupported) and a password stay yours.
       const manualOnly = (type==='file' && !field.resumeUpload) || ['password','unsupported'].includes(type) || /\bcaptcha\b/i.test(question);
       field.manualOnly = manualOnly;
+      // A site's last word on one question: its text, its type, whether it is yours to answer.
+      const said = ask('field', field, el, toolkit());
+      if (said && typeof said === 'object') Object.assign(field, said);
       scanned.set(id, {el, members, field, label:type==='file'?scannedLabel:field.label});
       fields.push(field);
       members.forEach(member => handled.add(member));
@@ -635,10 +663,10 @@
         if (members.length) add(el,'radio',members,members.map(text));
         continue;
       }
-      // The hidden checkbox behind button choices (Ashby's Yes / No) is read through its buttons.
-      if (type === 'checkbox' && el.parentElement?.querySelector(':scope > button[data-option]')) continue;
+      // A hidden checkbox behind a pair of buttons is read through the buttons instead.
+      if (type === 'checkbox' && el.parentElement?.querySelector(`:scope > ${optionButtons()}`)) continue;
       if (['checkbox','radio'].includes(type)) {
-        const container = el.closest('fieldset,[role="group"],.application-question,.ashby-application-form-field-entry') || el.form || root;
+        const container = el.closest(selectorsFor('blocks', 'fieldset,[role="group"],.application-question')) || el.form || root;
         let members = el.name ? [...container.querySelectorAll('input')].filter(m => m.type === type && m.name === el.name) : namelessGroup(el, type);
         // "Select all that apply" whose every box has its own name (Greenhouse): the fieldset holding
         // only these boxes is the question, and each box is one of its options.
@@ -670,12 +698,13 @@
         if(site.answered!==undefined)field.answered=site.answered;
       } else add(el,type,[el],[]);
     }
-    for (const block of root.querySelectorAll('.ashby-application-form-field-entry, fieldset, [role="group"]')) {
-      const members = [...block.querySelectorAll('button[data-option]')].filter(visible);
+    // Choices drawn as a pair of buttons over a hidden checkbox: the buttons are the question.
+    for (const block of root.querySelectorAll(selectorsFor('blocks', 'fieldset, [role="group"]'))) {
+      const members = [...block.querySelectorAll(optionButtons())].filter(visible);
       if (members.length && !members.some(m => handled.has(m))) {
         add(members[0], 'radio', members, members.map(text));
         const field = fields[fields.length-1];
-        field.label = text(block.querySelector('.ashby-application-form-question-title,legend,label')) || field.label;
+        field.label = text(block.querySelector(questionTitles())) || field.label;
         scanned.get(field.id).label = field.label;
       }
     }
@@ -1214,6 +1243,9 @@
       const {el,members,field} = entry;
       // Earlier answers can come from a previous scan that already read this control.
       for(const name of ['answerFormat','fillMode'])if(item[name]!==undefined)field[name]=item[name];
+      // A site that works its own control: true means the value is in, and nothing else runs.
+      const own = await Promise.resolve(ask('fill', entry, item, toolkit())).catch(() => null);
+      if (own === true) return;
         if (!['radio','checkbox'].includes(field.type) && !sameQuestion(label(el),entry.label)) throw new Error('Question changed. Rescan.');
         if(field.type==='combobox') {
           await fillCombo(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');},item);
@@ -1358,6 +1390,9 @@
   }
   // Screens only the user can get past. Invisible reCAPTCHA badges don't count.
   function blocker() {
+    // A screen only this site puts up, in its own words.
+    const own = ask('blocker', document, toolkit());
+    if (own && own.kind) return own;
     const onScreen=el=>{const box=el.getBoundingClientRect();return visible(el) && box.width>30 && box.height>30 && box.bottom>0 && box.right>0;};
     const captcha='iframe[src*="recaptcha/api2/bframe"],iframe[src*="recaptcha/enterprise/bframe"],iframe[src*="recaptcha/api2/anchor"]:not([src*="size=invisible"]),iframe[src*="recaptcha/enterprise/anchor"]:not([src*="size=invisible"]),iframe[src*="hcaptcha.com"],iframe[src*="challenges.cloudflare.com"]';
     if([...document.querySelectorAll(captcha)].some(onScreen))return {kind:'captcha',message:'Solve the CAPTCHA on the page. Auto-fill will continue by itself.'};
@@ -1445,6 +1480,9 @@
     return null;
   }
   function clickNext() {
+    // The button this site moves on with, when it is not an ordinary Next.
+    const own = ask('next', document, toolkit());
+    if (own instanceof Element) {const name=text(own) || 'Next';setTimeout(()=>own.click(),50);return {clicked:name};}
     const button=nextButton();
     if(!button)return null;
     const name=text(button) || button.value || 'Next';
@@ -1455,6 +1493,9 @@
   // The form's final button, used only when "Auto-click Submit" is on. An exact final-action
   // name only; never "Apply with LinkedIn / Indeed" or a link away from the form.
   function submitButton() {
+    // The button this site finishes with, when it is not an ordinary Submit.
+    const own = ask('submit', document, toolkit());
+    if (own instanceof Element) return own;
     const label=button=>(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
     const final=/^(?:submit(?: (?:my |your |the )?application)?|send(?: (?:my |the )?)?application|complete(?: (?:my |the )?)?application|finish(?: (?:my |the )?application)?|apply(?: now)?)$/i;
     // Navigation links are not submit buttons; a link acting as a button (role=button or #/js
@@ -1538,6 +1579,9 @@
     return {clicked,before,url};
   }
   async function settled() {
+    // A site that knows when it has stopped redrawing says so itself.
+    const own = await Promise.resolve(ask('settled', document, toolkit())).catch(() => null);
+    if (own === true) return {settled:true};
     if (document.readyState !== 'complete') throw new Error('Page is still loading. Retry after it finishes.');
     return new Promise(resolve => {
       let quiet, observer;

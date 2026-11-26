@@ -40,3 +40,20 @@ Each hook is given the scanner's small helpers as its last argument (text, visib
 comboInput). How a value is actually typed, chosen and committed stays general and is chosen by
 `kind`, because those mechanics are shared by every site that draws a control that way.
 
+A file may take over a whole step of the run. Each is optional, each is asked only where that
+site's markup is, and the general rules run when a file does not answer.
+
+jd(doc)                    read this site's posting itself: {title, company, description}
+blocker(doc)               a screen only this site puts up: {kind, message}
+field(field, el)           its last word on one question (its text, type, whether it is yours)
+fill(entry, item)          put the answer in its own control; true means it is in
+next(doc)                  the element this site moves on with
+submit(doc)                the element it finishes with
+settled(doc)               true once it has stopped redrawing
+
+Every hook is given a toolkit as its last argument: text, ownText, visible, ariaName, comboInput,
+label, cleanLabel, pause, setValue(el, value), click(el), waitFor(check). So a file can read and
+fill its own site without reaching into the scanner, and a site that shares nothing with ordinary
+HTML forms - questions as divs, answers as tiles, a link instead of a Next button - is taught by
+one file. There is a fixture of exactly that shape in scripts/verify-question-scan.cjs.
+
