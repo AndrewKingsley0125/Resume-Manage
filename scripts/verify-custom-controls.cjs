@@ -2,12 +2,6 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const assert=require('node:assert/strict');
-// The job-site rule files, as the browser injects them before the page tools.
-function siteRulesSource() {
-  const dir = path.join(__dirname, '../chrome-extension/sites');
-  return fs.readdirSync(dir).filter(name => name.endsWith('.js')).map(name => fs.readFileSync(path.join(dir, name), 'utf8')).join(';') + ';';
-}
-
 if(!process.versions.electron) {
   const {spawnSync}=require('node:child_process');
   const env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
@@ -77,7 +71,7 @@ app.whenReady().then(async()=>{
       const mask=text('mask','Masked phone');mask.oninput=()=>{const digits=mask.value.replace(/\\D/g,'');if(digits.length===10)mask.value='('+digits.slice(0,3)+') '+digits.slice(3,6)+'-'+digits.slice(6);};
     })()`);
     await win.webContents.executeJavaScript(fs.readFileSync(path.join(__dirname,'../chrome-extension/page-main.js'),'utf8'));
-    await win.webContents.executeJavaScript(siteRulesSource()+fs.readFileSync(path.join(__dirname,'../chrome-extension/page-tools.js'),'utf8'));
+    await win.webContents.executeJavaScript(fs.readFileSync(path.join(__dirname,'../chrome-extension/page-tools.js'),'utf8'));
     let scan=await win.webContents.executeJavaScript('ResumeApplyPage.scan()');
     const originalIds=scan.fields.map(field=>field.id);
     assert.deepEqual(scan.fields.find(field=>field.label==='State').options,[]);

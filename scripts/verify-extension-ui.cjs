@@ -2,7 +2,6 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
-
 if (!process.versions.electron) {
   const {spawnSync} = require('node:child_process');
   const env = {...process.env};delete env.ELECTRON_RUN_AS_NODE;
@@ -11,11 +10,6 @@ if (!process.versions.electron) {
 }
 const {app,BrowserWindow,ipcMain,session} = require('electron');
 const assert = require('node:assert/strict');
-// The job-site rule files, as the browser injects them before the page tools.
-function siteRulesSource() {
-  const dir = path.join(__dirname, '../chrome-extension/sites');
-  return fs.readdirSync(dir).filter(name => name.endsWith('.js')).map(name => fs.readFileSync(path.join(dir, name), 'utf8')).join(';') + ';';
-}
 const root = path.resolve(__dirname,'..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(),'resume-extension-ui-'));
 app.setPath('userData',temp);
@@ -58,7 +52,7 @@ app.whenReady().then(async () => {
       return new Response(url.hostname==='chatgpt.com'?chatFixture:fixture,{headers:{'Content-Type':'text/html'}});
     });
     const page = await windowFor();await page.loadURL('https://jobs.example.test/job');
-    await page.webContents.executeJavaScript(siteRulesSource()+fs.readFileSync(path.join(root,'chrome-extension/page-tools.js'),'utf8'));
+    await page.webContents.executeJavaScript(fs.readFileSync(path.join(root,'chrome-extension/page-tools.js'),'utf8'));
     const job = await page.webContents.executeJavaScript('ResumeApplyPage.job()');assert.equal(job.company,'Acme');assert.ok(job.description.includes('Build reliable'));
     const scan = await page.webContents.executeJavaScript('ResumeApplyPage.scan()');
     assert.ok(scan.fields.some(f=>f.label==='First name'));

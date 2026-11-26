@@ -12,11 +12,8 @@ if(!process.versions.electron) {
   process.exit(result.status || (result.error?1:0));
 }
 const {app,BrowserWindow,session}=require('electron');
-const extensionDir = path.join(__dirname, '../chrome-extension');
-// The job-site rule files register themselves before the page tools, as the browser injects them.
-const siteRules = fs.readdirSync(path.join(extensionDir, 'sites')).filter(name => name.endsWith('.js')).map(name => fs.readFileSync(path.join(extensionDir, 'sites', name), 'utf8')).join(';') + ';';
-const tools = siteRules + fs.readFileSync(path.join(extensionDir, 'page-tools.js'), 'utf8');
 app.setPath('userData',fs.mkdtempSync(path.join(os.tmpdir(),'resume-question-scan-')));
+const tools=fs.readFileSync(path.join(__dirname,'../chrome-extension/page-tools.js'),'utf8');
 
 const radios=name=>`<label><input type="radio" name="${name}" value="y">Yes</label><label><input type="radio" name="${name}" value="n">No</label>`;
 const labels=fields=>fields.map(field=>field.label);
@@ -346,41 +343,6 @@ const cases=[
     fill:`()=>[]`,
     after:`()=>({blocked:ResumeApplyPage.blocker()?.kind||'',put:ResumeApplyPage.fillCode('483920')})`,
     check:result=>{assert.equal(result.after.blocked,'');assert.equal(result.after.put.filled,false);}},
-  // The promise the per-site files make: a site the general rules cannot read at all is taught
-  // by one file. This fixture registers such a file at run time - questions drawn as divs, answers
-  // as tiles, no form element anywhere - and checks the scan, the fill and the move on.
-  {name:'one site file can read, fill and move on through a site the general rules cannot',
-    html:`<div class="xy-app"><div class="xy-q" data-q="why"><div class="xy-title">Why this company?</div>
-      <div class="xy-box" contenteditable="true"></div></div>
-      <div class="xy-q" data-q="auth"><div class="xy-title">Are you authorized to work?</div>
-      <span class="xy-tile" data-value="yes">Yes</span><span class="xy-tile" data-value="no">No</span></div>
-      <a class="xy-next" href="#">Keep going</a></div>`,
-    setup:`(globalThis.ResumeApplySites = globalThis.ResumeApplySites || []).push({
-      name: 'xyhire',
-      host: /xyhire\\.test$/,
-      marker: '.xy-app',
-      blocks: '.xy-q',
-      titles: '.xy-title',
-      optionButtons: '.xy-tile',
-      next: doc => doc.querySelector(".xy-next"),
-      fill(entry, item, api) {
-        const box = entry.el.closest(".xy-q")?.querySelector(".xy-box");
-        if (!box || entry.field.type !== "textarea") return null;
-        box.textContent = String(item.answer);
-        return true;
-      },
-    });`,
-    fill:`fields=>[{...fields.find(field=>field.type==='textarea'),answer:'Because of the platform work.'}]`,
-    after:`()=>({typed:document.querySelector(".xy-box").textContent,moved:ResumeApplyPage.clickNext()})`,
-    check:result=>{
-      // Both questions are read, with the text its own markup carries.
-      assert.deepEqual(result.fields.map(field=>field.label),['Why this company?','Are you authorized to work?']);
-      assert.equal(result.fields[1].type,'radio');
-      assert.deepEqual(result.fields[1].options,['Yes','No']);
-      // The file put the answer in its own box, and named the link it moves on with.
-      assert.equal(result.after.typed,'Because of the platform work.');
-      assert.deepEqual(result.after.moved,{clicked:'Keep going'});
-    }},
   // After a submit attempt, "the form is gone" is what tells the background the application
   // went through when the site prints nothing. A step that merely came next must not read that
   // way, or a job still being applied for is marked Done and its windows close.
