@@ -159,7 +159,7 @@ async function ensureRun(id) {
 // Every job site with rules of its own has a file in sites/; they register themselves before
 // page-tools.js, which picks the one matching the page it is on. Adding a site is adding a file
 // there and its name here.
-const SITE_RULES = ['greenhouse','ashby','lever','workday','workable','icims','bamboohr','rippling','recruiterflow','dover','gem','comeet','hibob','oracle','deel'];
+const SITE_RULES = ['greenhouse','ashby','lever','workday','workable','icims','successfactors','paylocity','bamboohr','rippling','recruiterflow','dover','gem','comeet','hibob','oracle','deel'];
 const PAGE_FILES = [...SITE_RULES.map(name => `sites/${name}.js`), 'page-tools.js'];
 const jobPath = id => '/v1/jobs/' + encodeURIComponent(id);
 // Saved answers for each profile and site, kept across jobs. Writes are queued

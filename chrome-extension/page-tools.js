@@ -1,5 +1,5 @@
 (() => {
-  const version=47;
+  const version=48;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -32,7 +32,26 @@
   // file of its own is read by the general rules below. Anything a file leaves out falls back to
   // those, so a file may hold as little as a name and a host (sites/README.md).
   const GENERAL = {name:'generic', description:'article, main', title:'h1', form:'form'};
-  const rule = (globalThis.ResumeApplySites || []).find(site => site && site.host instanceof RegExp && site.host.test(location.hostname));
+  const registered = () => (globalThis.ResumeApplySites || []).filter(Boolean);
+  const hostRule = () => registered().find(site => site.host instanceof RegExp && site.host.test(location.hostname));
+  // A site's rules follow its markup, not only its hostname: an ATS inside an employer's own
+  // page or in an iframe is the same ATS, and its questions are read the same way. Each file may
+  // name a `marker` - the markup that says "this is me" - and its rules are used wherever that
+  // markup is. Checked again now and then, because a page draws its form after it loads.
+  let matched = [], matchedAt = 0;
+  function sites() {
+    if (Date.now() - matchedAt < 1000) return matched;
+    matchedAt = Date.now();
+    const here = hostRule();
+    matched = registered().filter(site => site === here || typeof site.marker === 'string' && (() => {
+      try {return !!document.querySelector(site.marker);} catch (_) {return false;}
+    })());
+    return matched;
+  }
+  // One selector list from the general rules and every site whose rules apply here. A site that
+  // is not on this page adds nothing, so the list is exactly what it was before these files.
+  const selectorsFor = (name, general) => [general, ...sites().map(site => site[name]).filter(value => typeof value === 'string' && value)].join(', ');
+  const rule = hostRule();
   const adapter = [rule?.host || null, rule?.name || GENERAL.name, rule?.description || GENERAL.description,
     rule?.title || GENERAL.title, rule?.form || GENERAL.form, rule?.sections === true];
   // The user's own last click or key press. Everything the extension does is
@@ -67,13 +86,13 @@
     }
     return value.replace(/[ \t ]+\n/g, '\n').replace(/\n[ \t ]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   }
-  // Job board containers: iCIMS (.iCIMS_JobContainer), SAP SuccessFactors career sites (.jobDisplay)
-  // and Paylocity (.job-preview-details).
-  // They also hold Apply and Share buttons, FAQ links, footers and inline styles: those are left out.
-  const BOARD_EXTRAS = '.iCIMS_JobOptions, .iCIMS_JobOptionsMobile, .iCIMS_Action_Button, .iCIMS_BroadcastJob, .iCIMS_Faq_Link, .iCIMS_PageFooter, .iCIMS_Navigation, .iCIMS_ErrorMsg, .iCIMS_Message, .iCIMS_Logo, .iCIMS_NoDisplay, .applylink, .btn-social-apply, .social-icons, #unifyJobFooter, .mobile-apply-btn, .preview-bottom-apply-btn, .apply-link-marker, .powered-by-paylo, [class*="aria-"][class*="-hidden"], script, style, button';
+  // A posting that sits in a job board's own container, on any employer's domain: each site file
+  // names its container (board) and the parts of it that are not the job description (boardExtras
+  // - Apply and Share buttons, FAQ links, footers), and the general list covers the rest.
+  const BOARD_EXTRAS = () => selectorsFor('boardExtras', '.applylink, .btn-social-apply, .social-icons, .mobile-apply-btn, .preview-bottom-apply-btn, .apply-link-marker, [class*="aria-"][class*="-hidden"], script, style, button');
   function boardText(container) {
     const copy = container.cloneNode(true);
-    copy.querySelectorAll(BOARD_EXTRAS).forEach(el => el.remove());
+    copy.querySelectorAll(BOARD_EXTRAS()).forEach(el => el.remove());
     return htmlText(copy.innerHTML);
   }
   // ---------- The job description on the page ----------
@@ -147,7 +166,8 @@
       if (posting && posting.description) break;
     }
     // Job boards whose posting sits in a container of their own, on any employer's domain.
-    const board = () => [...document.querySelectorAll('.iCIMS_JobContainer, .iCIMS_InfoMsg_Job, .jobDisplay, .job-preview-details')].filter(visible).sort((a,b) => text(b).length - text(a).length)[0];
+    const boards = selectorsFor('board', '').replace(/^,\s*/, '');
+    const board = () => boards ? [...document.querySelectorAll(boards)].filter(visible).sort((a,b) => text(b).length - text(a).length)[0] : null;
     const siteMatches = () => adapter[1] === 'generic' ? [] : [...document.querySelectorAll(adapter[2])].filter(visible);
     await expandDescription([board(), ...siteMatches(), ...document.querySelectorAll('[class*="description" i], [id*="description" i]')].slice(0,6));
     const boardDescription = board();
@@ -238,9 +258,14 @@
     }
     return '';
   }
+  // The block that holds one question, and where that block keeps its question text. A site file
+  // adds its own (Workday's formField blocks, Ashby's field entries); the general ones are the
+  // shapes every form shares.
+  const questionBlocks = () => selectorsFor('blocks', '.application-question, .form-group, fieldset, [role="group"], [role="radiogroup"]');
+  const questionTitles = () => selectorsFor('titles', 'legend, .application-label, .question-title, label');
   function label(el) {
-    const block = el.closest('[data-automation-id^="formField-"], .ashby-application-form-field-entry, .application-question, .form-group, fieldset, [role="group"], [role="radiogroup"]');
-    const blockLabel = block && text(block.querySelector('legend, .ashby-application-form-question-title, .application-label, .question-title, label'));
+    const block = el.closest(questionBlocks());
+    const blockLabel = block && text(block.querySelector(questionTitles()));
     const labelled = [...(el.labels || [])].map(ownText).join(' ');
     // A dropdown button's own name repeats its current choice (Workday: "Country United States
     // of America Required"), so the question is its <label>: the same text before and after a choice.
@@ -278,7 +303,7 @@
     const common=members.length>1?group:null;
     for(let depth=0;group && depth<4 && !group.matches('form,body');group=group.parentElement,depth++) {
       if([...group.querySelectorAll(questionControls)].some(control=>!belongs(control)))break;
-      const title=[...group.querySelectorAll('legend,.application-label,.ashby-application-form-question-title,.question-title,label')].find(node=>!isOption(node) && text(node));
+      const title=[...group.querySelectorAll(questionTitles())].find(node=>!isOption(node) && text(node));
       const name=ariaName(group) || (title ? ownText(title) : '');
       if(name)return cleanLabel(name);
     }

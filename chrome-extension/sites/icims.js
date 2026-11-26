@@ -10,4 +10,9 @@
   title: '.iCIMS_Header, h1',
   form: '.iCIMS_ApplicationFormPage, #iCIMS_Content, form',
   notes: 'Saved answers for every iCIMS host are kept together under this name, as they are for the other ATSs.',
+  marker: '.iCIMS_JobContainer, .iCIMS_InfoMsg_Job, [class^="iCIMS_"]',
+  // The posting sits in this container on any employer's domain.
+  board: '.iCIMS_JobContainer, .iCIMS_InfoMsg_Job',
+  // Everything in that container that is not the job description.
+  boardExtras: '.iCIMS_JobOptions, .iCIMS_JobOptionsMobile, .iCIMS_Action_Button, .iCIMS_BroadcastJob, .iCIMS_Faq_Link, .iCIMS_PageFooter, .iCIMS_Navigation, .iCIMS_ErrorMsg, .iCIMS_Message, .iCIMS_Logo, .iCIMS_NoDisplay',
 });
