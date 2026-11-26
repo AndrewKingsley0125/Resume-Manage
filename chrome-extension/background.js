@@ -958,9 +958,15 @@ async function autoFillPage(id) {
         await page(run.jobTabId,'settled').catch(()=>{});
         return autoFillPage(id);
       }
-      // The panel checks back and carries on once the user has finished.
-      await saveRun(id,{autopilot:{...run.autopilot,waiting:blocked.kind}});
-      return {message:blocked.message,waiting:true};
+      // A CAPTCHA is not a reason to leave a page unfilled. Sites often put one beside the
+      // questions, and only you can solve it - but the questions beside it are still answered,
+      // so what is left for you is the CAPTCHA alone. The page stops before Next instead
+      // (advanceOrFinish checks again), where solving it is what the form is waiting for.
+      if(blocked.kind!=='captcha') {
+        // The panel checks back and carries on once the user has finished.
+        await saveRun(id,{autopilot:{...run.autopilot,waiting:blocked.kind}});
+        return {message:blocked.message,waiting:true};
+      }
     }
     await scanQuestions(id,{auto:true});
     let current=await getRun(id);
@@ -1103,7 +1109,9 @@ async function advanceOrFinish(id) {
       return autoFillPage(id);
     }
     await saveRun(id,{autopilot:{...autopilot,waiting:blocked.kind}});
-    return {message:blocked.message,waiting:true};
+    // What was answered before stopping, so the card says the page is done but for this.
+    const done=blocked.kind==='captcha' && autopilot.filled?` ${autopilot.filled} field${autopilot.filled===1?'':'s'} on this page ${autopilot.filled===1?'is':'are'} filled; only the CAPTCHA is left.`:'';
+    return {message:blocked.message+done,waiting:true};
   }
   if(!fields.length || autopilot.page>=AUTO_PAGES)return finishAutoFill(id);
   const counts=new Map();for(const field of fields)counts.set(field.frameId,(counts.get(field.frameId) || 0)+1);

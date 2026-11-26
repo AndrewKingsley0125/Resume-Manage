@@ -334,6 +334,29 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     const kept=await evaluate(`chrome.scripting.executeScript({target:{tabId:${live.run.jobTabId}},world:'MAIN',func:()=>({submitted:globalThis.submitted,why:document.querySelector('#why').value,mine:document.querySelector('#mine').value,blank2:document.querySelector('#blank2').value,first:document.querySelector('#first').value,resumes:document.querySelector('#resume').files.length})})`);
     assert.deepEqual({...kept[0].result,blank2:!!kept[0].result.blank2},{submitted:false,why:'My own answer',mine:'Typed by me',blank2:true,first:'Fixture',resumes:1});
     console.log('PASS: Auto-fill run again keeps answers you typed yourself and only asks about empty questions.');
+    // A CAPTCHA beside the questions is not a reason to leave the page unfilled: everything
+    // else is answered and only the CAPTCHA is left, with the form stopped before Next.
+    await evaluate(`chrome.scripting.executeScript({target:{tabId:${live.run.jobTabId}},func:()=>{
+      const form=document.querySelector('#first').form;
+      const box=document.createElement('textarea');box.id='beside';box.setAttribute('aria-label','What interests you about this team?');form.append(box);
+      const frame=document.createElement('iframe');frame.src='https://www.google.com/recaptcha/api2/anchor?k=test';
+      frame.width='304';frame.height='78';frame.style.width='304px';frame.style.height='78px';form.append(frame);
+    }})`);
+    const beside=await evaluate(`chrome.runtime.sendMessage({action:'auto',id:${JSON.stringify(job.id)}})`);
+    assert.equal(beside.ok,true,JSON.stringify(beside));
+    for(let attempt=0;attempt<40;attempt++) {
+      await evaluate(`chrome.runtime.sendMessage({action:'pollAnswers',id:${JSON.stringify(job.id)}})`);
+      autoRun=(await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`)).run;
+      if(autoRun.autopilot?.waiting || !autoRun.autopilot)break;
+      await delay(500);
+    }
+    const withCaptcha=await evaluate(`chrome.scripting.executeScript({target:{tabId:${live.run.jobTabId}},world:'MAIN',func:()=>({answered:document.querySelector('#beside').value,submitted:globalThis.submitted})})`);
+    assert.ok(withCaptcha[0].result.answered,'the question beside the CAPTCHA was left empty');
+    assert.equal(withCaptcha[0].result.submitted,false,'the form was submitted with a CAPTCHA unsolved');
+    assert.equal(autoRun.autopilot?.waiting,'captcha',JSON.stringify(autoRun.autopilot));
+    // Solved: the form carries on from where it stood.
+    await evaluate(`chrome.scripting.executeScript({target:{tabId:${live.run.jobTabId}},func:()=>{const frame=document.querySelector('iframe');if(frame)frame.remove();}})`);
+    console.log('PASS: a CAPTCHA beside the questions leaves only the CAPTCHA for you.');
     // A dropdown that opens on a real option is the site's default, not an answer: it is asked.
     // One moved off its default is kept.
     await evaluate(`chrome.scripting.executeScript({target:{tabId:${live.run.jobTabId}},func:()=>{const form=document.querySelector('#first').form;
