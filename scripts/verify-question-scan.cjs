@@ -412,6 +412,45 @@ input.addEventListener('keydown',event=>{
     html:`<form><label>Email<input name="e"></label><button type="submit">Continue and submit</button></form>`,
     nextBtn:true,
     check:button=>assert.equal(button,null)},
+  // A site that wants an account: applying as a guest comes first, then making one, and only a
+  // site that already has one is signed in to. The password never comes from the page.
+  {name:'a guest way through is taken before any account',
+    html:`<div><h1>Before you apply</h1><button type="button" id="guest">Continue as guest</button><button type="button" id="signin">Sign in</button></div>`,
+    fill:`()=>[]`,
+    after:`async()=>{const page=ResumeApplyPage.authPage();const done=await ResumeApplyPage.fillAuth({email:'a@b.c',password:'x'});return {page,done};}`,
+    check:result=>{
+      assert.equal(result.after.page.kind,'guest');
+      assert.equal(result.after.done.done,true);
+      assert.equal(result.after.done.clicked,'Continue as guest');
+    }},
+  {name:'a sign-up page is filled, its terms accepted, and its own button pressed',
+    html:`<form><h2>Create an account</h2><label>Email<input type="email" id="e"></label><label>Password<input type="password" id="p"></label><label>Confirm password<input type="password" id="p2"></label><label><input type="checkbox" id="terms">I agree to the terms</label><button type="submit">Create account</button></form>`,
+    fill:`()=>[]`,
+    after:`async()=>{const page=ResumeApplyPage.authPage();const done=await ResumeApplyPage.fillAuth({email:'me@example.test',password:'Secret1!'});
+      return {page,done,email:document.getElementById('e').value,first:document.getElementById('p').value,second:document.getElementById('p2').value,terms:document.getElementById('terms').checked};}`,
+    check:result=>{
+      assert.equal(result.after.page.kind,'signup');
+      assert.equal(result.after.done.clicked,'Create account');
+      assert.equal(result.after.email,'me@example.test');
+      assert.equal(result.after.first,'Secret1!');
+      assert.equal(result.after.second,"Secret1!","the confirm box was left empty");
+      assert.equal(result.after.terms,true,"the terms were not accepted");
+    }},
+  {name:'a sign-in page is recognised as one, not as making an account',
+    html:`<form><h2>Sign in to apply</h2><label>Email<input type="email" id="e"></label><label>Password<input type="password" id="p"></label><button type="submit">Sign in</button></form>`,
+    fill:`()=>[]`,
+    after:`async()=>{const page=ResumeApplyPage.authPage();const done=await ResumeApplyPage.fillAuth({email:'me@example.test',password:'Secret1!'});
+      return {page,done,email:document.getElementById('e').value};}`,
+    check:result=>{
+      assert.equal(result.after.page.kind,'signin');
+      assert.equal(result.after.done.clicked,'Sign in');
+      assert.equal(result.after.email,'me@example.test');
+    }},
+  {name:'an ordinary application page is not taken for a sign-in',
+    html:`<form><label>First name<input name="f"></label><label>Why us?<textarea name="w"></textarea></label></form>`,
+    fill:`()=>[]`,
+    after:`()=>ResumeApplyPage.authPage()`,
+    check:result=>assert.equal(result.after,null)},
   // After a submit attempt, "the form is gone" is what tells the background the application
   // went through when the site prints nothing. A step that merely came next must not read that
   // way, or a job still being applied for is marked Done and its windows close.

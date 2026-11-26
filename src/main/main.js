@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, screen, safeStorage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1367,6 +1367,34 @@ function appScreenArea(profileId) {
     return {left:Math.round(area.x), top:Math.round(area.y), width:Math.round(area.width), height:Math.round(area.height)};
   } catch (_) {return null;}
 }
+// ---------- The password job sites are signed in with ----------
+// Never in profiles.json: encrypted with the operating system's own key store (Electron's
+// safeStorage, which uses the Windows credential store, the macOS keychain or the Linux keyring)
+// and kept in a file of its own. A profile that travels - to the browser, to ChatGPT, to a
+// backup - never carries it. Without an encrypting key store the app refuses to keep it at all
+// rather than write it in the clear.
+const credentialsPath = () => path.join(app.getPath('userData'), 'site-credentials.json');
+function readCredentials() {
+  try {return JSON.parse(fs.readFileSync(credentialsPath(), 'utf8')) || {};} catch (_) {return {};}
+}
+function sitePassword(profileId) {
+  const saved = readCredentials()[profileId];
+  if (!saved || typeof saved !== 'string') return '';
+  try {return safeStorage.decryptString(Buffer.from(saved, 'base64'));} catch (_) {return '';}
+}
+function saveSitePassword(profileId, password) {
+  if (!profileId) return {error:'Choose a profile first.'};
+  const all = readCredentials();
+  if (!String(password || '')) {
+    delete all[profileId];
+    fs.writeFileSync(credentialsPath(), JSON.stringify(all, null, 2), {encoding:'utf8', mode:0o600});
+    return {saved:false};
+  }
+  if (!safeStorage.isEncryptionAvailable()) return {error:'This computer has no key store to encrypt the password with, so it is not saved. Sign in to job sites yourself.'};
+  all[profileId] = safeStorage.encryptString(String(password)).toString('base64');
+  fs.writeFileSync(credentialsPath(), JSON.stringify(all, null, 2), {encoding:'utf8', mode:0o600});
+  return {saved:true};
+}
 function createWindow() {
   const win = new BrowserWindow({
     width: 1200,
@@ -1414,6 +1442,8 @@ app.whenReady().then(async () => {
     // Whether this company's folder is already taken by another application, so a company typed
     // for a job that has not exported yet is refused there rather than at the export.
     appArea: appScreenArea,
+    // Read when a job reaches a sign-in or sign-up page, and never sent with anything else.
+    sitePassword,
     companyTaken: (profile, company) => {
       const saveFolder = profile && profile.saveFolder;
       if (!saveFolder) return '';
@@ -1478,6 +1508,9 @@ app.whenReady().then(async () => {
     }
   });
   ipcMain.handle('extension:setCompany', (_event, args) => extensionBridge.setCompany(args.profileId, args.jobId, args.company));
+  // The password job sites are signed in with: saved encrypted, never read back to the screen.
+  ipcMain.handle('extension:setSitePassword', (_event, args) => saveSitePassword(args && args.profileId, args && args.password));
+  ipcMain.handle('extension:hasSitePassword', (_event, profileId) => !!sitePassword(typeof profileId === 'string' ? profileId : ''));
   // Automatic mode belongs to one window at a time, so two windows never send the same job.
   ipcMain.handle('extension:claim', (event, profileId) => claimProfile(typeof profileId === 'string' ? profileId : '', BrowserWindow.fromWebContents(event.sender)));
   ipcMain.handle('extension:release', (event, profileId) => releaseProfile(typeof profileId === 'string' ? profileId : '', BrowserWindow.fromWebContents(event.sender)));

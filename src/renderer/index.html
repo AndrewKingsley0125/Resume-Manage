@@ -400,6 +400,13 @@
                 <button id="extension-copy-code" class="btn btn-primary btn-sm" type="button">Copy code</button>
                 <button id="extension-rotate-code" class="btn btn-ghost btn-sm" type="button">New code</button>
               </div>
+              <div class="ext-pairing-row mt-2 flex flex-wrap items-center gap-2">
+                <label class="ext-pairing-label text-[13px] text-muted" for="extension-site-password">Password for job-site accounts</label>
+                <input id="extension-site-password" class="min-w-0 max-w-[260px] flex-[1_1_180px] rounded-lg border border-line bg-bg px-2.5 py-1.5 text-[13px] leading-[1.4] text-ink outline-none" type="password" autocomplete="new-password" placeholder="Not saved" />
+                <button id="extension-save-password" class="btn btn-ghost btn-sm" type="button">Save password</button>
+                <span id="extension-password-state" class="text-[12px] text-muted"></span>
+              </div>
+              <p class="muted small mb-0 mt-2">A site that wants an account is applied to as a guest where it offers one; otherwise an account is made with this profile's email address and the password above, and a site that already has one is signed in to. The password is kept in this computer's own key store, never in the profile file, and is never sent to ChatGPT.</p>
               <p class="muted small mb-0 mt-2">Enter it in the extension's side panel. A browser paired with this code runs only this profile's jobs; use a separate Chrome profile for each person.</p>
             </details>
             <p id="extension-bridge-notice" class="ext-notice mb-0 mt-2 rounded-[10px] bg-accent-ring px-3 py-2 text-[13px] leading-normal" role="status">Checking local connection service...</p>

@@ -346,6 +346,35 @@ test('a job detail says whether it runs hands-off', async t => {
   delete profiles[0].autoPilot;
 });
 
+// The password job sites are signed in with travels on its own, only when a job asks for it at
+// a sign-in page: it is never part of a job's details, and the job records that it was used.
+test('sign-in details are given only when asked for, and never with the job', async t => {
+  const s = await service(t,{sitePassword:profileId => profileId === 'p1' ? 'kept-secret' : ''});
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  // Nothing that carries the job carries the password.
+  const detail = await s.send('/v1/jobs/'+job.id,undefined,one.token);
+  assert.equal(JSON.stringify(detail.body).includes('kept-secret'),false);
+  assert.equal(JSON.stringify(s.bridge.dashboard('p1')).includes('kept-secret'),false);
+  const asked = await s.send('/v1/jobs/'+job.id+'/credentials',undefined,one.token);
+  assert.equal(asked.status,200,JSON.stringify(asked.body));
+  assert.equal(asked.body.password,'kept-secret');
+  assert.equal(asked.body.email,'');
+  // Using it is written into the job's history, without the password itself.
+  const after = s.bridge.dashboard('p1').jobs.find(item => item.id === job.id);
+  assert.match(after.events.at(-1).text,/Sign-in details given to/);
+  assert.equal(after.events.at(-1).text.includes('kept-secret'),false);
+});
+
+test('a profile with no saved password is told to sign in itself', async t => {
+  const s = await service(t);
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  const asked = await s.send('/v1/jobs/'+job.id+'/credentials',undefined,one.token);
+  assert.equal(asked.status,409);
+  assert.match(asked.body.error,/No sign-in password/);
+});
+
 test('the company you typed is the one the resume export is given', async t => {
   const seen = [];
   // As the app's exporter does: the company typed for this job wins over the resume JSON's,

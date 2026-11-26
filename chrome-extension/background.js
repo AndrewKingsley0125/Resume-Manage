@@ -880,6 +880,66 @@ async function fillEmailedCode(id, run) {
   chrome.runtime.sendMessage({event: 'fill-progress', id, message: filled.filled ? `Entered the code${from}.` : `The emailed code${from} could not be entered: ${filled.message}`}).catch(() => {});
   return !!filled.filled;
 }
+// ---------- A site that wants an account ----------
+// Applying as a guest comes first: it leaves no account behind. Where a site insists, an account
+// is made with the address and password kept in Resume Manager, and a site that already has one
+// is signed in to instead. Tried once for each page: a password a site keeps refusing is a
+// locked account waiting to happen, so the second refusal hands the job back with what the site
+// said. The password is asked for only here, is never written to the run, and never reaches
+// ChatGPT - the questions it answers never include one.
+async function signInToSite(id, run) {
+  const page = await page_(run, 'authPage');
+  if (!page) return false;
+  const already = (run.authTried || []).includes(pageKeyOf(run));
+  if (page.kind === 'guest') {
+    const went = await page_(run, 'fillAuth', [{}]);
+    if (went?.done) {
+      chrome.runtime.sendMessage({event:'fill-progress', id, message:`Applying as a guest ("${went.clicked}").`}).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+  if (already) return false;
+  let credentials;
+  try {credentials = await request(jobPath(id) + '/credentials');}
+  catch (error) {
+    chrome.runtime.sendMessage({event:'fill-progress', id, message:`This site wants an account: ${error.message}`}).catch(() => {});
+    return false;
+  }
+  await saveRun(id, {authTried:[...new Set([...(run.authTried || []), pageKeyOf(run)])]});
+  const done = await page_(run, 'fillAuth', [credentials]);
+  if (!done?.done) {
+    chrome.runtime.sendMessage({event:'fill-progress', id, message:`The sign-in could not be filled: ${done?.message || 'the page changed'}`}).catch(() => {});
+    return false;
+  }
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  await waitComplete(run.jobTabId).catch(() => {});
+  await page(run.jobTabId, 'settled').catch(() => {});
+  // Still asking: the site refused. An account it says it already has is signed in to instead,
+  // which is the one retry this ever makes.
+  const after = await page_(run, 'authPage');
+  if (after && after.kind !== 'guest') {
+    const said = await page_(run, 'authError') || '';
+    if (done.kind === 'signup' && /exist|already|registered|taken|in use/i.test(said)) {
+      const back = await page_(run, 'fillAuth', [credentials]);
+      if (back?.done) {
+        chrome.runtime.sendMessage({event:'fill-progress', id, message:`This site already had an account for ${credentials.email}; signed in instead.`}).catch(() => {});
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        return true;
+      }
+    }
+    chrome.runtime.sendMessage({event:'fill-progress', id, message:said ? `The site did not accept the sign-in: ${said}` : 'The site is still asking for an account. Sign in on the page; auto-fill carries on.'}).catch(() => {});
+    return false;
+  }
+  chrome.runtime.sendMessage({event:'fill-progress', id, message:done.kind === 'signup' ? `Made an account for ${credentials.email} on this site.` : `Signed in as ${credentials.email}.`}).catch(() => {});
+  return true;
+}
+// The page a job stands on now, so a sign-in is tried once per page rather than in a loop.
+function pageKeyOf(run) {return String(run.jobTabId || '') + '|' + String(run.autopilot?.page || 0);}
+// Runs one of the page tools on the job's own tab, with nothing thrown back at the caller.
+async function page_(run, method, args = []) {
+  try {return await page(run.jobTabId, method, args);} catch (_) {return null;}
+}
 async function autoFillPage(id) {
   const run=await getRun(id);
   try {
@@ -888,6 +948,13 @@ async function autoFillPage(id) {
       // A code the site emailed can be read in this browser's own Gmail and typed in, so the
       // job carries on instead of waiting for you (see fillEmailedCode).
       if(blocked.kind==='verification-code' && await fillEmailedCode(id,run)) {
+        await page(run.jobTabId,'settled').catch(()=>{});
+        return autoFillPage(id);
+      }
+      // A site that wants an account: as a guest where it offers one, otherwise with the
+      // account Resume Manager keeps for this profile (see signInToSite).
+      if(blocked.kind==='login' && await signInToSite(id,run)) {
+        await waitComplete(run.jobTabId).catch(()=>{});
         await page(run.jobTabId,'settled').catch(()=>{});
         return autoFillPage(id);
       }
@@ -1027,6 +1094,11 @@ async function advanceOrFinish(id) {
     // The same as on the way in: a code this browser's Gmail holds is typed in, and the page
     // is read again, rather than handing the job back to you for it.
     if(blocked.kind==='verification-code' && await fillEmailedCode(id,run)) {
+      await page(run.jobTabId,'settled').catch(()=>{});
+      return autoFillPage(id);
+    }
+    if(blocked.kind==='login' && await signInToSite(id,run)) {
+      await waitComplete(run.jobTabId).catch(()=>{});
       await page(run.jobTabId,'settled').catch(()=>{});
       return autoFillPage(id);
     }

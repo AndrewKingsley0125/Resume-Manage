@@ -18,7 +18,7 @@ const autoPilot = profile => {const count = Math.trunc(Number(profile && profile
 const fail = (message, status = 400, code = '') => Object.assign(new Error(message), {status, ...(code ? {code} : {})});
 const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
 
-function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, now = Date.now}) {
+function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, sitePassword = () => '', now = Date.now}) {
   let state = {connections:[], jobs:[]};
   let server = null, error = '';
   const busy = new Set();
@@ -247,6 +247,18 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         resume:{company:(job.resume && job.resume.company) || '', title:(job.resume && job.resume.title) || ''},
         exportedAt:(stamp && stamp.at) || null, fromCurrentJd, source:(stamp && stamp.source) || ''};
     }
+    // The account this profile uses on job sites, asked for only when a job is standing at a
+    // sign-in or sign-up page. It is never part of the job's details, so nothing that carries a
+    // job around carries the password: the browser asks for it at the moment it is needed, and
+    // the job's history records that it was used, never what it is.
+    if (kind === 'credentials') {
+      const profile = profileFor(job);
+      const password = String(sitePassword(job.profileId) || '');
+      if (!password) throw fail('No sign-in password is saved for this profile. Add one in Resume Manager, or sign in yourself.', 409);
+      logEvent(job, `Sign-in details given to ${client.name || 'the browser'} for ${(() => {try {return new URL(job.url).hostname;} catch (_) {return 'the job site';}})()}`);
+      persist();
+      return {email:String(profile.email || '').trim(), password, firstName:String(profile.firstName || '').trim(), lastName:String(profile.lastName || '').trim()};
+    }
     // What the job is doing right now, for the app's status view. Allowed during other work.
     if (kind === 'progress') {
       const level = ['attention','busy','idle'].includes(body.level) ? body.level : 'idle';
@@ -416,8 +428,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         client.lastSeen = now();
         return reply(200,clientState(client));
       }
-      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|progress|command-result))?$/.exec(req.url);
-      if (!match || req.method !== (!match[2] || match[2]==='docx' ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result))?$/.exec(req.url);
+      if (!match || req.method !== (!match[2] || ['docx','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
     } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
   }

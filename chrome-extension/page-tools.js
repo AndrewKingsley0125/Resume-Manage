@@ -1,5 +1,5 @@
 (() => {
-  const version=48;
+  const version=49;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -1380,6 +1380,95 @@
     return {status:'failed',message:'The site did not keep resume.docx.'};
   }
   // Screens only the user can get past. Invisible reCAPTCHA badges don't count.
+  // ---------- Signing in, signing up, or going on as a guest ----------
+  // A site that wants an account before it takes an application. Applying as a guest is always
+  // preferred: it leaves no account behind. Otherwise an account is made, and only a site that
+  // already has one is signed in to. Nothing here is ever logged or sent anywhere: the page is
+  // told what to do, and the answer says only what was done.
+  const GUEST = /\b(?:continue|apply|proceed|carry on)\b[^.]{0,20}\bas (?:a )?guest\b|\bguest (?:apply|application|checkout)\b|\bapply without (?:an )?account\b|\bwithout (?:creating|an) account\b|\bskip (?:sign|creating|account)/i;
+  const SIGN_UP = /\b(?:create|make|set up)\s+(?:a\s+|an\s+|your\s+)?account\b|\bsign\s?up\b|\bregister\b|\bjoin now\b|\bnew (?:user|account)\b/i;
+  const SIGN_IN = /\bsign\s?in\b|\blog\s?in\b|\blogin\b|\bcontinue with (?:your )?(?:email|account)\b/i;
+  const boxFor = (root, kinds) => [...root.querySelectorAll('input:not([type="hidden"])')].find(input => {
+    if (!visible(input) || input.disabled || input.readOnly) return false;
+    const hint = `${input.type} ${input.name} ${input.id} ${input.getAttribute('autocomplete') || ''} ${input.placeholder || ''} ${label(input)}`;
+    return kinds.test(hint);
+  }) || null;
+  // What this page is asking for, and the controls to do it with. Null when it asks for neither.
+  function authPage() {
+    const forms = [...document.querySelectorAll('form')].filter(visible);
+    const scope = forms.find(form => form.querySelector('input[type="password"]')) || document.body;
+    const named = el => (text(el) || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+    const controls = [...document.querySelectorAll('button,[role="button"],a[href],input[type="submit"],input[type="button"]')]
+      .filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+    // A guest way through, wherever it is on the page.
+    const guest = controls.find(el => GUEST.test(named(el)));
+    if (guest) return {kind:'guest', action:named(guest) || 'Continue as guest'};
+    const password = boxFor(scope, /password/i);
+    if (!password) return null;
+    const confirm = [...scope.querySelectorAll('input[type="password"]')].filter(visible)[1] || null;
+    const email = boxFor(scope, /email|user ?name/i);
+    if (!email) return null;
+    // Making an account: a second password box, or the page saying so where it acts.
+    const action = controls.filter(el => el.closest('form') === (scope.matches('form') ? scope : null) || !scope.matches('form'));
+    const upControl = action.find(el => SIGN_UP.test(named(el)));
+    const inControl = action.find(el => SIGN_IN.test(named(el)));
+    const heading = [...document.querySelectorAll('h1,h2,h3,legend,[role="heading"]')].filter(visible).map(named).join(' ');
+    const makesAccount = !!confirm || SIGN_UP.test(heading) || !!upControl && !inControl;
+    const control = makesAccount ? upControl || inControl : inControl || upControl;
+    return {
+      kind: makesAccount ? 'signup' : 'signin',
+      action: control ? named(control) : '',
+      // Only what the page asks for: a name is filled when it wants one, never invented.
+      wantsName: !!boxFor(scope, /first ?name|given ?name/i),
+      hasConfirm: !!confirm,
+    };
+  }
+  // Fills the sign-in or sign-up boxes and presses the page's own button. The values come from
+  // the app and are used here only; they are never written anywhere this script can be read from.
+  async function fillAuth(values = {}) {
+    const page = authPage();
+    if (!page) return {done:false, message:'This page is not asking for an account now.'};
+    const named = el => (text(el) || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+    const controls = [...document.querySelectorAll('button,[role="button"],a[href],input[type="submit"],input[type="button"]')]
+      .filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+    if (page.kind === 'guest') {
+      const guest = controls.find(el => GUEST.test(named(el)));
+      if (!guest) return {done:false, message:'The guest option went away.'};
+      setTimeout(() => clickChoice(guest), 50);
+      return {done:true, kind:'guest', clicked:named(guest)};
+    }
+    const forms = [...document.querySelectorAll('form')].filter(visible);
+    const scope = forms.find(form => form.querySelector('input[type="password"]')) || document.body;
+    const email = boxFor(scope, /email|user ?name/i);
+    const passwords = [...scope.querySelectorAll('input[type="password"]')].filter(input => visible(input) && !input.disabled && !input.readOnly);
+    if (!email || !passwords.length) return {done:false, message:'The sign-in boxes went away.'};
+    const put = (box, value) => {focusControl(box);setValue(box, String(value));blurControl(box);};
+    put(email, values.email || '');
+    for (const box of passwords.slice(0, 2)) put(box, values.password || '');
+    if (page.wantsName) {
+      const first = boxFor(scope, /first ?name|given ?name/i), last = boxFor(scope, /last ?name|surname|family ?name/i);
+      if (first && values.firstName && !first.value) put(first, values.firstName);
+      if (last && values.lastName && !last.value) put(last, values.lastName);
+    }
+    // Agreements on a sign-up page are accepted, as they are on an application form.
+    for (const box of [...scope.querySelectorAll('input[type="checkbox"]')].filter(visible)) {
+      if (!box.checked && /agree|accept|terms|privacy|consent/i.test(`${box.name} ${box.id} ${label(box)}`)) clickChoice(box);
+    }
+    const wanted = page.kind === 'signup' ? SIGN_UP : SIGN_IN;
+    const inScope = controls.filter(el => !scope.matches('form') || el.closest('form') === scope);
+    const button = inScope.find(el => wanted.test(named(el))) || inScope.find(el => el.matches('button[type="submit"],input[type="submit"]')) || null;
+    if (!button) return {done:false, message:'This page has no button to sign in with.'};
+    const clicked = named(button) || (page.kind === 'signup' ? 'Create account' : 'Sign in');
+    setTimeout(() => button.click(), 50);
+    return {done:true, kind:page.kind, clicked};
+  }
+  // What the page says went wrong, for a sign-in that did not go through.
+  function authError() {
+    const text_ = node => (node?.innerText || '').replace(/\s+/g, ' ').trim();
+    const spots = [...document.querySelectorAll('[role="alert"],[aria-live],.error,.alert,[class*="error" i],[class*="invalid" i]')].filter(visible);
+    const said = spots.map(text_).find(value => value && value.length < 300) || '';
+    return said;
+  }
   function blocker() {
     const onScreen=el=>{const box=el.getBoundingClientRect();return visible(el) && box.width>30 && box.height>30 && box.bottom>0 && box.right>0;};
     const captcha='iframe[src*="recaptcha/api2/bframe"],iframe[src*="recaptcha/enterprise/bframe"],iframe[src*="recaptcha/api2/anchor"]:not([src*="size=invisible"]),iframe[src*="recaptcha/enterprise/anchor"]:not([src*="size=invisible"]),iframe[src*="hcaptcha.com"],iframe[src*="challenges.cloudflare.com"]';
@@ -1649,5 +1738,5 @@
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,authError,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
 })();

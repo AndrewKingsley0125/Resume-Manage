@@ -1499,6 +1499,18 @@
     const codes = $('extension-email-codes');
     if (codes) {codes.checked = profile.emailCodes === true;codes.disabled = !saveSetting;}
   }
+  // Whether a password is saved for this profile's job-site accounts. The password itself is
+  // never read back: the screen only ever learns that one is there.
+  async function showPasswordState() {
+    const note = $('extension-password-state');
+    if (!note || !currentProfile || !window.api || !window.api.extensionHasSitePassword) return;
+    try {
+      const saved = await window.api.extensionHasSitePassword(currentProfile.id);
+      note.textContent = saved ? 'Saved on this computer' : 'Not saved';
+      const box = $('extension-site-password');
+      if (box) box.placeholder = saved ? 'Saved - type to replace' : 'Not saved';
+    } catch (_) { /* leave it as it is */ }
+  }
   async function setAutoPilot(count) {
     const limit = Math.min(10, Math.max(0, Math.trunc(Number(count) || 0)));
     try {
@@ -1535,6 +1547,7 @@
       const notice = $('extension-bridge-notice');
       if (notice) notice.hidden = !state.error && state.running && linked > 0 && online > 0;
       $('extension-pairing-code').value = state.pairingCode;
+      showPasswordState();
       const previous = $('extension-target').value;
       const options = own.map(client => {
         const option = document.createElement('option');option.value = client.id;option.textContent = `${client.name} (${client.connected ? 'online' : 'offline'})`;return option;
@@ -1581,7 +1594,20 @@
     $('extension-pairing')?.addEventListener?.('toggle', fitBoard);
     watchNote();
     if (window.api && window.api.extensionState) {
-      $('extension-copy-code').addEventListener('click', async () => {
+      $('extension-save-password')?.addEventListener('click', async () => {
+      const box = $('extension-site-password');
+      if (!box || !currentProfile) return;
+      try {
+        const result = await window.api.extensionSetSitePassword({profileId:currentProfile.id, password:box.value});
+        box.value = '';
+        if (result && result.error) $('extension-dispatch-status').textContent = result.error;
+        else $('extension-dispatch-status').textContent = result && result.saved
+          ? 'Password saved in this computer key store. A job site that wants an account is signed in to with it.'
+          : 'Password removed. Jobs now wait for you to sign in.';
+        await showPasswordState();
+      } catch (error) {$('extension-dispatch-status').textContent = error.message;}
+    });
+    $('extension-copy-code').addEventListener('click', async () => {
         try {await navigator.clipboard.writeText($('extension-pairing-code').value);$('extension-dispatch-status').textContent = 'Pairing code copied.';} catch (_) {$('extension-pairing-code').select();}
       });
       $('extension-rotate-code').addEventListener('click', async () => {try {await window.api.extensionRotateCode(currentProfile && currentProfile.id);await refreshConnections();} catch (e) {$('extension-dispatch-status').textContent = e.message;}});

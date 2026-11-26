@@ -8,6 +8,10 @@ contextBridge.exposeInMainWorld('api', {
   extensionCommand: args => ipcRenderer.invoke('extension:command', args),
   extensionReset: args => ipcRenderer.invoke('extension:reset', args),
   extensionSetCompany: args => ipcRenderer.invoke('extension:setCompany', args),
+  // The password job sites are signed in with. It is written to the operating system's key
+  // store and never read back, so the screen only ever knows whether one is saved.
+  extensionSetSitePassword: args => ipcRenderer.invoke('extension:setSitePassword', args),
+  extensionHasSitePassword: profileId => ipcRenderer.invoke('extension:hasSitePassword', profileId),
   // Automatic mode belongs to one window at a time: a board asks for its profile before running it.
   extensionClaim: profileId => ipcRenderer.invoke('extension:claim', profileId),
   extensionRelease: profileId => ipcRenderer.invoke('extension:release', profileId),
