@@ -348,6 +348,34 @@ test('a profile with no saved password is told to sign in itself', async t => {
   assert.match(asked.body.error,/No sign-in password/);
 });
 
+// Closing the app closes the windows it had a browser open. Every browser still connected is
+// told, and the app waits only a moment: one that does not answer keeps its windows rather than
+// holding the app open.
+test('closing tells the browsers, and waits only a moment for them', async t => {
+  const s = await service(t);
+  const one = await s.pair('One');
+  // A browser waiting on the events channel hears it there.
+  const waiting = s.send('/v1/events?after=',undefined,one.token);
+  const told = s.bridge.closeBrowserWindows({within:1500});
+  const heard = await waiting;
+  assert.equal(heard.status,200);
+  assert.equal(heard.body.closing,true,'the browser was not told the app is closing');
+  // Saying so lets the app close at once, rather than waiting out its own limit.
+  const started = Date.now();
+  await s.send('/v1/closed',{ok:true},one.token);
+  await told;
+  assert.ok(Date.now()-started < 1400,'the app waited although the browser had answered');
+});
+
+test('a browser that never answers does not hold the app open', async t => {
+  const s = await service(t);
+  await s.pair('Silent');
+  const started = Date.now();
+  await s.bridge.closeBrowserWindows({within:600});
+  const waited = Date.now()-started;
+  assert.ok(waited >= 500 && waited < 3000, `waited ${waited}ms`);
+});
+
 test('the company you typed is the one the resume export is given', async t => {
   const seen = [];
   // As the app's exporter does: the company typed for this job wins over the resume JSON's,

@@ -1620,6 +1620,21 @@ function runAppCommands(state) {
     })();
   }
 }
+// Everything this app had this browser open: each job's own window - the job page beside its
+// ChatGPT - and any Resume Apply window docked to it. Closed when the app closes, so nothing it
+// opened is left behind. Tabs you opened yourself are never touched, and a job whose windows
+// close this way is not ended: the board offers Reopen windows for it next time.
+async function closeAppWindows() {
+  const all = await runs();
+  for (const [id, run] of Object.entries(all)) {
+    if (!run) continue;
+    if (run.chatTabId) await chat(run.chatTabId,'stopResponseWatch').catch(() => {});
+    if (run.panelWindowId) await chrome.windows.remove(run.panelWindowId).catch(() => {});
+    const tabs = [run.jobTabId, run.chatTabId].filter(Number.isInteger);
+    if (tabs.length) await closeJobTabs(tabs).catch(() => {});
+    await saveRun(id,{jobTabId:null, chatTabId:null, panelWindowId:null, windowId:null, ready:false});
+  }
+}
 // Start over (from the app): close the job's tabs and details window, stop watching its
 // ChatGPT, forget its run, and tell the app it is done.
 // Chrome keeps a closed tab group as a saved group in your account. Taking the job's tabs out
@@ -1663,6 +1678,8 @@ function startWatcher() {
           const state = await request('/v1/events?after='+encodeURIComponent(cursor));
           // New jobs' windows open in the background: steps queued for jobs already open
           // start straight away instead of waiting for them.
+          // Resume Manager is closing: the windows it had this browser open go with it.
+          if (state.closing) {await closeAppWindows();await request('/v1/closed',{ok:true}).catch(() => {});return;}
           cursor = state.cursor || '';rememberAppArea(state);openNewAssignments(state).catch(() => {});runAppCommands(state);cleanUpJobs(state.cleanup || []);
           // Once per start: tell the app what each open job is really doing now, replacing
           // anything left over from before Chrome or the extension restarted.

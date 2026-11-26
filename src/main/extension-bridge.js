@@ -23,6 +23,10 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   let server = null, error = '';
   const busy = new Set();
   const eventWaiters = new Map();
+  // Closing: every browser running this app's jobs is told, so it can close the windows this
+  // app had it open, and the app waits a moment to hear that it has.
+  let closing = false;
+  let closedWaiters = null;
   if (statePath && fs.existsSync(statePath)) {
     try {
       const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -374,7 +378,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // The cursor changes when a job is assigned or a command is queued, so a waiting extension wakes.
     const queued = jobs.flatMap(j => pendingCommands(j).map(c => c.id)).join(',');
     const cleanup = (state.cleanup || []).filter(item => item.connectionId === client.id).map(item => item.jobId);
-    return {client:{...safeConnection(client),profileName:profileName(client.profileId)},jobs:jobs.map(summary),cleanup,appArea:screenArea(client.profileId),
+    return {client:{...safeConnection(client),profileName:profileName(client.profileId)},jobs:jobs.map(summary),cleanup,appArea:screenArea(client.profileId),...(closing ? {closing:true} : {}),
       cursor:(jobs.at(-1)?.id || '') + (queued ? '|' + queued : '') + (cleanup.length ? '|x' + cleanup.join(',') : '')};
   }
   function waitForAssignment(client, res) {
@@ -411,6 +415,14 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       if (req.url === '/v1/pair' && req.method === 'POST') return reply(200, pair(body, origin));
       const client = authenticate(req, origin);
       if (req.url === '/v1/state' && req.method === 'GET') return reply(200, clientState(client));
+      // The browser has closed the windows this app had it open, and is done.
+      if (req.url === '/v1/closed' && req.method === 'POST') {
+        if (closedWaiters) {
+          closedWaiters.waiting.delete(client.id);
+          if (!closedWaiters.waiting.size) closedWaiters.done();
+        }
+        return reply(200, {ok:true});
+      }
       // The browser closed a started-over job's tabs and forgot it.
       if (req.url === '/v1/cleanup-done' && req.method === 'POST') {
         state.cleanup = (state.cleanup || []).filter(item => !(item.connectionId === client.id && item.jobId === body.jobId));
@@ -441,9 +453,23 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     return server && server.address();
   }
   async function stop() {if (server) {const current = server;server = null;current.closeAllConnections();await new Promise(resolve => current.close(resolve));}}
+  // Tells every browser still connected that the app is closing, so the windows it opened for
+  // this app's jobs close with it, and waits only a moment for them: a browser that does not
+  // answer leaves its windows open, which is better than holding the app from closing.
+  async function closeBrowserWindows({within = 4000} = {}) {
+    if (!server || !server.listening) return;
+    closing = true;
+    const live = state.connections.filter(client => now() - client.lastSeen < 90000).map(client => client.id);
+    if (!live.length) return;
+    const told = new Promise(resolve => {closedWaiters = {waiting:new Set(live), done:resolve};});
+    // Every browser waiting on the long poll hears it now.
+    for (const [, waiting] of eventWaiters) for (const finish of [...waiting]) finish();
+    await Promise.race([told, new Promise(resolve => setTimeout(resolve, within))]);
+    closedWaiters = null;
+  }
   // Each exported job's resume folder and job link, so the Manage process table can show the
   // link of resumes exported before links were saved in the folder.
   const exportedLinks = () => state.jobs.filter(job => job.files && job.files.folder && job.url).map(job => ({folder:job.files.folder, url:job.url}));
-  return {start, stop, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks};
+  return {start, stop, closeBrowserWindows, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks};
 }
 module.exports = { createExtensionBridge, PORT };

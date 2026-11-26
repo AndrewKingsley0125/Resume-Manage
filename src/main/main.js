@@ -1430,6 +1430,17 @@ function createWindow() {
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) app.quit();
 app.on('second-instance', () => {if (app.isReady()) createWindow();});
+// The Chrome windows this app opened for its jobs close with it: the browsers are told, and
+// given a few seconds to do it. However the app is closed, it closes - a browser that does not
+// answer in time simply keeps its windows, and the board offers Reopen windows next time.
+let tidyingUp = false;
+app.on('before-quit', event => {
+  if (tidyingUp || !extensionBridge) return;
+  tidyingUp = true;
+  event.preventDefault();
+  extensionBridge.closeBrowserWindows().catch(() => {}).finally(() => app.quit());
+  setTimeout(() => app.quit(), 6000);
+});
 app.whenReady().then(async () => {
   // A second launch handed its window to the app already running (see second-instance).
   if (!singleInstance) return;

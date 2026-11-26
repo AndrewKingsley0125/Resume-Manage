@@ -410,6 +410,21 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     assert.equal(chatDeletes[0].url,'https://chatgpt.com/backend-api/conversation/'+conversation);
     assert.deepEqual(JSON.parse(chatDeletes[0].body),{is_visible:false});
     console.log("PASS: an ended job deletes its own ChatGPT conversation, and only that one, before its tabs close.");
+    // Last, because it ends the run: closing the app closes the windows it had this browser open.
+    // A job is sent, its windows open, and the app says it is closing; the job's tabs must go, and
+    // a tab the user opened must stay.
+    profile.extensionJobLinks.push('http://127.0.0.1:17373/fixture-closing');
+    const closingJob=bridge.assign(profile.id,'http://127.0.0.1:17373/fixture-closing',connection.id);
+    let closingRun;
+    for(let i=0;i<100;i++){closingRun=(await evaluate(`chrome.runtime.sendMessage({action:'state'})`))?.runs?.[closingJob.id];if(closingRun?.jobTabId && closingRun?.chatTabId)break;await delay(100);}
+    assert.ok(closingRun?.jobTabId,JSON.stringify(closingRun));
+    const mine=await evaluate(`chrome.tabs.create({url:'about:blank',active:false}).then(tab=>tab.id)`);
+    await bridge.closeBrowserWindows({within:8000});
+    let stillOpen=2;
+    for(let i=0;i<60;i++){stillOpen=await evaluate(`chrome.tabs.query({}).then(tabs=>tabs.filter(t=>[${closingRun.jobTabId},${closingRun.chatTabId}].includes(t.id)).length)`);if(!stillOpen)break;await delay(100);}
+    assert.equal(stillOpen,0,"the job's tabs were left open when the app closed");
+    assert.equal(await evaluate(`chrome.tabs.get(${mine}).then(()=>true,()=>false)`),true,'a tab the user opened was closed too');
+    console.log('PASS: closing the app closes the windows it opened, and nothing else.');
   } finally {
     if(socket && socket.readyState===WebSocket.OPEN){try{await send('Browser.close');}catch(_){}socket.close();}
     if(child && child.exitCode===null){await Promise.race([new Promise(resolve=>child.once('exit',resolve)),delay(3000)]);if(child.exitCode===null)child.kill();}
