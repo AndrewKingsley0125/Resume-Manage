@@ -14,7 +14,7 @@
     "debugger"
   ],
   "host_permissions": [
-    "http://127.0.0.1/*",
+    "http://127.0.0.1:17373/*",
     "https://chatgpt.com/*",
     "https://*/*",
     "http://*/*"

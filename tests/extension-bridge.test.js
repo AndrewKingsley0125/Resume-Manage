@@ -303,31 +303,6 @@ test('a company already taken by another application is refused as you type it',
 
 // Multiple monitors: the browser opens each job's window on the screen the app is on, instead
 // of wherever Chrome last had focus. The app's screen travels with every state the browser reads.
-// Two Resume Manager windows, one Chrome profile each: the second takes the next free port and
-// keeps its browsers and jobs in a file of its own, so neither writes over the other.
-test('a second window runs beside the first, on its own port and its own state', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'resume-bridge-ports-'));
-  const statePath = path.join(dir,'extension-bridge.json');
-  const make = () => createExtensionBridge({statePath,getProfiles:() => profiles,buildPrompt,exportResume:async () => ({})});
-  const first = make(), second = make();
-  t.after(async () => {await first.stop();await second.stop();fs.rmSync(dir,{recursive:true,force:true});});
-  const one = await first.start(), two = await second.start();
-  assert.equal(one.port,17373);
-  assert.equal(two.port,17374,'the second window did not take the next port');
-  assert.equal(first.dashboard('p1').running,true);
-  assert.equal(second.dashboard('p1').running,true);
-  assert.equal(second.dashboard('p1').port,17374);
-  // Each window issues its own pairing code, so a code only ever belongs to one of them.
-  assert.notEqual(first.dashboard('p1').pairingCode,second.dashboard('p1').pairingCode);
-  // A job sent from the second window is the second window's alone, in its own file.
-  const client = await (await fetch('http://127.0.0.1:17374/v1/pair',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({code:second.dashboard('p1').pairingCode,name:'Second Chrome'})})).json();
-  second.assign('p1','https://example.com/job',client.id);
-  assert.deepEqual(first.dashboard('p1').jobs.map(job => job.url),[]);
-  assert.deepEqual(second.dashboard('p1').jobs.map(job => job.url),['https://example.com/job']);
-  assert.ok(fs.existsSync(path.join(dir,'extension-bridge-17374.json')),'the second window kept no state file of its own');
-  assert.equal(fs.existsSync(statePath),false,"the second window wrote over the first window state");
-});
-
 test('the screen the app is on is sent to the browser, and only as plain numbers', async t => {
   let area = {left:1920, top:0, width:2560, height:1400};
   const s = await service(t,{appArea:() => area});

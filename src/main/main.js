@@ -1407,15 +1407,10 @@ app.whenReady().then(async () => {
       return {resume, files:result};
     },
   });
-  // The first window takes port 17373, a second one the next free port. Everything that window
-  // owns by itself - the jobs its browsers run, the discovery database its worker writes - is
-  // kept under that port, so two windows never write over each other. Profiles stay shared.
-  const bridgeAddress = await extensionBridge.start();
-  const instancePort = (bridgeAddress && bridgeAddress.port) || 17373;
-  const perInstance = name => instancePort === 17373 ? name : name.replace(/(\.[^.]+)$/, `-${instancePort}$1`);
+  await extensionBridge.start();
   // Job discovery runs in its own worker thread with its own database file.
   discovery = createDiscovery({
-    dbPath: path.join(app.getPath('userData'), perInstance('discovery.db')),
+    dbPath: path.join(app.getPath('userData'), 'discovery.db'),
     onEvent: event => {for (const win of BrowserWindow.getAllWindows()) win.webContents.send('discovery:event', event);},
   });
   registerDiscoveryIpc(ipcMain, {discovery, readProfiles, readResume, openExternal: url => shell.openExternal(url)});

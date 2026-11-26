@@ -1,8 +1,4 @@
-// Each Resume Manager window listens on the first free port in this range, so two windows can
-// run side by side. A browser pairs by trying them in turn: only the window whose pairing code
-// was typed accepts, and its port is kept with the credentials (background.js).
-export const APP_PORTS = [17373, 17374, 17375, 17376, 17377, 17378, 17379, 17380];
-export const appUrl = port => `http://127.0.0.1:${APP_PORTS.includes(Number(port)) ? Number(port) : APP_PORTS[0]}`;
+export const APP_URL = 'http://127.0.0.1:17373';
 export function parseJsonResponse(response) {
   const source = String(response).trim();
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(source);

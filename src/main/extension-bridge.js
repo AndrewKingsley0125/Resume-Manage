@@ -4,13 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { MAX_EXTENSIONS, parseJobLinks } = require('../shared/profile-workflow');
 const { normalize: applicationDetails } = require('../shared/application-profile');
-// Each Resume Manager window serves its own browsers on its own port, so two windows can run
-// side by side - one Chrome profile each - instead of the second refusing to start. The first
-// window takes 17373, the next 17374, and so on. The browsers find their window by its pairing
-// code (chrome-extension/background.js), which is new on every start, so a code only ever
-// belongs to one window.
-const PORTS = [17373, 17374, 17375, 17376, 17377, 17378, 17379, 17380];
-const PORT = PORTS[0];
+const PORT = 17373;
 const originPattern = /^chrome-extension:\/\/[a-p]{32}$/;
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 // What a generated DOCX is, so the file handed to a browser can be checked against the one this
@@ -26,28 +20,19 @@ const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(
 
 function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, now = Date.now}) {
   let state = {connections:[], jobs:[]};
-  let server = null, error = '', boundPort = 0;
+  let server = null, error = '';
   const busy = new Set();
   const eventWaiters = new Map();
-  // The second window keeps its jobs and browsers in a file of its own, beside the first
-  // window's, so the two do not write over each other.
-  const fileFor = port => {
-    if (!statePath || !port || port === PORT) return statePath;
-    const ext = path.extname(statePath);
-    return `${statePath.slice(0, statePath.length - ext.length)}-${port}${ext}`;
-  };
-  let activeStatePath = statePath;
-  function loadState(file) {
-    state = {connections:[], jobs:[]};
-    if (file && fs.existsSync(file)) {
-      try {
-        const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (Array.isArray(saved.connections) && Array.isArray(saved.jobs)) state = saved;
-      } catch (_) { error = 'Saved extension state could not be read.'; }
-    }
-    state.connections.forEach(c => {c.lastSeen = 0;});
-    // Every linked browser belongs to a profile. A browser linked before that rule takes the
-    // profile of the last job it ran; one that never ran a job is removed and pairs again.
+  if (statePath && fs.existsSync(statePath)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (Array.isArray(saved.connections) && Array.isArray(saved.jobs)) state = saved;
+    } catch (_) { error = 'Saved extension state could not be read.'; }
+  }
+  state.connections.forEach(c => {c.lastSeen = 0;});
+  // Every linked browser belongs to a profile. A browser linked before that rule takes the
+  // profile of the last job it ran; one that never ran a job is removed and pairs again.
+  {
     const before = state.connections.length;
     state.connections = state.connections.filter(c => {
       if (c.profileId) return true;
@@ -57,12 +42,11 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     });
     if (state.connections.length !== before) for (const job of state.jobs) if (!state.connections.some(c => c.id === job.connectionId) && job.status !== 'completed') job.status = 'unlinked';
   }
-  loadState(statePath);
   function persist() {
-    if (!activeStatePath) return;
-    const tmp = activeStatePath + '.tmp';
+    if (!statePath) return;
+    const tmp = statePath + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), {encoding:'utf8', mode:0o600});
-    fs.renameSync(tmp, activeStatePath);
+    fs.renameSync(tmp, statePath);
   }
   function profileFor(job) {
     const profile = getProfiles().find(p => p.id === job.profileId);
@@ -94,7 +78,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     return profileCodes.get(profileId);
   }
   function dashboard(profileId) {
-    return {port:boundPort || PORT, running:!!server && server.listening, error, pairingCode:codeFor(profileId), maxConnections:MAX_EXTENSIONS,
+    return {port:PORT, running:!!server && server.listening, error, pairingCode:codeFor(profileId), maxConnections:MAX_EXTENSIONS,
       connections:state.connections.map(safeConnection), jobs:state.jobs.map(summary)};
   }
   function rotateCode(profileId) {
@@ -433,37 +417,17 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
     } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
   }
-  // Listens on one port. Resolves false when that port is taken, so the next one can be tried.
-  function listenOn(port) {
-    return new Promise(resolve => {
-      const candidate = http.createServer(handle);
-      candidate.requestTimeout = 120000;
-      candidate.once('error', e => {
-        candidate.close();
-        if (e.code !== 'EADDRINUSE') error = e.message;
-        resolve(false);
-      });
-      candidate.listen(port, '127.0.0.1', () => {server = candidate;resolve(true);});
+  async function start(port = PORT) {
+    if (server) return;
+    server = http.createServer(handle);
+    server.requestTimeout = 120000;
+    await new Promise(resolve => {
+      server.once('error', e => {error = e.code === 'EADDRINUSE' ? 'Port 17373 is in use. Close the other Resume Manager instance.' : e.message;server = null;resolve();});
+      server.listen(port, '127.0.0.1', resolve);
     });
+    return server && server.address();
   }
-  // Without a port it takes the first free one in the range: a second Resume Manager window
-  // runs beside the first instead of failing, with its own jobs and its own browsers.
-  async function start(port) {
-    if (server) return server.address();
-    error = '';
-    for (const candidate of port === undefined ? PORTS : [port]) {
-      if (!await listenOn(candidate)) continue;
-      boundPort = server.address().port;
-      const file = fileFor(candidate);
-      if (file !== activeStatePath) {activeStatePath = file;loadState(file);}
-      return server.address();
-    }
-    if (!error) error = port === undefined
-      ? `Ports ${PORTS[0]}-${PORTS.at(-1)} are all in use. Close one of the other Resume Manager windows.`
-      : `Port ${port} is in use. Close the other Resume Manager instance.`;
-    return null;
-  }
-  async function stop() {if (server) {const current = server;server = null;boundPort = 0;current.closeAllConnections();await new Promise(resolve => current.close(resolve));}}
+  async function stop() {if (server) {const current = server;server = null;current.closeAllConnections();await new Promise(resolve => current.close(resolve));}}
   // Each exported job's resume folder and job link, so the Manage process table can show the
   // link of resumes exported before links were saved in the folder.
   const exportedLinks = () => state.jobs.filter(job => job.files && job.files.folder && job.url).map(job => ({folder:job.files.folder, url:job.url}));
