@@ -1,5 +1,5 @@
 (() => {
-  const version=47;
+  const version=48;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -1429,12 +1429,34 @@
     const shown=codeBoxes().map(box=>String(box.value || '')).join('');
     return shown.replace(/\s+/g,'')===value?{filled:true}:{filled:false,message:'The page did not keep the code. Enter it yourself.'};
   }
-  // Only an exact Next-style button, and never on a page offering a final action.
+  // What a button is called, without the arrows, chevrons and punctuation sites decorate it
+  // with ("Continue →", "Next »", "Save and continue..."), and with its tooltip as a last resort
+  // for a button drawn as an icon alone.
+  const buttonName = button => (text(button) || button.value || button.getAttribute('aria-label') || button.getAttribute('title') || '')
+    .replace(/\s+/g, ' ').replace(/^[\s<«‹←⟵]+/, '').replace(/[\s>»›→⟶.…:·|]+$/, '').trim();
+  // The last action of an application: the button that sends it. Nothing else may be clicked
+  // for it, and nothing that says this is ever taken for a step.
+  const FINAL_NAME = /^(?:submit(?: (?:my |your |the )?application)?|send(?: (?:my |the )?)?application|complete(?: (?:my |the )?)?application|finish(?: (?:my |the )?application)?|apply(?: now)?)$/i;
+  // A step's own button: it moves the form on and sends nothing. Sites name it in a handful of
+  // ways, and some add where it goes ("Next: Work history", "Continue to review").
+  const NEXT_NAME = /^(?:next|next step|next page|next section|next question|continue|proceed|review|save (?:and|&) (?:continue|next|proceed|go on)|(?:next|continue|proceed)(?:\s*[:–-])?(?:\s+to)?\s+[\w ,'&-]{1,40})$/i;
+  // The button that moves this page on, and never the one that sends the application.
   function nextButton() {
-    const name=button=>text(button) || button.value || button.getAttribute('aria-label') || '';
     const buttons=[...document.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]')].filter(button=>visible(button) && !button.disabled && button.getAttribute('aria-disabled')!=='true' && !button.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]'));
-    if(buttons.some(button=>/\b(?:submit|send application|finish|complete application)\b|^apply(?: now)?$/i.test(name(button))))return null;
-    return buttons.find(button=>/^(?:next|next step|next page|continue|save (?:and|&) continue|save (?:and|&) next|review)$/i.test(name(button).trim())) || null;
+    // "Submit", "Send application", "Finish": a page that offers one is the last page.
+    const finals=buttons.filter(button=>FINAL_NAME.test(buttonName(button)) || /\bsubmit\b/i.test(buttonName(button)));
+    const candidate=buttons.find(button=>NEXT_NAME.test(buttonName(button)) && !FINAL_NAME.test(buttonName(button)) && !/\bsubmit\b/i.test(buttonName(button))) || null;
+    if(!candidate || finals.includes(candidate))return null;
+    // Both on the page. A final button in the same form is this page's own action, so the step
+    // button beside it is the last step's - a "Continue" that sends the application - and is
+    // left alone. One in a form of its own (a sticky bar, a summary panel, another step's form)
+    // says nothing about this step, so the step button is still the way on.
+    if(finals.length) {
+      const form=candidate.form || candidate.closest('form');
+      const sameForm=finals.some(final=>{const theirs=final.form || final.closest('form');return !!form && theirs===form;});
+      if(sameForm || !form)return null;
+    }
+    return candidate;
   }
   // A posting whose form sits behind a button or tab: "Apply now" (Rippling), the Application
   // tab (Ashby). Asked for only when the page shows no application form yet. Never a button
@@ -1470,7 +1492,7 @@
   function clickNext() {
     const button=nextButton();
     if(!button)return null;
-    const name=text(button) || button.value || 'Next';
+    const name=buttonName(button) || 'Next';
     // After returning, because the click can replace this page.
     setTimeout(()=>button.click(),50);
     return {clicked:name};
@@ -1479,7 +1501,7 @@
   // name only; never "Apply with LinkedIn / Indeed" or a link away from the form.
   function submitButton() {
     const label=button=>(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
-    const final=/^(?:submit(?: (?:my |your |the )?application)?|send(?: (?:my |the )?)?application|complete(?: (?:my |the )?)?application|finish(?: (?:my |the )?application)?|apply(?: now)?)$/i;
+    const final=FINAL_NAME;
     // Navigation links are not submit buttons; a link acting as a button (role=button or #/js
     // href) is. Header, nav, footer and cookie banners never hold the form's final button.
     const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true'

@@ -383,6 +383,35 @@ input.addEventListener('keydown',event=>{
       assert.equal(result.after.shown,'Woman');
       assert.equal(result.after.open,false,"the list was left open");
     }},
+  // Which button moves the form on and which one sends it: a step button is clicked on every
+  // page, a final button only when Auto-click Submit is on. Taking one for the other either
+  // sends an application early or leaves the form standing on page one.
+  {name:'a step button decorated with an arrow is still the way on',
+    html:`<form><label>Email<input name="e"></label><button type="submit">Continue →</button></form>`,
+    nextBtn:true,
+    // Reported by the name it shows, without the arrow it is decorated with.
+    check:button=>assert.deepEqual(button,{clicked:'Continue'})},
+  {name:'a step button that names where it goes is the way on',
+    html:`<form><label>Email<input name="e"></label><button type="button">Next: Work history</button></form>`,
+    nextBtn:true,
+    check:button=>assert.deepEqual(button,{clicked:'Next: Work history'})},
+  {name:'a step button drawn as an icon is found by its tooltip',
+    html:`<form><label>Email<input name="e"></label><button type="button" title="Next step" aria-label=""><svg></svg></button></form>`,
+    nextBtn:true,
+    check:button=>assert.ok(button && /Next step|^$/.test(button.clicked))},
+  {name:'a sticky Submit outside this step does not stop the form moving on',
+    html:`<form id="step"><label>Email<input name="e"></label><button type="submit">Save and continue</button></form>
+      <form id="bar"><button type="submit">Submit application</button></form>`,
+    nextBtn:true,
+    check:button=>assert.deepEqual(button,{clicked:'Save and continue'})},
+  {name:'a Continue beside the application\'s own Submit is the last step, and is left alone',
+    html:`<form><label>Email<input name="e"></label><button type="button">Continue</button><button type="submit">Submit application</button></form>`,
+    nextBtn:true,
+    check:button=>assert.equal(button,null)},
+  {name:'a button that says submit is never taken for a step',
+    html:`<form><label>Email<input name="e"></label><button type="submit">Continue and submit</button></form>`,
+    nextBtn:true,
+    check:button=>assert.equal(button,null)},
   // After a submit attempt, "the form is gone" is what tells the background the application
   // went through when the site prints nothing. A step that merely came next must not read that
   // way, or a job still being applied for is marked Done and its windows close.
@@ -424,7 +453,7 @@ async function load(win,host) {
   await win.loadURL(`https://${host}/`);
   await win.webContents.executeJavaScript(tools);
 }
-function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false,missed=false}) {
+function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false,nextBtn=false,missed=false}) {
   return win.webContents.executeJavaScript(`(async()=>{
     document.body.innerHTML=${JSON.stringify(html)};
     const host=document.getElementById('host');
@@ -435,6 +464,7 @@ function scan(win,{html,setup='',discover=false,fill='',after='',state=false,bef
     const fields=scanned.fields;
     if(${state})return ResumeApplyPage.submitState(${JSON.stringify(before)});
     if(${finalBtn})return ResumeApplyPage.finalButton();
+    if(${nextBtn})return ResumeApplyPage.clickNext();
     if(${!!fill}){const filled=await ResumeApplyPage.fill((${fill || 'null'})(fields));return {fields,filled,after:await (${after || 'null'})()};}
     return ${discover}?(await ResumeApplyPage.discoverOptions()).fields:fields;
   })()`);
