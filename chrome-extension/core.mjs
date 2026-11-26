@@ -679,6 +679,19 @@ export function jdSources(link) {
     if (board && /^\d+$/.test(id || '')) return [{kind:'greenhouse', url:`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(board)}/jobs/${id}`}];
     return [];
   }
+  // SmartRecruiters: its posting pages refuse to be read as pages at all (they answer a plain
+  // request with 403), but every posting is in its own public API, which is where the job
+  // description is taken from. Two link shapes lead to the same posting:
+  //   jobs.smartrecruiters.com/oneclick-ui/company/{company}/publication/{uuid}
+  //   jobs.smartrecruiters.com/{company}/{id}-{title-slug}[/apply]
+  if (/(^|\.)smartrecruiters\.com$/.test(host) && parts.length >= 2) {
+    const oneClick = parts[0] === 'oneclick-ui' && parts[1] === 'company' && parts[3] === 'publication';
+    const company = oneClick ? parts[2] : parts[0];
+    const id = oneClick ? parts[4] : (/^(\d{6,})(?:-|$)/.exec(parts[1] || '') || [])[1];
+    if (company && id) return [
+      {kind:'smartrecruiters', url:`https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(company)}/postings/${encodeURIComponent(id)}`},
+      {kind:'page', url:`https://jobs.smartrecruiters.com/${path([company, id])}`}];
+  }
   // Ashby: jobs.ashbyhq.com/{org}/{job id}/application
   if (/(^|\.)ashbyhq\.com$/.test(host) && parts.length >= 3 && applyAt === 2) {
     const [org, id] = parts;
@@ -846,6 +859,15 @@ export function parseJdSource(source, body) {
     if (source.kind === 'ashby') {
       const data = JSON.parse(body), job = (data.jobs || []).find(item => item.id === source.id || String(item.jobUrl || '').includes(source.id));
       return job ? result(job.title, '', job.descriptionPlain || htmlToText(job.descriptionHtml)) : null;
+    }
+    if (source.kind === 'smartrecruiters') {
+      const data = JSON.parse(body), sections = (data.jobAd || {}).sections || {};
+      // In the order the posting itself shows them. The hiring company is not taken from here:
+      // its own description is part of the posting, and naming the company stays ChatGPT's.
+      const order = ['companyDescription','jobDescription','qualifications','additionalInformation'];
+      const written = order.map(name => sections[name]).filter(part => part && part.text)
+        .map(part => [String(part.title || '').trim(), htmlToText(part.text)].filter(Boolean).join('\n'));
+      return result(data.name, '', written.join('\n\n'));
     }
     if (source.kind === 'workday') {
       const data = JSON.parse(body), info = data.jobPostingInfo || {};

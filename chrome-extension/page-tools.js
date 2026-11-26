@@ -36,6 +36,9 @@
     [/lever\.co$/, 'lever', '.content-wrapper .section-wrapper .section, .posting-page [data-qa="job-description"], .posting-page [data-qa="closing-description"]', '.posting-headline h2', '#application-form', true],
     [/myworkdayjobs\.com$|myworkdaysite\.com$/, 'workday', '[data-automation-id="jobPostingDescription"]', '[data-automation-id="jobPostingHeader"]', '[data-automation-id="applyFlowPage"]'],
     [/workable\.com$/, 'workable', '[data-ui="job-description"], [data-ui="job-requirements"], [data-ui="job-benefits"]', 'h1', 'form[data-ui="application-form"]', true],
+    // SmartRecruiters draws its application as its own one-page form ("oneclick"); its posting
+    // text is read from its API instead of the page (core.mjs), so only the form matters here.
+    [/smartrecruiters\.com$/, 'smartrecruiters', '[class*="jobDescription" i], [class*="job-description" i], article, main', 'h1', 'form'],
     [/bamboohr\.com$/, 'bamboohr', '.BambooRichText, .job-description', 'h1', '#job-application-form'],
     [/rippling\.com$/, 'rippling', '[class*="job-description"], [class*="jobDescription"]', 'h1', 'form'],
     [/recruiterflow\.com$/, 'recruiterflow', '.job-description', 'h1', '.basic-info-inputs-container, .additional-info-inputs-container'],

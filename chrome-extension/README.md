@@ -98,7 +98,7 @@ If response detection fails, use the response-paste fallback. Reloading the exte
 
 ## Site support and limits
 
-Browser-native detection uses selector hints from the existing adapters for Greenhouse, Ashby, Lever, Workday, Workable, BambooHR, Rippling, Recruiterflow, Dover, Gem, Comeet, and Deel, plus schema.org JobPosting and generic DOM fallbacks. These are starting selectors, not a claim of live certification for every site's current form.
+Browser-native detection uses selector hints from the existing adapters for Greenhouse, Ashby, Lever, Workday, Workable, SmartRecruiters, BambooHR, Rippling, Recruiterflow, Dover, Gem, Comeet, and Deel, plus schema.org JobPosting and generic DOM fallbacks. These are starting selectors, not a claim of live certification for every site's current form.
 
 Text fields, textareas, native selects, native radio/checkbox groups, and some explicit button-based choices are supported. Custom ARIA comboboxes can be opened and filled by clicking a matching option; multiple-choice dropdowns expose their selected state so existing choices can be replaced. Address autocomplete waits for a unique matching suggestion, or keeps approved free text when the address control accepts it without suggestions. Selection is verified before reporting success. Missing, ambiguous, or unconfirmed options report a field error for manual review. Inaccessible frames, other file uploads, login fields, signatures, consent/attestations, CAPTCHAs, and widgets without readable options still require manual interaction. Resume/CV file inputs can receive the generated resume.docx using their explicit upload button. No CAPTCHA or sign-in bypass is attempted. A changed or replaced field requires a fresh scan and review.
 

@@ -50,6 +50,29 @@ test('replacement clears missing old values instead of copying saved profile val
 // A form that asks how old I am is answered from the profile's date of birth: the age box, the
 // age range to choose from, and the date of birth itself. Without the date it stays a fact the
 // profile does not supply, and such questions are declined.
+// SmartRecruiters answers a plain request for its posting pages with 403, so a posting is read
+// from its public API instead. Both shapes of its links lead to the same posting.
+test('a SmartRecruiters link is read through its own API',async()=>{
+  const {jdSources,parseJdSource} = await core;
+  const oneClick = jdSources('https://jobs.smartrecruiters.com/oneclick-ui/company/ExampleCo/publication/1d412c1e-14bb-43ec-bce5-76b587dd4aa7?jr_id=6afe');
+  assert.equal(oneClick[0].kind,'smartrecruiters');
+  assert.equal(oneClick[0].url,'https://api.smartrecruiters.com/v1/companies/ExampleCo/postings/1d412c1e-14bb-43ec-bce5-76b587dd4aa7');
+  // Its other link shape carries the posting's number in front of the title.
+  const classic = jdSources('https://jobs.smartrecruiters.com/ExampleCo/744000163542752-senior-software-engineer/apply');
+  assert.equal(classic[0].url,'https://api.smartrecruiters.com/v1/companies/ExampleCo/postings/744000163542752');
+  // A link of neither shape is left to the ordinary page reading.
+  assert.deepEqual(jdSources('https://jobs.smartrecruiters.com/ExampleCo').filter(source=>source.kind==='smartrecruiters'),[]);
+  const posting = parseJdSource({kind:'smartrecruiters'},"{\"id\": \"744000163542752\", \"uuid\": \"1d412c1e-14bb-43ec-bce5-76b587dd4aa7\", \"name\": \"Senior Software Engineer\", \"company\": {\"identifier\": \"ExampleCo\", \"name\": \"Example Company\"}, \"jobAd\": {\"sections\": {\"companyDescription\": {\"title\": \"Company Description\", \"text\": \"<p>We build drawing tools.</p>\"}, \"jobDescription\": {\"title\": \"Job Description\", \"text\": \"<p>You will <strong>design</strong> services.</p><ul><li>Ship features</li><li>Review code</li></ul>\"}, \"qualifications\": {\"title\": \"Qualifications\", \"text\": \"<p>Seven years of backend work.</p>\"}, \"additionalInformation\": {\"title\": \"Additional Information\", \"text\": \"<p>Remote within the US.</p>\"}}}}");
+  assert.equal(posting.title,'Senior Software Engineer');
+  // The hiring company is never taken from the job site: naming it stays ChatGPT's.
+  assert.equal(posting.company,'');
+  // Every section it is written in, in the order the posting shows them, as text.
+  const order = ['Company Description','Job Description','Qualifications','Additional Information'];
+  assert.deepEqual(order.filter(part => posting.description.includes(part)),order);
+  assert.ok(posting.description.includes('- Ship features'));
+  assert.equal(/<[a-z]+[ >]/i.test(posting.description),false);
+});
+
 test('age and date-of-birth questions are answered from the profile date of birth',async()=>{
   const {answersPrompt,personalContext}=await core;
   const fields=[{id:'dob',label:'Date of birth',type:'date'},{id:'range',label:'Age range',type:'select',options:['18-24','25-34','35-44','45+']}];
