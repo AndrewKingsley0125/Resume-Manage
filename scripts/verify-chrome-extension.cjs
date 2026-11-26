@@ -47,8 +47,9 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     const fixtureOrigin=`http://127.0.0.1:${address.port}`;
     profile.extensionJobLinks=[fixtureOrigin+'/fixture-job'];
     const testExtension=path.join(temp,'extension');fs.cpSync(path.join(root,'chrome-extension'),testExtension,{recursive:true});
-    const corePath=path.join(testExtension,'core.mjs');fs.writeFileSync(corePath,fs.readFileSync(corePath,'utf8').replace('http://127.0.0.1:17373',fixtureOrigin));
-    const manifestPath=path.join(testExtension,'manifest.json');fs.writeFileSync(manifestPath,fs.readFileSync(manifestPath,'utf8').replace('http://127.0.0.1:17373/*',fixtureOrigin+'/*'));
+    // The app under test listens on a port of its own, so that is the only one to try.
+    const corePath=path.join(testExtension,'core.mjs');fs.writeFileSync(corePath,fs.readFileSync(corePath,'utf8').replace(/export const APP_PORTS = \[[^\]]*\];/,`export const APP_PORTS = [${address.port}];`));
+    assert.ok(fs.readFileSync(corePath,'utf8').includes(`export const APP_PORTS = [${address.port}];`),'the extension under test was not pointed at the test app');
 
     child=spawn(chromePath,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1','--remote-debugging-port=0','--enable-unsafe-extension-debugging','--user-data-dir='+temp,'about:blank'],{windowsHide:true,stdio:'ignore'});
     const activePort=path.join(temp,'DevToolsActivePort');

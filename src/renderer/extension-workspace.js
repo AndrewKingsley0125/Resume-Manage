@@ -1514,6 +1514,15 @@
       const notice = $('extension-bridge-notice');
       if (notice) notice.hidden = !state.error && state.running && linked > 0 && online > 0;
       $('extension-pairing-code').value = state.pairingCode;
+      // Two app windows each serve their own browsers on their own port. The port tells them
+      // apart; the first window (17373) is the usual one, so it says nothing.
+      const port = $('extension-port');
+      if (port) {
+        const second = state.running && state.port && state.port !== 17373;
+        port.textContent = second ? `2nd window · port ${state.port}` : '';
+        port.hidden = !second;
+        port.title = second ? 'This Resume Manager window serves its own browsers, with its own jobs, beside the first one.' : '';
+      }
       const previous = $('extension-target').value;
       const options = own.map(client => {
         const option = document.createElement('option');option.value = client.id;option.textContent = `${client.name} (${client.connected ? 'online' : 'offline'})`;return option;

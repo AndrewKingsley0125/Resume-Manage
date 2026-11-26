@@ -1,13 +1,38 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_PORTS, appUrl, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
+// Which Resume Manager window this browser belongs to: the port its pairing code answered on,
+// kept with the credentials. A browser paired before windows had their own ports, or one whose
+// window has moved to another port since, falls back to the first.
+const call = (port, path, body, token, timeout = 120000) =>
+  fetch(appUrl(port) + path, {method:body === undefined ? 'GET' : 'POST', headers:{'Content-Type':'application/json', ...(token ? {Authorization:`Bearer ${token}`} : {})}, body:body === undefined ? undefined : JSON.stringify(body), signal:AbortSignal.timeout(timeout)});
+// Its window has moved (the windows started in another order, or one was reopened): the port
+// that still knows this browser's token is the right one, and is kept for the calls that follow.
+async function findApp(credentials) {
+  for (const port of APP_PORTS) {
+    if (port === credentials.port) continue;
+    try {
+      const res = await call(port, '/v1/state', undefined, credentials.token, 4000);
+      if (res.ok) {await chrome.storage.local.set({credentials:{...credentials, port}});return port;}
+    } catch (_) { /* nothing listening there */ }
+  }
+  return null;
+}
 const request = async (path, body, publicRequest = false) => {
   const {credentials} = await chrome.storage.local.get('credentials');
   if (!credentials && !publicRequest) throw new Error('Pair this extension with Resume Manager first.');
-  const res = await fetch(APP_URL + path, {method:body === undefined ? 'GET' : 'POST', headers:{'Content-Type':'application/json', ...(!publicRequest ? {Authorization:`Bearer ${credentials.token}`} : {})}, body:body === undefined ? undefined : JSON.stringify(body), signal:AbortSignal.timeout(120000)});
+  const token = publicRequest ? '' : credentials.token;
+  let res;
+  try {res = await call(credentials?.port, path, body, token);}
+  catch (error) {
+    // Nothing answered on that port. Another window may be serving this browser now.
+    const moved = credentials ? await findApp(credentials) : null;
+    if (moved === null) throw error;
+    res = await call(moved, path, body, token);
+  }
   const data = await res.json();
   if (!res.ok) throw Object.assign(new Error(data.error || `App returned ${res.status}`), data.code ? {code:data.code} : {});
   return data;
@@ -1554,7 +1579,19 @@ async function refreshQuestionOptions(id,run,ids) {
 async function command(message) {
   const {action,id} = message;
   if (action === 'pair') {
-    const credentials = await request('/v1/pair',{code:message.code,name:message.name},true);
+    // The code belongs to one Resume Manager window, and every window has its own port: the
+    // windows are tried in turn and only the one that issued the code accepts. Its port is kept,
+    // so a second window and its own Chrome profile work side by side with the first.
+    let credentials = null, refused = '';
+    for (const port of APP_PORTS) {
+      let res;
+      try {res = await call(port, '/v1/pair', {code:message.code, name:message.name}, '', 8000);}
+      catch (_) {continue;}
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {credentials = {...data, port};break;}
+      refused = data.error || refused;
+    }
+    if (!credentials) throw new Error(refused || 'Resume Manager is not running, or its pairing code has changed. Open the app and copy the code again.');
     await chrome.storage.local.set({credentials});await chrome.alarms.create('heartbeat',{periodInMinutes:0.5});
     startWatcher();
     return {message:'Connected to Resume Manager.'};
