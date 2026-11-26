@@ -1420,7 +1420,7 @@ function prepareWindowTool() {
     return windowToolPath();
   } catch (_) {return '';}
 }
-function runWindowTool(args) {
+function runWindowTool(args, {within = 10000} = {}) {
   const tool = windowToolPath();
   if (process.platform !== 'win32' || !fs.existsSync(tool)) return Promise.resolve({ok:false, error:'Hiding job windows works on Windows only.'});
   return new Promise(resolve => {
@@ -1431,7 +1431,7 @@ function runWindowTool(args) {
     child.on('close', () => {
       try {resolve(JSON.parse(out.trim() || '{}'));} catch (_) {resolve({ok:false, error:'The window could not be reached.'});}
     });
-    setTimeout(() => {try {child.kill();} catch (_) { /* already gone */ }}, 10000);
+    setTimeout(() => {try {child.kill();} catch (_) { /* already gone */ }}, within);
   });
 }
 // Takes a job's window out of sight. The browser marks the window's title first, which is how it
@@ -1456,11 +1456,18 @@ async function showJobWindow(jobId) {
 }
 // Nothing hidden is left behind: every window this app hid is closed when it closes, and any
 // that outlived a crash is closed when it next starts.
-async function closeHiddenWindows() {
+async function closeHiddenWindows({within = 6000} = {}) {
   const list = readHiddenWindows();
   if (!list.length) return;
+  // The list is cleared first: a window closed twice is nothing, a window the app forgets is a
+  // window you cannot reach, and the next start closes anything this pass does not.
   writeHiddenWindows([]);
-  for (const item of list) await runWindowTool(['-Action','close','-Handle', String(item.handle)]).catch(() => {});
+  // All at once, and never longer than this: closing the app must not wait on a helper that is
+  // not answering. What is still open after it is closed on the next start.
+  await Promise.race([
+    Promise.all(list.map(item => runWindowTool(['-Action','close','-Handle', String(item.handle)], {within}).catch(() => {}))),
+    new Promise(resolve => setTimeout(resolve, within)),
+  ]);
 }
 function createWindow() {
   const win = new BrowserWindow({
@@ -1504,7 +1511,10 @@ app.on('before-quit', event => {
   if (closingHidden || !readHiddenWindows().length) return;
   closingHidden = true;
   event.preventDefault();
-  closeHiddenWindows().finally(() => app.quit());
+  // At most a few seconds, whatever happens: the app closes either way, and a window still
+  // hidden is closed the next time it starts.
+  closeHiddenWindows({within:4000}).catch(() => {}).finally(() => app.quit());
+  setTimeout(() => app.quit(), 5000);
 });
 
 app.whenReady().then(async () => {
