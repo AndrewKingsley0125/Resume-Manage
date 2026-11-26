@@ -451,6 +451,38 @@ input.addEventListener('keydown',event=>{
     fill:`()=>[]`,
     after:`()=>ResumeApplyPage.authPage()`,
     check:result=>assert.equal(result.after,null)},
+  // The country a searched dropdown never took: its list says "United States of America", the
+  // answer says "United States" as the prompt asks for, and the control decides on the press
+  // itself. Finding the right row was never the problem; taking it was.
+  {name:'a searched country is taken even when the site names it differently',
+    html:`<form><label id="country-label" class="label select__label" for="country">Country</label><div class="select__control"><input id="country" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="true" aria-labelledby="country-label" aria-activedescendant="" value=""><span class="single-value"></span></div><div id="country-menu" role="listbox" hidden></div></form>`,
+    setup:`const input=document.getElementById('country'), menu=document.getElementById('country-menu');
+const shown=document.querySelector('.single-value');
+const countries=['United States of America','United Kingdom','United Arab Emirates','Canada','Uruguay'];
+// Two hundred more, so the list is read as a long one and answered as text.
+for(let n=0;n<200;n++)countries.push('Country '+n);
+const draw=()=>{
+  const typed=input.value.trim().toLowerCase();
+  menu.replaceChildren();
+  const open=typed?countries.filter(name=>name.toLowerCase().includes(typed)):countries;
+  for(const name of open.slice(0,50)){
+    const row=document.createElement('div');row.setAttribute('role','option');row.textContent=name;
+    // Decides here, and cancels the click that would follow - react-select's own way.
+    row.addEventListener('mousedown',event=>{event.preventDefault();
+      shown.textContent=name;input.value='';menu.hidden=true;input.setAttribute('aria-expanded','false');});
+    row.addEventListener('click',event=>event.preventDefault());
+    menu.append(row);
+  }
+  menu.hidden=false;input.setAttribute('aria-expanded','true');
+};
+input.addEventListener('mousedown',draw);input.addEventListener('click',draw);input.addEventListener('input',draw);`,
+    fill:`fields=>[{...fields.find(field=>field.type==='combobox'),answer:'United States',fillMode:'search',answerFormat:'text'}]`,
+    after:`()=>({shown:document.querySelector('.single-value').textContent,open:!document.getElementById('country-menu').hidden})`,
+    check:result=>{
+      assert.deepEqual(result.filled.map(item=>item.error || 'filled'),['filled']);
+      assert.equal(result.after.shown,'United States of America');
+      assert.equal(result.after.open,false,"the list was left open");
+    }},
   // After a submit attempt, "the form is gone" is what tells the background the application
   // went through when the site prints nothing. A step that merely came next must not read that
   // way, or a job still being applied for is marked Done and its windows close.

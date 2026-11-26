@@ -1054,7 +1054,12 @@
           check();const matches=options().filter(visible).filter(option=>choiceKey(text(option),field)===key);
           return matches.length===1?matches[0]:null;
         },1200);
-        if(suggestion)click(suggestion);
+        if(suggestion) {
+          click(suggestion);
+          // The same three ways: a grid cell that decides on the press is not clicked into place.
+          const landed=()=>{check();return choiceKey(input.value,field)===key;};
+          if(!await waitFor(landed,600) && suggestion.isConnected){pressChoice(suggestion);await waitFor(landed,600);}
+        }
         dismissCombo(el);await pause(160);check();
         if(choiceKey(input.value,field)!==key || input.getAttribute('aria-invalid')==='true')throw new Error('The site rejected the typed value. Review this field manually.');
         return;
@@ -1062,9 +1067,14 @@
       if(field.fillMode==='search') {
         if(!input || input.disabled || input.readOnly)throw new Error('This dropdown has no search box. Choose it manually.');
         check();el.scrollIntoView({block:'center'});
-        // These menus only open for a control that was pressed before typing.
+        // These menus only open for a control that was pressed before typing - and the list that
+        // appears has to be kept hold of: a menu a site draws outside its own control, with
+        // nothing pointing at it, is found no other way. Opening it the way every other choice
+        // is opened does both.
         const surface=input.closest('[class*="__control"],[class*="-control"]') || input;
-        pressControl(surface);surface.click();focusControl(input);await pause(300);
+        pressControl(surface);surface.click();
+        await open();
+        focusControl(input);await pause(300);
         const wanted=String(answer),key=choiceKey(wanted,field);
         // Aliases such as USA are typed in the site's own wording.
         const typed=key!==normalized(wanted)?key:wanted;
@@ -1109,12 +1119,19 @@
           else if(listed && !close)candidates=[...new Set([...candidates,...listed.candidates])];
           throw choiceError(candidates.length?'Several results could match. Choose it manually.':'The site found no results for this answer. Choose it manually.',candidates,query);
         }
-        click(suggestion.querySelector('[data-automation-id="promptOption"]') || suggestion);
+        const target=suggestion.querySelector('[data-automation-id="promptOption"]') || suggestion;
         // Typed text alone proves nothing: the site must also accept the result.
-        const committed=await waitFor(()=>{
+        const took=()=>{
           check();
           return suggestion.isConnected && selected(suggestion) || !!normalized(display()) && (!suggestion.isConnected || !visible(suggestion) || el.getAttribute('aria-expanded')==='false');
-        });
+        };
+        // The result is taken the way this control listens for it, as a choice from an open list
+        // is: a click first, then the press itself for the menus that decide on it and cancel the
+        // click after (which is how a searched country stayed unchosen), then the keyboard.
+        click(target);
+        let committed=await waitFor(took);
+        if(!committed && target.isConnected){check();pressChoice(target);committed=await waitFor(took);}
+        if(!committed && suggestion.isConnected){await keyChoice(input,suggestion,check);committed=await waitFor(took);}
         if(!committed)throw new Error('The site did not confirm the search result. Check manually.');
         return;
       }
