@@ -348,8 +348,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   }
   // The screen the app is on, for the browser to open each job's window there. Only plain
   // numbers travel: anything else is treated as "not known".
-  function screenArea() {
-    let area;try {area = appArea();} catch (_) {return null;}
+  function screenArea(profileId) {
+    let area;try {area = appArea(profileId);} catch (_) {return null;}
     if (!area) return null;
     const value = key => Number.isFinite(Number(area[key])) ? Math.round(Number(area[key])) : null;
     const [left, top, width, height] = ['left','top','width','height'].map(value);
@@ -361,7 +361,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // The cursor changes when a job is assigned or a command is queued, so a waiting extension wakes.
     const queued = jobs.flatMap(j => pendingCommands(j).map(c => c.id)).join(',');
     const cleanup = (state.cleanup || []).filter(item => item.connectionId === client.id).map(item => item.jobId);
-    return {client:{...safeConnection(client),profileName:profileName(client.profileId)},jobs:jobs.map(summary),cleanup,appArea:screenArea(),
+    return {client:{...safeConnection(client),profileName:profileName(client.profileId)},jobs:jobs.map(summary),cleanup,appArea:screenArea(client.profileId),
       cursor:(jobs.at(-1)?.id || '') + (queued ? '|' + queued : '') + (cleanup.length ? '|x' + cleanup.join(',') : '')};
   }
   function waitForAssignment(client, res) {

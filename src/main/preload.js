@@ -8,6 +8,9 @@ contextBridge.exposeInMainWorld('api', {
   extensionCommand: args => ipcRenderer.invoke('extension:command', args),
   extensionReset: args => ipcRenderer.invoke('extension:reset', args),
   extensionSetCompany: args => ipcRenderer.invoke('extension:setCompany', args),
+  // Automatic mode belongs to one window at a time: a board asks for its profile before running it.
+  extensionClaim: profileId => ipcRenderer.invoke('extension:claim', profileId),
+  extensionRelease: profileId => ipcRenderer.invoke('extension:release', profileId),
 
   discoveryStatus: () => ipcRenderer.invoke('discovery:status'),
   discoveryDiscover: args => ipcRenderer.invoke('discovery:discover', args),

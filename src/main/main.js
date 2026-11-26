@@ -1329,15 +1329,39 @@ async function pickBackupFile(parentWin) {
   return { ok: true, path: filePath, payload: parsed };
 }
 
-// The app's own window, so the browser can open each job's window on the screen the app is on
-// instead of wherever Chrome last had focus - on a second monitor that interrupts other work.
+// Two people's applications at once: open the app again and a second window joins the running
+// one, so each window works a profile of its own and its own paired Chrome while they share
+// everything behind them - the same profiles, jobs, exported resumes and discovery database.
 let mainWindow = null;
-// The usable area (no taskbar) of the screen holding most of the app's window. Null while the
-// app has no window, so the browser falls back to choosing for itself.
-function appScreenArea() {
-  if (!mainWindow || mainWindow.isDestroyed()) return null;
+const appWindows = new Set();
+// The window running each profile's board. Automatic mode belongs to one window at a time: the
+// window that opened the profile first keeps it, so the same job is never sent twice. A second
+// window may still watch that profile and do its steps by hand.
+const driving = new Map();
+const windowOf = profileId => {
+  const win = profileId && driving.get(profileId);
+  return win && !win.isDestroyed() ? win : null;
+};
+function claimProfile(profileId, win) {
+  if (!profileId || !win || win.isDestroyed()) return {driving:false};
+  const held = windowOf(profileId);
+  if (held && held !== win) return {driving:false};
+  driving.set(profileId, win);
+  return {driving:true};
+}
+function releaseProfile(profileId, win) {
+  if (windowOf(profileId) === win) driving.delete(profileId);
+  return {driving:false};
+}
+// The usable area (no taskbar) of the screen holding the window that runs this profile - so a
+// job's Chrome window opens beside the board that sent it, not on another monitor. Falls back to
+// the app's first window, and to nothing at all while the app has no window: then the browser
+// chooses for itself, as it did before.
+function appScreenArea(profileId) {
+  const win = windowOf(profileId) || (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null) || [...appWindows][0];
+  if (!win || win.isDestroyed()) return null;
   try {
-    const display = screen.getDisplayMatching(mainWindow.getBounds());
+    const display = screen.getDisplayMatching(win.getBounds());
     const area = display && display.workArea;
     if (!area || !(area.width > 0) || !(area.height > 0)) return null;
     return {left:Math.round(area.x), top:Math.round(area.y), width:Math.round(area.width), height:Math.round(area.height)};
@@ -1362,12 +1386,26 @@ function createWindow() {
   });
 
   win.setMenuBarVisibility(false);
-  mainWindow = win;
-  win.on('closed', () => {if (mainWindow === win) mainWindow = null;});
+  if (!mainWindow || mainWindow.isDestroyed()) mainWindow = win;
+  appWindows.add(win);
+  win.on('closed', () => {
+    appWindows.delete(win);
+    // Its profile is free for another window to run.
+    for (const [profileId, owner] of [...driving]) if (owner === win) driving.delete(profileId);
+    if (mainWindow === win) mainWindow = [...appWindows][0] || null;
+  });
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 }
+// Opening the app again is a second window of the one already running, not a second copy of it:
+// the windows share one set of profiles and one connection service, so both profiles' boards
+// run at the same time without either writing over the other.
+const singleInstance = app.requestSingleInstanceLock();
+if (!singleInstance) app.quit();
+app.on('second-instance', () => {if (app.isReady()) createWindow();});
 
 app.whenReady().then(async () => {
+  // A second launch handed its window to the app already running (see second-instance).
+  if (!singleInstance) return;
   fs.mkdirSync(app.getPath('userData'), { recursive: true });
   extensionBridge = createExtensionBridge({
     statePath: path.join(app.getPath('userData'), 'extension-bridge.json'),
@@ -1440,6 +1478,9 @@ app.whenReady().then(async () => {
     }
   });
   ipcMain.handle('extension:setCompany', (_event, args) => extensionBridge.setCompany(args.profileId, args.jobId, args.company));
+  // Automatic mode belongs to one window at a time, so two windows never send the same job.
+  ipcMain.handle('extension:claim', (event, profileId) => claimProfile(typeof profileId === 'string' ? profileId : '', BrowserWindow.fromWebContents(event.sender)));
+  ipcMain.handle('extension:release', (event, profileId) => releaseProfile(typeof profileId === 'string' ? profileId : '', BrowserWindow.fromWebContents(event.sender)));
 
   ipcMain.handle('prompt:generate', (_event, profileId) => {
     const profile = readProfiles().find(p => p.id === profileId);

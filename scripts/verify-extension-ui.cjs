@@ -233,6 +233,10 @@ app.whenReady().then(async () => {
     ipcMain.handle('extension:state',()=>bridgeState);
     const commands=[];ipcMain.handle('extension:command',(_e,args)=>{commands.push(args);return {ok:true};});
     const companies=[];ipcMain.handle('extension:setCompany',(_e,args)=>{companies.push(args);return {ok:true};});
+    // Another window of the app running this profile, as the main process reports it.
+    let heldElsewhere=false;
+    ipcMain.handle('extension:claim',()=>({driving:!heldElsewhere}));
+    ipcMain.handle('extension:release',()=>({driving:false}));
     const manager = await windowFor({preload:path.join(root,'src/main/preload.js')});
     const errors=[];manager.webContents.on('console-message',event=>{if((event.level==='error'||event.level===3) && !event.message.includes('Preview omitted in fixture'))errors.push(event.message);});
     await manager.loadFile(path.join(root,'src/renderer/index.html'));
@@ -595,6 +599,20 @@ app.whenReady().then(async () => {
     await new Promise(resolve=>setTimeout(resolve,4000));
     assert.equal(assigns.length,settledAssigns,'nothing is sent once automatic mode is off');
     console.log('PASS: automatic mode sends and runs applications by itself, to its limit, and frees a slot when a job comes back to you.');
+    // Two windows, two people's applications at once: the profile's board belongs to one window
+    // at a time, so the same job is never sent twice. The other window says who has it and keeps
+    // every step pressable by hand.
+    heldElsewhere=true;
+    await wait(manager,'!document.querySelector("#extension-driving-note").hidden');
+    assert.match(await manager.webContents.executeJavaScript('document.querySelector("#extension-driving-note").textContent'),/Another window/);
+    assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-autopilot").disabled && document.querySelector("#extension-autopilot-count").disabled'),true);
+    // It cannot even be switched on here, so this window cannot start sending behind the other.
+    await manager.webContents.executeJavaScript('document.querySelector("#extension-autopilot").click()');
+    await new Promise(resolve=>setTimeout(resolve,500));
+    assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-autopilot").checked'),false,'automatic mode started in a window that does not hold the profile');
+    heldElsewhere=false;
+    await wait(manager,'document.querySelector("#extension-driving-note").hidden && !document.querySelector("#extension-autopilot").disabled');
+    console.log('PASS: a profile runs by itself in one window only, and is handed back when that window lets it go.');
     bridgeState.connections=[];bridgeState.jobs=[];
     // One bar for both modes: the profile, Manual or Auto, and its template and settings.
     assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#ws-mode-auto").getAttribute("aria-checked")+","+document.querySelector("#ws-mode-manual").getAttribute("aria-checked")'),'true,false');

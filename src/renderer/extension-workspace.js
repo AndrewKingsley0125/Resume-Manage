@@ -16,6 +16,17 @@
   let pollBusy = false;
 
   let lastLinked = null;
+  // Two windows of the app can be open, one profile each, so both people's applications run at
+  // once. Automatic mode belongs to the window that opened the profile first: the other window
+  // shows the same board and every step by hand, but does not send jobs by itself, so the same
+  // job is never sent twice. Asked again on every refresh, so a profile a window gives up (it
+  // closed, or moved to another profile) is picked up by the one still showing it.
+  let driving = true;
+  async function claimProfile() {
+    if (!currentProfile || !window.api || !window.api.extensionClaim) {driving = true;return;}
+    try {driving = (await window.api.extensionClaim(currentProfile.id))?.driving !== false;}
+    catch (_) {driving = true;}
+  }
   // The job whose card was clicked last (its window was brought forward); highlighted.
   let selectedJobId = null;
   // The card whose menu is open (kept open across refreshes), and the job under review.
@@ -1424,6 +1435,7 @@
     return Date.now() - (lastChange(job) || job.createdAt || 0) >= AUTO_SETTLE_MS;
   }
   async function driveAutomatic() {
+    if (!driving) return;
     if (!autoLimit() || autoBusy || !liveState || !currentProfile || (drag && drag.started)) return;
     if (!liveState.connections.some(client => client.profileId === currentProfile.id && client.connected)) return;
     autoBusy = true;
@@ -1461,8 +1473,14 @@
   function syncAutoControls() {
     const on = autoLimit() > 0, profile = currentProfile || {};
     const toggle = $('extension-autopilot'), count = $('extension-autopilot-count');
-    if (toggle) {toggle.checked = on;toggle.disabled = !saveSetting;}
+    if (toggle) {toggle.checked = on;toggle.disabled = !saveSetting || !driving;}
+    const held = $('extension-driving-note');
+    if (held) {
+      held.hidden = driving;
+      held.textContent = driving ? '' : 'Another window of Resume Manager is running this profile. Its steps are still yours to press here.';
+    }
     if (count) {
+      count.disabled = !driving;
       // Never while it is being typed in.
       if (document.activeElement !== count) {
         if (on) count.value = String(autoLimit());
@@ -1533,6 +1551,7 @@
       if ((linked > 0) !== (lastLinked > 0) || lastLinked === null) $('extension-pairing').open = linked === 0;
       lastLinked = linked;
       renderJobs(workflow.normalizeJobLinks(currentProfile.extensionJobLinks));
+      await claimProfile();
       syncAutoControls();
       // Automatic mode acts on what this poll just read. Its own calls to refresh are no-ops
       // while this one is still running, so it cannot drive itself in a loop.
@@ -1680,6 +1699,8 @@
     editProfile = onEdit;
     saveSetting = onSetting || null;
     autoTries.clear();
+    driving = true;
+    claimProfile().then(syncAutoControls);
     syncAutoControls();
     $('extension-job-links').value = workflow.normalizeJobLinks(profile.extensionJobLinks).join('\n');
     $('extension-links-status').textContent = '';
@@ -1717,6 +1738,8 @@
     }, pollWait());
   }
   function close() {
+    if (currentProfile && window.api && window.api.extensionRelease) window.api.extensionRelease(currentProfile.id).catch(() => {});
+    driving = true;
     closeDetails();
     if (pollTimer !== null) clearTimeout(pollTimer);pollTimer = null;
     token++;
