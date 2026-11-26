@@ -1351,29 +1351,6 @@ async function jobWindowArea() {
 // Each job window opens maximized, filling the screen the app is on. Chrome maximizes a window
 // onto the screen it already stands on, so it is placed inside that screen first. Without a
 // screen from the app it opens where Chrome chooses, as before.
-// A window taken off the screen altogether, for a profile that asked for it: Windows gives a
-// new window to whichever desktop is active, and no program may move another's window to a
-// different one, so the window is hidden instead - out of the screen, the taskbar and Alt+Tab,
-// with the job running inside it. The app finds it by a mark put on its title for the moment it
-// takes to hide it, and closes anything it hid when it closes, so nothing is left unreachable.
-async function takeOutOfSight(id, tabId) {
-  const marker = `RM-${String(id).replace(/-/g,'').slice(0,8)}`;
-  const mark = async () => chrome.scripting.executeScript({target:{tabId}, func:value => {
-    const was = document.title;
-    document.title = `${value} ${was}`;
-    return was;
-  }, args:[marker]}).then(result => result[0]?.result).catch(() => null);
-  // The page has to exist before its title can be marked; a page still loading gets a moment.
-  let was = await mark();
-  for (let tries = 0; was == null && tries < 10; tries++) {await new Promise(resolve => setTimeout(resolve, 300));was = await mark();}
-  if (was == null) return false;
-  let hidden = false;
-  try {await request(jobPath(id) + '/window',{action:'hide', marker});hidden = true;}
-  catch (error) {chrome.runtime.sendMessage({event:'fill-progress', id, message:`This job's window could not be hidden: ${error.message}`}).catch(() => {});}
-  // The mark comes off either way: it is only there to be found by.
-  await chrome.scripting.executeScript({target:{tabId}, func:value => {document.title = value;}, args:[was]}).catch(() => {});
-  return hidden;
-}
 async function openJobWindow(url, id, {focus = true, minimize = false, hide = false} = {}) {
   // A card the board started by itself opens straight into a minimized window: made minimized
   // rather than made and then minimized, so it never paints on the screen you are working on -
@@ -1554,7 +1531,6 @@ async function openTabs(id, {checkReady = true, show = false} = {}) {
     const windowId = settled?.windowId ?? jobTab.windowId;
     await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
     await saveRun(id,{windowId});
-    if (job.hideWindows) await takeOutOfSight(id, jobTab.id);
   }
   if (checkReady) await requireReady(run);
   return {message:layout.layout === 'split' ? 'Job site and ChatGPT are side by side.' : layout.layoutNotice,layout:layout.layout};
@@ -1606,8 +1582,6 @@ const APP_COMMANDS = {
     const win = await chrome.windows.get(tab.windowId);
     // Resume Apply first, then the job window on top of it, so typing goes to the job page.
     // The focus handler that brings Resume Apply along is held off meanwhile.
-    // A window taken out of sight comes back before anything is done with it.
-    await request(jobPath(id) + '/window',{action:'show'}).catch(() => {});
     raising = Date.now();
     // A click on its card shows the job the way you would want to see it: on the screen the app
     // is on, filling it, and in front of everything else. A window that was minimized while the

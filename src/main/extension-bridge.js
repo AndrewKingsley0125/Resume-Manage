@@ -18,7 +18,7 @@ const autoPilot = profile => {const count = Math.trunc(Number(profile && profile
 const fail = (message, status = 400, code = '') => Object.assign(new Error(message), {status, ...(code ? {code} : {})});
 const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
 
-function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, sitePassword = () => '', hideWindow = async () => ({ok:false}), showWindow = async () => ({ok:false}), now = Date.now}) {
+function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, sitePassword = () => '', now = Date.now}) {
   let state = {connections:[], jobs:[]};
   let server = null, error = '';
   const busy = new Set();
@@ -208,9 +208,6 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       // Gmail. Off unless the profile turned it on: it opens the mailbox this Chrome is signed
       // in to, and nothing is read until a page actually asks for a code.
       emailCodes:profile?.emailCodes === true,
-      // Whether a job the board starts by itself works in a window taken off the screen
-      // entirely, rather than a minimized one (Windows only).
-      hideWindows:profile?.hideWindows === true,
       // Whether a job that has ended deletes its own ChatGPT conversation from the account.
       // On unless this profile turned it off, automatic mode included: it is about tidiness,
       // not about how the application is run.
@@ -258,17 +255,6 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       logEvent(job, `Sign-in details given to ${client.name || 'the browser'} for ${(() => {try {return new URL(job.url).hostname;} catch (_) {return 'the job site';}})()}`);
       persist();
       return {email:String(profile.email || '').trim(), password, firstName:String(profile.firstName || '').trim(), lastName:String(profile.lastName || '').trim()};
-    }
-    // Its window, out of sight while the board works in it and back when you ask to see it.
-    // The browser marks the window's title first and says what the mark is; the app finds the
-    // window by it, and from then on knows it by the handle Windows gave it.
-    if (kind === 'window') {
-      const wanted = body.action === 'show' ? 'show' : 'hide';
-      const result = wanted === 'show' ? await showWindow(job.id) : await hideWindow(job.id, text(body.marker, 80));
-      if (!result || !result.ok) throw fail((result && result.error) || 'That window could not be reached.', 409);
-      if (wanted === 'hide') logEvent(job, 'Its window is out of sight while this job runs; click the card to see it.');
-      persist();
-      return {ok:true};
     }
     // What the job is doing right now, for the app's status view. Allowed during other work.
     if (kind === 'progress') {
@@ -439,7 +425,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         client.lastSeen = now();
         return reply(200,clientState(client));
       }
-      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|window|progress|command-result))?$/.exec(req.url);
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result))?$/.exec(req.url);
       if (!match || req.method !== (!match[2] || ['docx','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
     } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}

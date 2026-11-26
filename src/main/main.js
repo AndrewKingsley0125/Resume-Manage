@@ -1,5 +1,4 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, screen, safeStorage } = require('electron');
-const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1396,79 +1395,6 @@ function saveSitePassword(profileId, password) {
   fs.writeFileSync(credentialsPath(), JSON.stringify(all, null, 2), {encoding:'utf8', mode:0o600});
   return {saved:true};
 }
-// ---------- The job windows the board works in out of sight ----------
-// Windows gives every new window to whichever virtual desktop is active, and no program may move
-// another program's window to a different one. Hiding one is allowed and documented, so a job's
-// window is taken off the screen, the taskbar and Alt+Tab while the board works in it, and put
-// back when its card is clicked. Every window hidden this way is written down, and closed when
-// the app closes or when it next starts, so a hidden window is never left behind with no way
-// back to it. Windows only: elsewhere nothing is hidden and the windows behave as they always did.
-const hiddenWindowsPath = () => path.join(app.getPath('userData'), 'hidden-windows.json');
-const windowToolPath = () => path.join(app.getPath('userData'), 'window-visibility.ps1');
-function readHiddenWindows() {
-  try {const saved = JSON.parse(fs.readFileSync(hiddenWindowsPath(), 'utf8'));return Array.isArray(saved) ? saved : [];} catch (_) {return [];}
-}
-function writeHiddenWindows(list) {
-  try {fs.writeFileSync(hiddenWindowsPath(), JSON.stringify(list, null, 2), {encoding:'utf8', mode:0o600});} catch (_) { /* nothing to do */ }
-}
-// The script lives beside this file, which is inside the packaged app where PowerShell cannot
-// read it: it is copied out once per start.
-function prepareWindowTool() {
-  if (process.platform !== 'win32') return '';
-  try {
-    fs.writeFileSync(windowToolPath(), fs.readFileSync(path.join(__dirname, 'window-visibility.ps1')));
-    return windowToolPath();
-  } catch (_) {return '';}
-}
-function runWindowTool(args, {within = 10000} = {}) {
-  const tool = windowToolPath();
-  if (process.platform !== 'win32' || !fs.existsSync(tool)) return Promise.resolve({ok:false, error:'Hiding job windows works on Windows only.'});
-  return new Promise(resolve => {
-    const child = spawn('powershell.exe', ['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', tool, ...args], {windowsHide:true});
-    let out = '';
-    child.stdout.on('data', chunk => {out += chunk;});
-    child.on('error', error => resolve({ok:false, error:error.message}));
-    child.on('close', () => {
-      try {resolve(JSON.parse(out.trim() || '{}'));} catch (_) {resolve({ok:false, error:'The window could not be reached.'});}
-    });
-    setTimeout(() => {try {child.kill();} catch (_) { /* already gone */ }}, within);
-  });
-}
-// Takes a job's window out of sight. The browser marks the window's title first, which is how it
-// is told from every other Chrome window.
-async function hideJobWindow(jobId, marker) {
-  if (!jobId || !marker) return {ok:false, error:'Nothing to hide.'};
-  const result = await runWindowTool(['-Action','hide','-Marker', String(marker)]);
-  if (!result.ok || !result.window) return {ok:false, error:result.error || 'That window could not be found.'};
-  const list = readHiddenWindows().filter(item => item.jobId !== jobId);
-  list.push({jobId, handle:result.window.handle, at:Date.now()});
-  writeHiddenWindows(list);
-  return {ok:true};
-}
-// Puts it back, for a card you clicked.
-async function showJobWindow(jobId) {
-  const list = readHiddenWindows();
-  const found = list.find(item => item.jobId === jobId);
-  if (!found) return {ok:true, shown:false};
-  const result = await runWindowTool(['-Action','show','-Handle', String(found.handle)]);
-  writeHiddenWindows(list.filter(item => item.jobId !== jobId));
-  return {ok:!!result.ok, shown:true};
-}
-// Nothing hidden is left behind: every window this app hid is closed when it closes, and any
-// that outlived a crash is closed when it next starts.
-async function closeHiddenWindows({within = 6000} = {}) {
-  const list = readHiddenWindows();
-  if (!list.length) return;
-  // The list is cleared first: a window closed twice is nothing, a window the app forgets is a
-  // window you cannot reach, and the next start closes anything this pass does not.
-  writeHiddenWindows([]);
-  // All at once, and never longer than this: closing the app must not wait on a helper that is
-  // not answering. What is still open after it is closed on the next start.
-  await Promise.race([
-    Promise.all(list.map(item => runWindowTool(['-Action','close','-Handle', String(item.handle)], {within}).catch(() => {}))),
-    new Promise(resolve => setTimeout(resolve, within)),
-  ]);
-}
 function createWindow() {
   const win = new BrowserWindow({
     width: 1200,
@@ -1504,27 +1430,10 @@ function createWindow() {
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) app.quit();
 app.on('second-instance', () => {if (app.isReady()) createWindow();});
-// Whatever the app is closed by, the job windows it hid go with it: a hidden window with no app
-// left to show it again would be a window you cannot reach.
-let closingHidden = false;
-app.on('before-quit', event => {
-  if (closingHidden || !readHiddenWindows().length) return;
-  closingHidden = true;
-  event.preventDefault();
-  // At most a few seconds, whatever happens: the app closes either way, and a window still
-  // hidden is closed the next time it starts.
-  closeHiddenWindows({within:4000}).catch(() => {}).finally(() => app.quit());
-  setTimeout(() => app.quit(), 5000);
-});
-
 app.whenReady().then(async () => {
   // A second launch handed its window to the app already running (see second-instance).
   if (!singleInstance) return;
   fs.mkdirSync(app.getPath('userData'), { recursive: true });
-  // A window hidden by a run that ended badly is closed before anything else starts, so a
-  // hidden window is never left with no app to bring it back.
-  prepareWindowTool();
-  closeHiddenWindows().catch(() => {});
   extensionBridge = createExtensionBridge({
     statePath: path.join(app.getPath('userData'), 'extension-bridge.json'),
     getProfiles: readProfiles,
@@ -1532,8 +1441,6 @@ app.whenReady().then(async () => {
     // Whether this company's folder is already taken by another application, so a company typed
     // for a job that has not exported yet is refused there rather than at the export.
     appArea: appScreenArea,
-    hideWindow: hideJobWindow,
-    showWindow: showJobWindow,
     // Read when a job reaches a sign-in or sign-up page, and never sent with anything else.
     sitePassword,
     companyTaken: (profile, company) => {

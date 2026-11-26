@@ -348,35 +348,6 @@ test('a profile with no saved password is told to sign in itself', async t => {
   assert.match(asked.body.error,/No sign-in password/);
 });
 
-// A job's window is taken out of sight while the board works in it, and brought back when its
-// card is clicked. The browser asks; the app does it and writes down what it hid.
-test('a job window is hidden on request and shown again', async t => {
-  const did = [];
-  const s = await service(t,{
-    hideWindow: async (jobId, marker) => {did.push(['hide', jobId, marker]);return {ok:true};},
-    showWindow: async jobId => {did.push(['show', jobId]);return {ok:true, shown:true};},
-  });
-  const one = await s.pair('One');
-  const job = s.bridge.assign('p1','https://example.com/job',one.id);
-  const hidden = await s.send('/v1/jobs/'+job.id+'/window',{action:'hide', marker:'RM-12345678'},one.token);
-  assert.equal(hidden.status,200,JSON.stringify(hidden.body));
-  assert.deepEqual(did[0],['hide', job.id, 'RM-12345678']);
-  // The job's history says where its window went, so a window you cannot see is never a mystery.
-  assert.match(s.bridge.dashboard('p1').jobs.find(item => item.id === job.id).events.at(-1).text,/out of sight/);
-  const shown = await s.send('/v1/jobs/'+job.id+'/window',{action:'show'},one.token);
-  assert.equal(shown.status,200);
-  assert.deepEqual(did[1],['show', job.id]);
-});
-
-test('a window that cannot be reached is reported, not pretended', async t => {
-  const s = await service(t,{hideWindow: async () => ({ok:false, error:'No window of this job was found to hide.'})});
-  const one = await s.pair('One');
-  const job = s.bridge.assign('p1','https://example.com/job',one.id);
-  const tried = await s.send('/v1/jobs/'+job.id+'/window',{action:'hide', marker:'RM-1'},one.token);
-  assert.equal(tried.status,409);
-  assert.match(tried.body.error,/No window of this job/);
-});
-
 test('the company you typed is the one the resume export is given', async t => {
   const seen = [];
   // As the app's exporter does: the company typed for this job wins over the resume JSON's,
