@@ -301,6 +301,36 @@ test('a company already taken by another application is refused as you type it',
   assert.equal(s.bridge.dashboard('p1').jobs.find(j => j.id === job.id).company,'Free Co');
 });
 
+// Multiple monitors: the browser opens each job's window on the screen the app is on, instead
+// of wherever Chrome last had focus. The app's screen travels with every state the browser reads.
+test('the screen the app is on is sent to the browser, and only as plain numbers', async t => {
+  let area = {left:1920, top:0, width:2560, height:1400};
+  const s = await service(t,{appArea:() => area});
+  const one = await s.pair('One');
+  const state = await s.send('/v1/state',undefined,one.token);
+  assert.deepEqual(state.body.appArea,{left:1920,top:0,width:2560,height:1400});
+  // No window yet, a screen of no size, or a reader that throws: the browser is told nothing
+  // and chooses for itself, as it did before.
+  area = null;
+  assert.equal((await s.send('/v1/state',undefined,one.token)).body.appArea,null);
+  area = {left:0, top:0, width:0, height:900};
+  assert.equal((await s.send('/v1/state',undefined,one.token)).body.appArea,null);
+  area = {left:'x', top:0, width:1200, height:900};
+  assert.equal((await s.send('/v1/state',undefined,one.token)).body.appArea,null);
+});
+
+// Automatic mode runs the board by itself while you work elsewhere, so its windows must not
+// take the keyboard; a job you send yourself still comes to the front.
+test('a job detail says whether it runs hands-off', async t => {
+  const s = await service(t);
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.handsOff,false);
+  profiles[0].autoPilot = 2;
+  assert.equal((await s.send('/v1/jobs/'+job.id,undefined,one.token)).body.handsOff,true);
+  delete profiles[0].autoPilot;
+});
+
 test('the company you typed is the one the resume export is given', async t => {
   const seen = [];
   // As the app's exporter does: the company typed for this job wins over the resume JSON's,

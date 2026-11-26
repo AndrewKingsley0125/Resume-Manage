@@ -18,7 +18,7 @@ const autoPilot = profile => {const count = Math.trunc(Number(profile && profile
 const fail = (message, status = 400, code = '') => Object.assign(new Error(message), {status, ...(code ? {code} : {})});
 const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
 
-function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', now = Date.now}) {
+function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, now = Date.now}) {
   let state = {connections:[], jobs:[]};
   let server = null, error = '';
   const busy = new Set();
@@ -202,6 +202,9 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // it off brings the saved settings back.
     const hands = autoPilot(profile) > 0;
     return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), resume:job.resume || null,
+      // Automatic mode works through the board by itself: its windows open without taking the
+      // keyboard from whatever you are doing.
+      handsOff:hands,
       fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,
       autoSubmit:hands || profile?.autoSubmit === true,
       // Whether a job that has ended deletes its own ChatGPT conversation from the account.
@@ -343,13 +346,22 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     }
     throw fail('Unknown operation.', 404);
   }
+  // The screen the app is on, for the browser to open each job's window there. Only plain
+  // numbers travel: anything else is treated as "not known".
+  function screenArea() {
+    let area;try {area = appArea();} catch (_) {return null;}
+    if (!area) return null;
+    const value = key => Number.isFinite(Number(area[key])) ? Math.round(Number(area[key])) : null;
+    const [left, top, width, height] = ['left','top','width','height'].map(value);
+    return width > 0 && height > 0 && left !== null && top !== null ? {left, top, width, height} : null;
+  }
   function clientState(client) {
     const jobs = state.jobs.filter(j => j.connectionId === client.id);
     // The extension shows which profile this browser runs.
     // The cursor changes when a job is assigned or a command is queued, so a waiting extension wakes.
     const queued = jobs.flatMap(j => pendingCommands(j).map(c => c.id)).join(',');
     const cleanup = (state.cleanup || []).filter(item => item.connectionId === client.id).map(item => item.jobId);
-    return {client:{...safeConnection(client),profileName:profileName(client.profileId)},jobs:jobs.map(summary),cleanup,
+    return {client:{...safeConnection(client),profileName:profileName(client.profileId)},jobs:jobs.map(summary),cleanup,appArea:screenArea(),
       cursor:(jobs.at(-1)?.id || '') + (queued ? '|' + queued : '') + (cleanup.length ? '|x' + cleanup.join(',') : '')};
   }
   function waitForAssignment(client, res) {

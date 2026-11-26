@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, screen } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1329,6 +1329,20 @@ async function pickBackupFile(parentWin) {
   return { ok: true, path: filePath, payload: parsed };
 }
 
+// The app's own window, so the browser can open each job's window on the screen the app is on
+// instead of wherever Chrome last had focus - on a second monitor that interrupts other work.
+let mainWindow = null;
+// The usable area (no taskbar) of the screen holding most of the app's window. Null while the
+// app has no window, so the browser falls back to choosing for itself.
+function appScreenArea() {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  try {
+    const display = screen.getDisplayMatching(mainWindow.getBounds());
+    const area = display && display.workArea;
+    if (!area || !(area.width > 0) || !(area.height > 0)) return null;
+    return {left:Math.round(area.x), top:Math.round(area.y), width:Math.round(area.width), height:Math.round(area.height)};
+  } catch (_) {return null;}
+}
 function createWindow() {
   const win = new BrowserWindow({
     width: 1200,
@@ -1348,6 +1362,8 @@ function createWindow() {
   });
 
   win.setMenuBarVisibility(false);
+  mainWindow = win;
+  win.on('closed', () => {if (mainWindow === win) mainWindow = null;});
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 }
 
@@ -1359,6 +1375,7 @@ app.whenReady().then(async () => {
     buildPrompt,
     // Whether this company's folder is already taken by another application, so a company typed
     // for a job that has not exported yet is refused there rather than at the export.
+    appArea: appScreenArea,
     companyTaken: (profile, company) => {
       const saveFolder = profile && profile.saveFolder;
       if (!saveFolder) return '';

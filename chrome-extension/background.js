@@ -1167,7 +1167,20 @@ async function requireReady(run) {
   return tab;
 }
 const PANEL_WIDTH = 400;
+// Where the app says it is: every job window, and the Resume Apply window docked to it, belong
+// on that screen. Kept from the last state the app sent.
+async function appArea() {
+  const {appArea: area} = await chrome.storage.session.get('appArea');
+  return area && area.width > 0 && area.height > 0 ? area : null;
+}
+const rememberAppArea = state => {
+  const area = state && state.appArea;
+  if (area && area.width > 0 && area.height > 0) chrome.storage.session.set({appArea:area}).catch(() => {});
+};
 async function jobWindowArea() {
+  // The app's screen first: a job window belongs where the app is, not where Chrome last was.
+  const fromApp = await appArea();
+  if (fromApp) return fromApp;
   const {jobWindowArea: saved} = await chrome.storage.session.get('jobWindowArea');
   if (saved) return saved;
   // The user's own browser window (usually maximized) marks out the screen to use.
@@ -1178,9 +1191,15 @@ async function jobWindowArea() {
   if (area) await chrome.storage.session.set({jobWindowArea:area});
   return area;
 }
-// Each job window opens maximized, filling the screen.
-async function openJobWindow(url, id) {
-  const win = await chrome.windows.create({url, type:'normal', focused:true, state:'maximized'});
+// Each job window opens maximized, filling the screen the app is on. Chrome maximizes a window
+// onto the screen it already stands on, so it is placed inside that screen first. Without a
+// screen from the app it opens where Chrome chooses, as before.
+async function openJobWindow(url, id, {focus = true} = {}) {
+  const area = await appArea();
+  const inside = area ? {left:area.left + 20, top:area.top + 20, width:Math.max(640, area.width - 40), height:Math.max(480, area.height - 40)} : null;
+  const win = await chrome.windows.create(inside ? {url, type:'normal', focused:focus, ...inside} : {url, type:'normal', focused:focus, state:'maximized'})
+    .catch(() => chrome.windows.create({url, type:'normal', focused:focus, state:'maximized'}));
+  if (inside) await chrome.windows.update(win.id,{state:'maximized'}).catch(() => {});
   await saveRun(id,{windowId:win.id, windowSlot:null});
   return win.tabs[0];
 }
@@ -1312,7 +1331,7 @@ async function openTabs(id, {checkReady = true} = {}) {
   try {chatTab = await chrome.tabs.get(run.chatTabId);} catch (_) { /* not opened yet */ }
   // Each job gets its own window with the job site and its own new ChatGPT conversation
   // side by side, and its own Resume Apply window docked on the right.
-  if (!jobTab) jobTab = await openJobWindow(job.url,id);
+  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:!job.handsOff});
   const freshChat = !chatTab;
   if (!chatTab) chatTab = await chrome.tabs.create({url:'https://chatgpt.com/',windowId:jobTab.windowId,active:false});
   // A Resume Apply tab from an earlier layout is replaced by the docked window.
@@ -1326,7 +1345,9 @@ async function openTabs(id, {checkReady = true} = {}) {
   await chrome.storage.session.set({activeJobId:id});
   await request(jobPath(id)+'/status',{status:'tabs-opened'});
   await chrome.tabs.update(jobTab.id,{active:true});
-  await chrome.windows.update(jobTab.windowId,{focused:true});
+  // Automatic mode opens windows while you work elsewhere: they are not brought to the front,
+  // so nothing takes the keyboard from you. A job you sent yourself still comes up.
+  if (!job.handsOff) await chrome.windows.update(jobTab.windowId,{focused:true});
   if (checkReady) await requireReady(run);
   return {message:layout.layout === 'split' ? 'Job site and ChatGPT are side by side.' : layout.layoutNotice,layout:layout.layout};
 }
@@ -1456,7 +1477,7 @@ function startWatcher() {
           const state = await request('/v1/events?after='+encodeURIComponent(cursor));
           // New jobs' windows open in the background: steps queued for jobs already open
           // start straight away instead of waiting for them.
-          cursor = state.cursor || '';openNewAssignments(state).catch(() => {});runAppCommands(state);cleanUpJobs(state.cleanup || []);
+          cursor = state.cursor || '';rememberAppArea(state);openNewAssignments(state).catch(() => {});runAppCommands(state);cleanUpJobs(state.cleanup || []);
           // Once per start: tell the app what each open job is really doing now, replacing
           // anything left over from before Chrome or the extension restarted.
           if (!refreshed) {
@@ -1538,7 +1559,7 @@ async function command(message) {
     startWatcher();
     return {message:'Connected to Resume Manager.'};
   }
-  if (action === 'state') {const state = await request('/v1/state');return {...state,runs:await runs(),...(await chrome.storage.session.get(['suggestedTab','activeJobId']))};}
+  if (action === 'state') {const state = await request('/v1/state');rememberAppArea(state);return {...state,runs:await runs(),...(await chrome.storage.session.get(['suggestedTab','activeJobId']))};}
   if (action === 'forget') {await chrome.storage.local.remove(['credentials','runAnchors']);await chrome.storage.session.clear();return {message:'Local credentials removed. Unlink the slot in the app to free it.'};}
   if (!id) throw new Error('Select an assigned job first.');
   if (action === 'open') return openTabs(id);
@@ -1772,7 +1793,7 @@ chrome.action.onClicked.addListener(tab => {
   startWatcher();
 });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === 'heartbeat') {resumeResponseMonitors();resumeSubmitWatches().catch(() => {});resumeWaitingAutoFill().catch(() => {});startWatcher();request('/v1/state').then(openNewAssignments).catch(() => {});}
+  if (alarm.name === 'heartbeat') {resumeResponseMonitors();resumeSubmitWatches().catch(() => {});resumeWaitingAutoFill().catch(() => {});startWatcher();request('/v1/state').then(state => {rememberAppArea(state);return openNewAssignments(state);}).catch(() => {});}
 });
 chrome.runtime.onStartup.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});
 chrome.runtime.onInstalled.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});

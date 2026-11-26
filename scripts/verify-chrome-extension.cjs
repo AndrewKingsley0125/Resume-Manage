@@ -14,7 +14,8 @@ async function main() {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),'resume-chrome-extension-'));
   const profile = {id:'chrome-test',firstName:'Fixture',applicationDetails:{country:'United States'},applicationMode:'extension',extensionJobLinks:['http://127.0.0.1:17373/fixture-job'],workHistory:[],education:[]};
   const exportedResponses=[];
-  const bridge = createExtensionBridge({getProfiles:()=>[profile],buildPrompt:require('../src/main/prompt').buildPrompt,exportResume:async (profile,response)=>{exportedResponses.push(response);const resume=Resume.parse(response,profile),docxPath=path.join(temp,'resume.docx');fs.writeFileSync(docxPath,require('../src/main/docx').buildDocx(profile,resume,{}));return {resume,files:{path:'fixture.pdf',docxPath,jdPath:'JD.txt'}};}});
+  const appArea = {left:0,top:0,width:1280,height:800};
+  const bridge = createExtensionBridge({getProfiles:()=>[profile],appArea:()=>appArea,buildPrompt:require('../src/main/prompt').buildPrompt,exportResume:async (profile,response)=>{exportedResponses.push(response);const resume=Resume.parse(response,profile),docxPath=path.join(temp,'resume.docx');fs.writeFileSync(docxPath,require('../src/main/docx').buildDocx(profile,resume,{}));return {resume,files:{path:'fixture.pdf',docxPath,jdPath:'JD.txt'}};}});
   let child, socket;
   const jobHtml = `<!doctype html><html><head><title>Engineer at Acme</title><script type="application/ld+json">{"@type":"JobPosting","title":"Engineer","hiringOrganization":{"name":"Acme"},"description":"Build reliable systems. You will design, ship and operate backend services used by millions of customers, work closely with product and design, review code, mentor other engineers, and improve monitoring, testing and deployment across the platform team."}</script></head><body><form><label for="first">First name</label><input id="first"><label for="why">Why our company?</label><textarea id="why"></textarea><label for="resume">Resume / CV</label><input id="resume" name="resume" type="file" accept=".docx"><label for="cover">Cover letter</label><input id="cover" name="cover_letter" type="file"><button type="submit">Submit</button></form><script>globalThis.submitted=false;document.querySelector('form').onsubmit=e=>{e.preventDefault();submitted=true;};</script></body></html>`;
   const baseFixtureJobHtml=jobHtml.replace('<label for="resume">','<label for="country">Country</label><input id="country" class="cx-select-input" role="combobox" aria-haspopup="grid" aria-expanded="false" aria-controls="country-options"><label for="resume">')
@@ -94,6 +95,17 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     }
     assert.ok(automatic && automatic.autoOpened,JSON.stringify(automatic));
     assert.equal(automatic.layout,'split',JSON.stringify(automatic));
+    // Multiple monitors: the job's window opens on the screen the app says it is on, not
+    // wherever Chrome last had focus. The screen the app reports reaches the worker, and the
+    // window it opened overlaps it. (One monitor here, so overlap is all this machine can show;
+    // what it guards is the chain from the app through the bridge to the window.)
+    assert.deepEqual(await evaluate(`chrome.storage.session.get('appArea').then(saved=>saved.appArea)`),appArea,
+      "the app's screen did not reach the extension worker");
+    const placed=await evaluate(`chrome.windows.get(${automatic.windowId})`);
+    const overlaps=(placed.left||0)<appArea.left+appArea.width && (placed.left||0)+(placed.width||0)>appArea.left
+      && (placed.top||0)<appArea.top+appArea.height && (placed.top||0)+(placed.height||0)>appArea.top;
+    assert.ok(overlaps,`job window at ${JSON.stringify(placed)} is not on the app's screen ${JSON.stringify(appArea)}`);
+    console.log("PASS: the job's window opens on the screen the app is on.");
     console.log('PASS: assignment automatically opens the job in its own window.');
     const detail=await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`);
     assert.equal(detail.job.profile.firstName,'Fixture');
