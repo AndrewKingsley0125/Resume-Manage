@@ -12,10 +12,12 @@ const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
 async function main() {
   if(!fs.existsSync(chromePath)) throw new Error('Set RESUME_TEST_CHROME to a Chrome executable.');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),'resume-chrome-extension-'));
-  const profile = {id:'chrome-test',firstName:'Fixture',applicationDetails:{country:'United States'},applicationMode:'extension',extensionJobLinks:['http://127.0.0.1:17373/fixture-job'],workHistory:[],education:[]};
+  const profile = {id:'chrome-test',firstName:'Fixture',email:'fixture@example.test',applicationDetails:{country:'United States'},applicationMode:'extension',extensionJobLinks:['http://127.0.0.1:17373/fixture-job'],workHistory:[],education:[]};
   const exportedResponses=[];
   const appArea = {left:0,top:0,width:1280,height:800};
-  const bridge = createExtensionBridge({getProfiles:()=>[profile],appArea:()=>appArea,buildPrompt:require('../src/main/prompt').buildPrompt,exportResume:async (profile,response)=>{exportedResponses.push(response);const resume=Resume.parse(response,profile),docxPath=path.join(temp,'resume.docx');fs.writeFileSync(docxPath,require('../src/main/docx').buildDocx(profile,resume,{}));return {resume,files:{path:'fixture.pdf',docxPath,jdPath:'JD.txt'}};}});
+  // The password for job-site accounts: none at first, as on a computer where it was never saved.
+  let savedSitePassword='';
+  const bridge = createExtensionBridge({getProfiles:()=>[profile],appArea:()=>appArea,sitePassword:()=>savedSitePassword,buildPrompt:require('../src/main/prompt').buildPrompt,exportResume:async (profile,response)=>{exportedResponses.push(response);const resume=Resume.parse(response,profile),docxPath=path.join(temp,'resume.docx');fs.writeFileSync(docxPath,require('../src/main/docx').buildDocx(profile,resume,{}));return {resume,files:{path:'fixture.pdf',docxPath,jdPath:'JD.txt'}};}});
   let child, socket;
   const jobHtml = `<!doctype html><html><head><title>Engineer at Acme</title><script type="application/ld+json">{"@type":"JobPosting","title":"Engineer","hiringOrganization":{"name":"Acme"},"description":"Build reliable systems. You will design, ship and operate backend services used by millions of customers, work closely with product and design, review code, mentor other engineers, and improve monitoring, testing and deployment across the platform team."}</script></head><body><form><label for="first">First name</label><input id="first"><label for="why">Why our company?</label><textarea id="why"></textarea><label for="resume">Resume / CV</label><input id="resume" name="resume" type="file" accept=".docx"><label for="cover">Cover letter</label><input id="cover" name="cover_letter" type="file"><button type="submit">Submit</button></form><script>globalThis.submitted=false;document.querySelector('form').onsubmit=e=>{e.preventDefault();submitted=true;};</script></body></html>`;
   const baseFixtureJobHtml=jobHtml.replace('<label for="resume">','<label for="country">Country</label><input id="country" class="cx-select-input" role="combobox" aria-haspopup="grid" aria-expanded="false" aria-controls="country-options"><label for="resume">')
@@ -410,6 +412,51 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     assert.equal(chatDeletes[0].url,'https://chatgpt.com/backend-api/conversation/'+conversation);
     assert.deepEqual(JSON.parse(chatDeletes[0].body),{is_visible:false});
     console.log("PASS: an ended job deletes its own ChatGPT conversation, and only that one, before its tabs close.");
+    // A Workday-style site that wants an account, start to finish in the real worker. No password
+    // is saved yet, so the job stops and asks for one; saving it starts the job again by itself.
+    // It makes the account first; the site says one exists for this address, so it switches to
+    // Sign In and signs in - pressing each button where Workday listens, on its click_filter.
+    const accountLog=[];
+    const accountSite=require('node:http').createServer((req,res)=>{
+      let body='';req.on('data',chunk=>body+=chunk);req.on('end',()=>{
+        if(req.url==='/wd/log'){accountLog.push(JSON.parse(body));return res.end('{}');}
+        if(req.url==='/wd/signin'){const sent=JSON.parse(body);accountLog.push({step:'signin',...sent});res.setHeader('Content-Type','application/json');return res.end(JSON.stringify({ok:sent.email===profile.email && sent.password==='Fixture#Pass1'}));}
+        if(req.url==='/wd/myinfo'){accountLog.push({step:'myinfo'});res.setHeader('Content-Type','text/html');return res.end('<!doctype html><title>My Information</title><h1>My Information</h1><form><label>City<input name="city"></label></form>');}
+        res.setHeader('Content-Type','text/html');res.end(fs.readFileSync(path.join(__dirname,'fixtures/workday-account.html')));
+      });
+    });
+    await new Promise(resolve=>accountSite.listen(0,'127.0.0.1',resolve));
+    try {
+      const accountUrl=`http://127.0.0.1:${accountSite.address().port}/wd/apply`;
+      profile.extensionJobLinks.push(accountUrl);
+      const accountJob=bridge.assign(profile.id,accountUrl,connection.id);
+      let accountRun;
+      for(let i=0;i<100;i++){accountRun=(await evaluate(`chrome.runtime.sendMessage({action:'state'})`))?.runs?.[accountJob.id];if(accountRun?.jobTabId && accountRun?.ready)break;await delay(100);}
+      assert.ok(accountRun?.jobTabId,JSON.stringify(accountRun));
+      const jobNow=()=>bridge.dashboard(profile.id).jobs.find(j=>j.id===accountJob.id);
+      bridge.command(profile.id,accountJob.id,'auto');
+      for(let i=0;i<150 && !jobNow()?.needsPassword;i++)await delay(100);
+      assert.equal(jobNow()?.needsPassword,true,'a site wanting an account, with no password saved, did not ask for one: '+JSON.stringify(jobNow()?.progress));
+      for(let i=0;i<100 && !/no password is saved/i.test(jobNow().progress?.text || '');i++)await delay(100);
+      assert.match(jobNow().progress?.text || '',/no password is saved/i,'the card does not say what it needs: '+JSON.stringify(jobNow().progress));
+      assert.equal(accountLog.length,0,'something was submitted before there was a password');
+      console.log('PASS: with no password saved, a site wanting an account stops and asks for one.');
+      savedSitePassword='Fixture#Pass1';
+      bridge.passwordSaved(profile.id);
+      for(let i=0;i<300 && !accountLog.some(e=>e.step==='myinfo');i++)await delay(100);
+      const made=accountLog.find(e=>e.step==='signup');
+      assert.ok(made,'no account was made: '+JSON.stringify({log:accountLog,progress:jobNow()?.progress}));
+      assert.deepEqual({email:made.email,password:made.password,verify:made.verify,terms:made.terms,bee:made.bee},
+        {email:'fixture@example.test',password:'Fixture#Pass1',verify:'Fixture#Pass1',terms:true,bee:''},'the account form was not filled as it should be');
+      const signedIn=accountLog.find(e=>e.step==='signin');
+      assert.ok(signedIn,'it never switched to Sign In after the site said the account exists: '+JSON.stringify({log:accountLog,progress:jobNow()?.progress}));
+      assert.ok(accountLog.some(e=>e.step==='myinfo'),'the sign-in did not get through: '+JSON.stringify({log:accountLog,progress:jobNow()?.progress}));
+      assert.equal(jobNow().needsPassword,false);
+      assert.ok(jobNow().events.some(e=>/Sign-in details given/.test(e.text)));
+      assert.ok(!JSON.stringify(jobNow()).includes('Fixture#Pass1'),'the password was written into the job');
+      console.log('PASS: saving the password carries on by itself: it makes the account, and where one exists, signs in.');
+      await evaluate(`chrome.runtime.sendMessage({action:'stop',id:${JSON.stringify(accountJob.id)}})`).catch(()=>{});
+    } finally {accountSite.close();}
     // Last, because it ends the run: closing the app closes the windows it had this browser open.
     // A job is sent, its windows open, and the app says it is closing; the job's tabs must go, and
     // a tab the user opened must stay.
@@ -425,6 +472,13 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     assert.equal(stillOpen,0,"the job's tabs were left open when the app closed");
     assert.equal(await evaluate(`chrome.tabs.get(${mine}).then(()=>true,()=>false)`),true,'a tab the user opened was closed too');
     console.log('PASS: closing the app closes the windows it opened, and nothing else.');
+    // A new build puts newer files where Chrome loaded the extension from; the extension reads
+    // its manifest from disk to notice, and reloads itself (see newerOnDisk in background.js).
+    const manifestNow=JSON.parse(fs.readFileSync(manifestPath,'utf8'));
+    fs.writeFileSync(manifestPath,JSON.stringify({...manifestNow,version:'99.0.0'}));
+    const seen=await evaluate(`fetch(chrome.runtime.getURL('manifest.json'),{cache:'no-store'}).then(r=>r.json()).then(m=>[m.version,chrome.runtime.getManifest().version])`);
+    assert.deepEqual(seen,['99.0.0',manifestNow.version],'the extension cannot see a newer manifest on disk');
+    console.log('PASS: a newer build on disk is visible to the running extension, so it can reload itself.');
   } finally {
     if(socket && socket.readyState===WebSocket.OPEN){try{await send('Browser.close');}catch(_){}socket.close();}
     if(child && child.exitCode===null){await Promise.race([new Promise(resolve=>child.once('exit',resolve)),delay(3000)]);if(child.exitCode===null)child.kill();}

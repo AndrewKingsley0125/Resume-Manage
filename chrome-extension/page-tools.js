@@ -1,5 +1,5 @@
 (() => {
-  const version=50;
+  const version=53;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -1440,8 +1440,9 @@
       action: control ? named(control) : '',
       // The other way in, offered from this page: Workday's sign-in screen has a Create Account
       // control that brings up its sign-up form, and its sign-up form a Sign In one back.
-      canSignUp: !makesAccount && !!upControl,
-      canSignIn: makesAccount && !!inControl,
+      // Anywhere on the page but its header: Workday keeps its Sign In link outside the form.
+      canSignUp: !makesAccount && !!switchControl('signup'),
+      canSignIn: makesAccount && !!switchControl('signin'),
       // Only what the page asks for: a name is filled when it wants one, never invented.
       wantsName: !!boxFor(scope, /first ?name|given ?name/i),
       hasConfirm: !!confirm,
@@ -1515,7 +1516,7 @@
   }
   // Goes to the other form a page offers - from signing in to making an account, or back.
   // Only a control that says so; nothing is submitted by it.
-  function switchAuth(to) {
+  function switchControl(to) {
     const named = el => (text(el) || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
     const wanted = to === 'signup' ? SIGN_UP : SIGN_IN;
     const own = document.querySelector(to === 'signup' ? '[data-automation-id="createAccountLink"]' : '[data-automation-id="signInLink"]');
@@ -1525,7 +1526,11 @@
       // the overlay drawn over one.
       .filter(el => !el.matches('button[type="submit"],input[type="submit"],[data-automation-id="click_filter"],[data-automation-id$="SubmitButton"]'))
       .filter(el => !el.closest('header,nav,[data-automation-id="utilityMenu"]'));
-    const control = own && visible(own) ? own : controls[0] || null;
+    return own && visible(own) ? own : controls[0] || null;
+  }
+  function switchAuth(to) {
+    const named = el => (text(el) || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+    const control = switchControl(to);
     if (!control) return {done:false, message:'This page offers no way to the other form.'};
     const clicked = named(control);
     setTimeout(() => pressButton(control), 50);
@@ -1534,9 +1539,17 @@
   // What the page says went wrong, for a sign-in that did not go through.
   function authError() {
     const text_ = node => (node?.innerText || '').replace(/\s+/g, ' ').trim();
-    const spots = [...document.querySelectorAll('[role="alert"],[aria-live],.error,.alert,[class*="error" i],[class*="invalid" i]')].filter(visible);
-    const said = spots.map(text_).find(value => value && value.length < 300) || '';
-    return said;
+    // An alert first, then anything named as an error; a live region only when what it says reads
+    // as a complaint - Workday announces "current step 1 of 7" in one.
+    const seen = selector => [...document.querySelectorAll(selector)].filter(visible).map(text_).filter(value => value && value.length < 300);
+    const complaint = /error|invalid|incorrect|wrong|exist|already|registered|required|not (?:valid|match|found|recogni[sz]ed)|failed|locked|try again/i;
+    return seen('[role="alert"]')[0]
+      || seen('[data-automation-id*="error" i],[data-automation-id*="alert" i],[id^="error" i],.error,.alert,[class*="error" i],[class*="invalid" i]')[0]
+      // What a box marked invalid points to as its message.
+      || [...document.querySelectorAll('[aria-invalid="true"]')].flatMap(box => `${box.getAttribute('aria-describedby') || ''} ${box.getAttribute('aria-errormessage') || ''}`.split(/ +/).filter(Boolean))
+        .map(id => document.getElementById(id)).filter(node => node && visible(node)).map(text_).find(value => value && value.length < 300 && complaint.test(value))
+      || seen('[aria-live]').find(value => complaint.test(value))
+      || '';
   }
   function blocker() {
     const onScreen=el=>{const box=el.getBoundingClientRect();return visible(el) && box.width>30 && box.height>30 && box.bottom>0 && box.right>0;};

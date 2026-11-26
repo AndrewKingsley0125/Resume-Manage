@@ -1,0 +1,49 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Create Account</title></head>
+<body>
+<!-- Workday's account screens as they behave: no form submission, a click_filter over each
+     button that is the only thing listening, the Sign In link outside the form, a honeypot box,
+     and an employer that already has an account for this address. -->
+<div id="root"></div>
+<script>
+const root = document.getElementById('root');
+const log = (step, data) => fetch('/wd/log', {method:'POST', body:JSON.stringify({step, ...data})});
+function signup() {
+  document.title = 'Create Account';
+  root.innerHTML = '<form onsubmit="return false"><h2>Create Account</h2>'
+    + '<label for="e">Email Address</label><input type="text" id="e" data-automation-id="email">'
+    + '<label for="p">Password</label><input type="password" id="p" data-automation-id="password">'
+    + '<label for="p2">Verify New Password</label><input type="password" id="p2" data-automation-id="verifyPassword">'
+    + '<div><input type="checkbox" id="t" data-automation-id="createAccountCheckbox"><label for="t">Yes, I have read and consent to the terms and conditions</label></div>'
+    + '<input type="text" data-automation-id="beecatcher" id="bee" style="position:absolute;left:-9999px">'
+    + '<div style="position:relative;width:160px;height:32px"><button type="submit" data-automation-id="createAccountSubmitButton">Create Account</button>'
+    + '<div data-automation-id="click_filter" role="button" aria-label="Create Account" id="make" style="position:absolute;inset:0"></div></div>'
+    + '<div id="msg"></div></form>'
+    + '<p>Already have an account? <button type="button" data-automation-id="signInLink" id="to-in">Sign In</button></p>';
+  document.getElementById('make').addEventListener('click', () => {
+    const v = id => document.getElementById(id).value;
+    log('signup', {email:v('e'), password:v('p'), verify:v('p2'), terms:document.getElementById('t').checked, bee:v('bee')});
+    const msg = document.getElementById('msg');msg.setAttribute('role', 'alert');
+    msg.textContent = 'Error: An account using this email address already exists.';
+  });
+  document.getElementById('to-in').addEventListener('click', signin);
+}
+function signin() {
+  document.title = 'Sign In';
+  root.innerHTML = '<form onsubmit="return false"><h2>Sign In</h2>'
+    + '<label for="e">Email Address</label><input type="text" id="e" data-automation-id="email">'
+    + '<label for="p">Password</label><input type="password" id="p" data-automation-id="password">'
+    + '<div style="position:relative;width:160px;height:32px"><button type="submit" data-automation-id="signInSubmitButton">Sign In</button>'
+    + '<div data-automation-id="click_filter" role="button" aria-label="Sign In" id="go" style="position:absolute;inset:0"></div></div>'
+    + '<div id="msg"></div></form>'
+    + '<p>Don\'t have an account yet? <button type="button" data-automation-id="createAccountLink">Create Account</button></p>';
+  document.getElementById('go').addEventListener('click', async () => {
+    const v = id => document.getElementById(id).value;
+    const ok = await (await fetch('/wd/signin', {method:'POST', body:JSON.stringify({email:v('e'), password:v('p')})})).json();
+    if (ok.ok) location.href = '/wd/myinfo';
+    else {const msg = document.getElementById('msg');msg.setAttribute('role', 'alert');msg.textContent = 'Error: Wrong email address or password.';}
+  });
+}
+signup();
+</script>
+</body></html>

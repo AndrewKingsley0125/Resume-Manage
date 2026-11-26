@@ -412,6 +412,34 @@
     });
     return button;
   }
+  // The site wants an account and no password is saved: asked for here, on the card, once. It is
+  // saved the same way as under Pair a browser (encrypted, never shown again), and every job that
+  // was waiting for it carries on by itself.
+  function passwordAsk(job) {
+    const form = el('form', 'job-card-password flex items-center gap-1.5');
+    form.title = 'This site wants an account. The password is used for every job site that asks, kept encrypted on this computer.';
+    const input = el('input', 'min-w-0 flex-1 rounded border border-line bg-bg px-1.5 py-0.5 text-xs text-ink outline-none focus:border-accent');
+    input.type = 'password';input.autocomplete = 'new-password';input.placeholder = 'Password for job-site accounts';
+    input.setAttribute('aria-label', `Password for job-site accounts, for ${jobName(job)}`);
+    const save = el('button', 'btn btn-primary btn-sm flex-none px-2 py-0.5 text-xs', 'Save');save.type = 'submit';
+    form.append(input, save);
+    for (const type of ['click', 'keydown', 'mousedown']) form.addEventListener(type, event => event.stopPropagation());
+    form.addEventListener('submit', async event => {
+      event.preventDefault();event.stopPropagation();
+      if (!input.value) {input.focus();return;}
+      save.disabled = true;
+      const active = token;
+      try {
+        const result = await window.api.extensionSetSitePassword({profileId:currentProfile.id, password:input.value});
+        input.value = '';
+        if (active !== token) return;
+        $('extension-dispatch-status').textContent = result && result.error ? result.error : 'Password saved. The jobs waiting for an account carry on now.';
+        await showPasswordState();await refreshConnections();
+      } catch (error) {if (active === token) $('extension-dispatch-status').textContent = error.message;}
+      finally {save.disabled = false;}
+    });
+    return form;
+  }
   function jobMenu(job) {
     const wrap = el('div', 'job-menu-wrap relative flex-none');
     const toggle = el('button', 'btn btn-ghost btn-sm job-menu-button px-2.5 py-[5px] text-base leading-none tracking-[1px]', '⋯');toggle.type = 'button';
@@ -739,7 +767,7 @@
     } else if (window.api && window.api.extensionAssign) {actions.append(sendButton(link, job));steps++;}
     actions.addEventListener('click', event => event.stopPropagation());
     foot.append(actions);
-    row.append(head, meta, foot);
+    row.append(head, meta, ...(job && open && job.needsPassword && window.api && window.api.extensionSetSitePassword ? [passwordAsk(job)] : []), foot);
     if (!changed && !steps) foot.hidden = true;
     // Drag a card to another column (see moveRule); a plain click opens its details.
     row.addEventListener('pointerdown', event => startCardDrag(event, row, link, job));

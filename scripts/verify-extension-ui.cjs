@@ -233,6 +233,8 @@ app.whenReady().then(async () => {
     ipcMain.handle('extension:state',()=>bridgeState);
     const commands=[];ipcMain.handle('extension:command',(_e,args)=>{commands.push(args);return {ok:true};});
     const companies=[];ipcMain.handle('extension:setCompany',(_e,args)=>{companies.push(args);return {ok:true};});
+    const passwords=[];ipcMain.handle('extension:setSitePassword',(_e,args)=>{passwords.push(args);return {saved:true};});
+    ipcMain.handle('extension:hasSitePassword',()=>passwords.length>0);
     // Another window of the app running this profile, as the main process reports it.
     let heldElsewhere=false;
     ipcMain.handle('extension:claim',()=>({driving:!heldElsewhere}));
@@ -266,6 +268,16 @@ app.whenReady().then(async () => {
     assert.deepEqual(await manager.webContents.executeJavaScript('[...document.querySelectorAll("#extension-job-list .ext-board .ext-column-head h3")].map(h=>h.textContent)'),['To do','In Progress','Waiting on You','Done','Failed']);
     assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-job-list [data-column=\\"waiting\\"] .job-card.job-attention .job-card-title").textContent'),'Staff Engineer');
     assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-job-list [data-column=\\"waiting\\"] .ext-column-count").textContent'),'1');
+    // A site wanting an account with no password saved: the card asks for it, and Save sends it.
+    const waitingJob=bridgeState.jobs[0];
+    bridgeState.jobs[0]={...waitingJob,needsPassword:true};
+    await wait(manager,'!!document.querySelector("#extension-job-list .job-card .job-card-password input[type=password]")');
+    await manager.webContents.executeJavaScript('const box=document.querySelector(".job-card-password input");box.value="Typed#Pass1";document.querySelector(".job-card-password button").click();true');
+    for(let i=0;i<50 && !passwords.length;i++)await new Promise(resolve=>setTimeout(resolve,100));
+    assert.deepEqual(passwords,[{profileId:'extension',password:'Typed#Pass1'}]);
+    bridgeState.jobs[0]=waitingJob;
+    await wait(manager,'!document.querySelector(".job-card-password")');
+    console.log('PASS: a card waiting for an account asks for the password, and saving it sends it once.');
     assert.equal(await manager.webContents.executeJavaScript('document.querySelector("#extension-job-list .job-card").tagName'),'ARTICLE');
     // Bringing a window to the front in Chrome is not work on the application: while Chrome has
     // that step waiting, the card stays in Waiting on You and keeps saying what it needs. A

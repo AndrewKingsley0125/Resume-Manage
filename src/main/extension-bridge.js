@@ -58,7 +58,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     return profile;
   }
   const safeConnection = c => ({id:c.id, name:c.name, connected:c.lastSeen > 0 && now() - c.lastSeen < 90000, lastSeen:c.lastSeen, pairedAt:c.pairedAt || null, profileId:c.profileId || null});
-  const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, needsCompany:!!job.needsCompany, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null});
+  const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, needsCompany:!!job.needsCompany, needsPassword:!!job.needsPassword, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null});
   // Steps the app can start for a job; its extension runs them and reports back.
   const COMMANDS = ['open','fullAuto','prepare','confirmResume','replaceResume','auto','scan','ask','fill','complete','fail','focus','details','stop'];
   const pendingCommands = job => (job.commands || []).filter(c => !c.done);
@@ -164,6 +164,16 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     persist();
     return summary(job);
   }
+  // A password for job-site accounts was just saved: every job of that profile that stopped for
+  // want of one carries on by itself, from the page it stopped on.
+  function passwordSaved(profileId) {
+    for (const job of state.jobs.filter(j => j.profileId === profileId && j.needsPassword)) {
+      job.needsPassword = false;
+      try {command(profileId, job.id, 'auto');}
+      catch (error) {logEvent(job, `Password saved, but auto-fill could not be started again: ${error.message}`, 'attention');}
+    }
+    persist();
+  }
   function unlink(id) {
     state.connections = state.connections.filter(c => c.id !== id);
     for (const job of state.jobs) if (job.connectionId === id && job.status !== 'completed') job.status = 'unlinked';
@@ -255,7 +265,12 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (kind === 'credentials') {
       const profile = profileFor(job);
       const password = String(sitePassword(job.profileId) || '');
-      if (!password) throw fail('No sign-in password is saved for this profile. Add one in Resume Manager, or sign in yourself.', 409);
+      if (!password) {
+        // The card asks for it there and then; saving it starts this job's auto-fill again.
+        if (!job.needsPassword) {job.needsPassword = true;logEvent(job, 'This site wants an account: enter the password for job-site accounts', 'attention');persist();}
+        throw fail('No sign-in password is saved for this profile. Add one in Resume Manager, or sign in yourself.', 409);
+      }
+      if (job.needsPassword) job.needsPassword = false;
       logEvent(job, `Sign-in details given to ${client.name || 'the browser'} for ${(() => {try {return new URL(job.url).hostname;} catch (_) {return 'the job site';}})()}`);
       persist();
       return {email:String(profile.email || '').trim(), password, firstName:String(profile.firstName || '').trim(), lastName:String(profile.lastName || '').trim(), phone:String(profile.phone || '').trim()};
@@ -470,6 +485,6 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   // Each exported job's resume folder and job link, so the Manage process table can show the
   // link of resumes exported before links were saved in the folder.
   const exportedLinks = () => state.jobs.filter(job => job.files && job.files.folder && job.url).map(job => ({folder:job.files.folder, url:job.url}));
-  return {start, stop, closeBrowserWindows, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks};
+  return {start, stop, closeBrowserWindows, passwordSaved, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks};
 }
 module.exports = { createExtensionBridge, PORT };

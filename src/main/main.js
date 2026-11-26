@@ -1519,7 +1519,11 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('extension:setCompany', (_event, args) => extensionBridge.setCompany(args.profileId, args.jobId, args.company));
   // The password job sites are signed in with: saved encrypted, never read back to the screen.
-  ipcMain.handle('extension:setSitePassword', (_event, args) => saveSitePassword(args && args.profileId, args && args.password));
+  ipcMain.handle('extension:setSitePassword', (_event, args) => {
+    const result = saveSitePassword(args && args.profileId, args && args.password);
+    if (result.saved && extensionBridge) extensionBridge.passwordSaved(args.profileId);
+    return result;
+  });
   ipcMain.handle('extension:hasSitePassword', (_event, profileId) => !!sitePassword(typeof profileId === 'string' ? profileId : ''));
   // Automatic mode belongs to one window at a time, so two windows never send the same job.
   ipcMain.handle('extension:claim', (event, profileId) => claimProfile(typeof profileId === 'string' ? profileId : '', BrowserWindow.fromWebContents(event.sender)));

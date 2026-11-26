@@ -1690,6 +1690,24 @@ function cleanUpJobs(ids) {
     })();
   }
 }
+// This extension is loaded unpacked from the app's own folder, so a new build of Resume Manager
+// puts newer files on disk while Chrome keeps running the old ones until it is reloaded by hand.
+// It checks now and then, and reloads itself once nothing is being worked on - the jobs are all
+// kept in storage, and their windows stay open, so they pick up where they were.
+let diskChecked = 0;
+async function newerOnDisk() {
+  if (Date.now() - diskChecked < 20000) return false;
+  diskChecked = Date.now();
+  if (locks.size || runningCommands.size) return false;
+  try {
+    const onDisk = await (await fetch(chrome.runtime.getURL('manifest.json'), {cache:'no-store'})).json();
+    const running = chrome.runtime.getManifest().version;
+    if (!onDisk?.version || onDisk.version === running) return false;
+    console.info(`[Resume Apply] ${onDisk.version} is on disk and ${running} is running: reloading.`);
+    chrome.runtime.reload();
+    return true;
+  } catch (_) {return false;}
+}
 function startWatcher() {
   if (watching) return;
   watching = true;
@@ -1703,6 +1721,7 @@ function startWatcher() {
           // start straight away instead of waiting for them.
           // Resume Manager is closing: the windows it had this browser open go with it.
           if (state.closing) {await closeAppWindows();await request('/v1/closed',{ok:true}).catch(() => {});return;}
+          if (await newerOnDisk()) return;
           cursor = state.cursor || '';rememberAppArea(state);openNewAssignments(state).catch(() => {});runAppCommands(state);cleanUpJobs(state.cleanup || []);
           // Once per start: tell the app what each open job is really doing now, replacing
           // anything left over from before Chrome or the extension restarted.
