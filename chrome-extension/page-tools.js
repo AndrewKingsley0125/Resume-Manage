@@ -1,5 +1,5 @@
 (() => {
-  const version=46;
+  const version=47;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -28,28 +28,13 @@
   const text = el => (el ? el.innerText || el.textContent || '' : '').replace(/\s+/g, ' ').trim();
   const visible = el => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
   const query = selectors => selectors.map(s => document.querySelector(s)).find(Boolean);
-  const sites = [
-    [/greenhouse\.io$/, 'greenhouse', '.job__description', '.job__title h1', '#application-form'],
-    [/ashbyhq\.com$/, 'ashby', '[class*="jobDescription"], .ashby-job-posting-description', 'h1', '.ashby-application-form-container'],
-    // Lever: the description, each list (What you'll do, Requirements) and the closing text
-    // are separate sections.
-    [/lever\.co$/, 'lever', '.content-wrapper .section-wrapper .section, .posting-page [data-qa="job-description"], .posting-page [data-qa="closing-description"]', '.posting-headline h2', '#application-form', true],
-    [/myworkdayjobs\.com$|myworkdaysite\.com$/, 'workday', '[data-automation-id="jobPostingDescription"]', '[data-automation-id="jobPostingHeader"]', '[data-automation-id="applyFlowPage"]'],
-    [/workable\.com$/, 'workable', '[data-ui="job-description"], [data-ui="job-requirements"], [data-ui="job-benefits"]', 'h1', 'form[data-ui="application-form"]', true],
-    [/bamboohr\.com$/, 'bamboohr', '.BambooRichText, .job-description', 'h1', '#job-application-form'],
-    [/rippling\.com$/, 'rippling', '[class*="job-description"], [class*="jobDescription"]', 'h1', 'form'],
-    [/recruiterflow\.com$/, 'recruiterflow', '.job-description', 'h1', '.basic-info-inputs-container, .additional-info-inputs-container'],
-    [/dover\.com$/, 'dover', '[class*="description" i]', 'h1', 'form'],
-    [/gem\.com$/, 'gem', '[class*="description" i]', 'h1', 'form'],
-    [/comeet\.(com|co)$/, 'comeet', '.position-description, .job-description', 'h1', 'form'],
-    // HiBob: Summary, Responsibilities, Qualifications and Benefits, each its own section.
-    [/hibob\.com$/, 'hibob', '[data-testid$="-overview-section"]', 'b-display-2[role="heading"], [role="heading"][aria-level="3"]', 'form', true],
-    // Oracle Recruiting Cloud (Candidate Experience): Job Info, Job Description, About Us, each a
-    // section with its own header. Its posting data holds only the description.
-    [/oraclecloud\.com$/, 'oracle', '.job-details__section:has(> .job-details__description-header)', '.job-details__title, h1', 'form', true],
-    [/deel\.com$/, 'deel', '[class*="richTextDisplay"]', 'h1', 'form'],
-  ];
-  const adapter = sites.find(([pattern]) => pattern.test(location.hostname)) || [null, 'generic', 'article, main', 'h1', 'form'];
+  // One file per job site, in sites/, each registering its own rules; a page on a site with no
+  // file of its own is read by the general rules below. Anything a file leaves out falls back to
+  // those, so a file may hold as little as a name and a host (sites/README.md).
+  const GENERAL = {name:'generic', description:'article, main', title:'h1', form:'form'};
+  const rule = (globalThis.ResumeApplySites || []).find(site => site && site.host instanceof RegExp && site.host.test(location.hostname));
+  const adapter = [rule?.host || null, rule?.name || GENERAL.name, rule?.description || GENERAL.description,
+    rule?.title || GENERAL.title, rule?.form || GENERAL.form, rule?.sections === true];
   // The user's own last click or key press. Everything the extension does is
   // synthetic (isTrusted false), so this separates the user's Submit from a
   // submit triggered by a dropdown the extension is operating.

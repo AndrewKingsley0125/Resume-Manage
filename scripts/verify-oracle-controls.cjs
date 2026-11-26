@@ -2,6 +2,7 @@
 // and cx-single-select-combo-box/free-text markup. No real account or form data.
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const {pathToFileURL}=require('node:url');
+
 if(!process.versions.electron) {
   const {spawnSync}=require('node:child_process');
   const env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
@@ -9,6 +10,11 @@ if(!process.versions.electron) {
   process.exit(result.status || (result.error?1:0));
 }
 const {app,BrowserWindow,session}=require('electron');let win;
+// The job-site rule files, as the browser injects them before the page tools.
+function siteRulesSource() {
+  const dir = path.join(__dirname, '../chrome-extension/sites');
+  return fs.readdirSync(dir).filter(name => name.endsWith('.js')).map(name => fs.readFileSync(path.join(dir, name), 'utf8')).join(';') + ';';
+}
 app.whenReady().then(async()=>{
   try {
     win=new BrowserWindow({show:false,webPreferences:{sandbox:true,contextIsolation:true}});
@@ -32,7 +38,7 @@ app.whenReady().then(async()=>{
       freeText('city','City',false);freeText('addressLine1','Address Line 1',true);
       const phone=document.createElement('input');phone.id='phone';phone.type='tel';phone.setAttribute('aria-label','Phone Number');phone.placeholder='1234567890';phone.maxLength=10;phone.pattern='[0-9]{10}';form.append(phone);
     })()`);
-    await win.webContents.executeJavaScript(fs.readFileSync(path.join(__dirname,'../chrome-extension/page-tools.js'),'utf8'));
+    await win.webContents.executeJavaScript(siteRulesSource()+fs.readFileSync(path.join(__dirname,'../chrome-extension/page-tools.js'),'utf8'));
     const initial=await win.webContents.executeJavaScript('ResumeApplyPage.scan()');
     for(const label of ['Country','Gender','Veteran Status'])assert.deepEqual(initial.fields.find(field=>field.label===label).options,[]);
     const scan=await win.webContents.executeJavaScript('ResumeApplyPage.discoverOptions()');

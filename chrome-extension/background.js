@@ -70,7 +70,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, change) => {
     reportProgress(id, run);
     if (change.status === 'complete') {
       // The page's tools, so a Submit you click on a page the extension never read is seen too.
-      chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['page-tools.js']}).catch(() => {});
+      chrome.scripting.executeScript({target:{tabId,allFrames:true},files:PAGE_FILES}).catch(() => {});
       if (run.submitWatch) watchSubmission(id).catch(() => {});
     }
   }
@@ -156,6 +156,11 @@ async function ensureRun(id) {
   await openTabs(id,{checkReady:false});
   return getRun(id);
 }
+// Every job site with rules of its own has a file in sites/; they register themselves before
+// page-tools.js, which picks the one matching the page it is on. Adding a site is adding a file
+// there and its name here.
+const SITE_RULES = ['greenhouse','ashby','lever','workday','workable','icims','bamboohr','rippling','recruiterflow','dover','gem','comeet','hibob','oracle','deel'];
+const PAGE_FILES = [...SITE_RULES.map(name => `sites/${name}.js`), 'page-tools.js'];
 const jobPath = id => '/v1/jobs/' + encodeURIComponent(id);
 // Saved answers for each profile and site, kept across jobs. Writes are queued
 // so a fill and a submit report arriving together cannot drop each other.
@@ -253,7 +258,7 @@ async function submitStateOf(tabId,before) {
   // A tab still loading has no form yet; that is not the application form going away.
   if(tab.status==='loading')return {...noState,loading:true};
   try {
-    await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['page-tools.js']});
+    await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:PAGE_FILES});
     const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:(seen)=>{try {return globalThis.ResumeApplyPage.submitState(seen);} catch (_) {return null;}},args:[before || []]});
     const states=results.map(item=>item.result).filter(Boolean);
     if(!states.length)return {...noState};
@@ -437,7 +442,7 @@ async function page(tabId, method, args = [], frameId = 0) {
   await emulateFocus(tabId);
   // Lets a fill read React's own value for a field (see page-main.js).
   if(method==='fill')await chrome.scripting.executeScript({target:{tabId,frameIds:[frameId]},world:'MAIN',files:['page-main.js']}).catch(()=>{});
-  await chrome.scripting.executeScript({target:{tabId,frameIds:[frameId]},files:['page-tools.js']});
+  await chrome.scripting.executeScript({target:{tabId,frameIds:[frameId]},files:PAGE_FILES});
   const result = await chrome.scripting.executeScript({target:{tabId,frameIds:[frameId]},func:async (name,values) => {try{return {value:await globalThis.ResumeApplyPage[name](...values)};}catch(e){return {error:e.message};}},args:[method,args]});
   const output = result[0] && result[0].result;
   if (!output || output.error) throw new Error(output && output.error || 'The page could not run this step. Reload it and retry.');
@@ -813,7 +818,7 @@ async function startAutoFill(id,run) {
 const pageSignature=fields=>`${fields[0]?.pageUrl || ''}|${fields.map(field=>field.label).join('|')}`;
 async function pageBlocker(run) {
   try {
-    await chrome.scripting.executeScript({target:{tabId:run.jobTabId,allFrames:true},files:['page-tools.js']});
+    await chrome.scripting.executeScript({target:{tabId:run.jobTabId,allFrames:true},files:PAGE_FILES});
     const results=await chrome.scripting.executeScript({target:{tabId:run.jobTabId,allFrames:true},func:()=>globalThis.ResumeApplyPage.blocker()});
     return results.map(item=>item.result).find(Boolean) || null;
   }catch(_){return page(run.jobTabId,'blocker').catch(()=>null);}
@@ -1369,7 +1374,7 @@ async function pageJob(tabId) {
   for (let attempt = 0; attempt < 5; attempt++) {
     let frames = 0;
     try {
-      await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['page-tools.js']});
+      await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:PAGE_FILES});
       const results = await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:() => {try {return globalThis.ResumeApplyPage.job();} catch (_) {return null;}}});
       frames = results.length;
       const found = results.map(item => item.result).filter(item => item && item.description).sort((a,b) => rank(b) - rank(a))[0];
@@ -1571,7 +1576,7 @@ async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=2,quietSt
   await harvestAnswers(id,run).catch(()=>{});
   let results, warning = '';
   try {
-    await chrome.scripting.executeScript({target:{tabId:run.jobTabId,allFrames:true},files:['page-tools.js']});
+    await chrome.scripting.executeScript({target:{tabId:run.jobTabId,allFrames:true},files:PAGE_FILES});
     results = await chrome.scripting.executeScript({target:{tabId:run.jobTabId,allFrames:true},func:() => globalThis.ResumeApplyPage.scan()});
   } catch (_) {
     results = [{frameId:0,result:await page(run.jobTabId,'scan')}];

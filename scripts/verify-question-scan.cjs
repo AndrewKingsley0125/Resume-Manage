@@ -12,8 +12,11 @@ if(!process.versions.electron) {
   process.exit(result.status || (result.error?1:0));
 }
 const {app,BrowserWindow,session}=require('electron');
+const extensionDir = path.join(__dirname, '../chrome-extension');
+// The job-site rule files register themselves before the page tools, as the browser injects them.
+const siteRules = fs.readdirSync(path.join(extensionDir, 'sites')).filter(name => name.endsWith('.js')).map(name => fs.readFileSync(path.join(extensionDir, 'sites', name), 'utf8')).join(';') + ';';
+const tools = siteRules + fs.readFileSync(path.join(extensionDir, 'page-tools.js'), 'utf8');
 app.setPath('userData',fs.mkdtempSync(path.join(os.tmpdir(),'resume-question-scan-')));
-const tools=fs.readFileSync(path.join(__dirname,'../chrome-extension/page-tools.js'),'utf8');
 
 const radios=name=>`<label><input type="radio" name="${name}" value="y">Yes</label><label><input type="radio" name="${name}" value="n">No</label>`;
 const labels=fields=>fields.map(field=>field.label);
