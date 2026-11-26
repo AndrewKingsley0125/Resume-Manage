@@ -1352,15 +1352,21 @@ async function jobWindowArea() {
 // onto the screen it already stands on, so it is placed inside that screen first. Without a
 // screen from the app it opens where Chrome chooses, as before.
 async function openJobWindow(url, id, {focus = true, minimize = false} = {}) {
+  // A card the board started by itself opens straight into a minimized window: made minimized
+  // rather than made and then minimized, so it never paints on the screen you are working on -
+  // not even for the moment it takes to put it away. The work carries on inside it, and showing
+  // it in Chrome (a click on its card) puts it on the app's screen and fills it.
+  if (minimize) {
+    const hidden = await chrome.windows.create({url, type:'normal', focused:false, state:'minimized'})
+      .catch(() => chrome.windows.create({url, type:'normal', focused:false}));
+    await saveRun(id,{windowId:hidden.id, windowSlot:null});
+    return hidden.tabs[0];
+  }
   const area = await appArea();
   const inside = area ? {left:area.left + 20, top:area.top + 20, width:Math.max(640, area.width - 40), height:Math.max(480, area.height - 40)} : null;
   const win = await chrome.windows.create(inside ? {url, type:'normal', focused:focus, ...inside} : {url, type:'normal', focused:focus, state:'maximized'})
     .catch(() => chrome.windows.create({url, type:'normal', focused:focus, state:'maximized'}));
-  // Sized first, so it comes back to a full window when you show it in Chrome.
   if (inside) await chrome.windows.update(win.id,{state:'maximized'}).catch(() => {});
-  // A card the board started by itself goes straight out of the way: its window is minimized,
-  // and the work carries on in it. Show in Chrome (or a click on the card) brings it back.
-  if (minimize) await chrome.windows.update(win.id,{state:'minimized'}).catch(() => {});
   await saveRun(id,{windowId:win.id, windowSlot:null});
   return win.tabs[0];
 }
@@ -1564,10 +1570,14 @@ const APP_COMMANDS = {
     // Resume Apply first, then the job window on top of it, so typing goes to the job page.
     // The focus handler that brings Resume Apply along is held off meanwhile.
     raising = Date.now();
-    // A click on its card shows the job the way you would want to see it: filling the screen
-    // it is on and in front of everything else. A window the board minimized when it started
-    // the job comes back maximized, not at whatever size it had before.
-    if (win.state !== 'fullscreen') await chrome.windows.update(tab.windowId,{state:'maximized'}).catch(() => {});
+    // A click on its card shows the job the way you would want to see it: on the screen the app
+    // is on, filling it, and in front of everything else. A window that was minimized while the
+    // board worked in it has never been placed, so it is put there now and then filled.
+    if (win.state !== 'fullscreen') {
+      const area = await appArea();
+      if (area && win.state === 'minimized') await chrome.windows.update(tab.windowId,{state:'normal', left:area.left + 20, top:area.top + 20, width:Math.max(640, area.width - 40), height:Math.max(480, area.height - 40)}).catch(() => {});
+      await chrome.windows.update(tab.windowId,{state:'maximized'}).catch(() => {});
+    }
     await chrome.tabs.update(tab.id,{active:true});
     if (run.panelWindowId) await chrome.windows.update(run.panelWindowId,{focused:true}).catch(() => {});
     raising = Date.now();
