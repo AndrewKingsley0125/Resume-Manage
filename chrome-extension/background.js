@@ -818,11 +818,79 @@ async function pageBlocker(run) {
     return results.map(item=>item.result).find(Boolean) || null;
   }catch(_){return page(run.jobTabId,'blocker').catch(()=>null);}
 }
+// ---------- The emailed code ----------
+// Some sites post a code to your inbox mid-application and wait for it. The browser this job
+// runs in is already signed in to Gmail, so the code is read there: a background tab is opened
+// on a search narrow enough to see only the last few minutes of mail, the newest message is
+// read, and its code is typed into the page. Nothing is stored, nothing else in the mailbox is
+// read, and the tab is closed again. Off unless the profile turns it on (emailCodes).
+const CODE_WORDS = /(?:verification|security|confirmation|one[- ]?time|access|login|sign[- ]?in)\s*(?:code|pin)|code\s*(?:is|:)|\bOTP\b|your code/i;
+// Runs inside the Gmail tab. Returns the newest message's code with who sent it, or why not.
+function readMailCode() {
+  const text = node => (node?.innerText || '').replace(/\s+/g, ' ').trim();
+  // The message list Gmail's search produced, newest first.
+  const rows = [...document.querySelectorAll('tr.zA')];
+  if (!rows.length) return {reason: document.body?.innerText?.includes('No messages matched') ? 'no message yet' : 'the inbox could not be read'};
+  const row = rows[0];
+  const sender = row.querySelector('.yW span[email]')?.getAttribute('email') || text(row.querySelector('.yW')) || '';
+  const subject = text(row.querySelector('.y6'));
+  const preview = text(row.querySelector('.y2'));
+  const body = `${subject} ${preview}`;
+  if (!CODE_WORDS.test(body)) return {reason: 'the newest message does not look like a code', sender};
+  // The code itself: 4-8 characters, beside the words that introduce it.
+  const near = body.match(/(?:code|pin|otp)\D{0,20}([0-9]{4,8}|[0-9A-Z]{6,8})\b/i) || body.match(/\b([0-9]{4,8})\b/);
+  const code = near && near[1];
+  return code ? {code: code.toUpperCase(), sender, subject: subject.slice(0, 120)} : {reason: 'no code in the newest message', sender};
+}
+// What Gmail is asked for: the last few minutes, and only mail that says it carries a code.
+const mailSearch = () => '#search/' + encodeURIComponent('newer_than:1h (code OR verification OR "one-time" OR OTP)') + '/p1';
+async function codeFromMail(id, run) {
+  let tab;
+  try {
+    tab = await chrome.tabs.create({url: 'https://mail.google.com/mail/u/0/' + mailSearch(), windowId: run.jobTabId ? (await chrome.tabs.get(run.jobTabId)).windowId : undefined, active: false});
+    await waitComplete(tab.id);
+    // Gmail draws its list after the page loads.
+    for (let tries = 0; tries < 12; tries++) {
+      const results = await chrome.scripting.executeScript({target: {tabId: tab.id}, func: readMailCode}).catch(() => null);
+      const found = results?.[0]?.result;
+      if (found?.code) return found;
+      if (found?.reason && found.reason !== 'the inbox could not be read' && tries > 2) return found;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    return {reason: 'no code arrived in the last few minutes'};
+  } catch (error) {
+    return {reason: `the mailbox could not be opened (${error.message})`};
+  } finally {
+    if (tab) await chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
+// The job is waiting for a code the site emailed: read it and type it in. Returns true when the
+// page took it, so auto-fill carries on; false leaves the job waiting for you, as before.
+async function fillEmailedCode(id, run) {
+  const job = await request(jobPath(id)).catch(() => null);
+  if (!job?.emailCodes) return false;
+  const found = await codeFromMail(id, run);
+  if (!found.code) {
+    chrome.runtime.sendMessage({event: 'fill-progress', id, message: `No emailed code to use yet: ${found.reason}. Enter it yourself, and auto-fill carries on.`}).catch(() => {});
+    return false;
+  }
+  const filled = await page(run.jobTabId, 'fillCode', [found.code]).catch(error => ({filled: false, message: error.message}));
+  // The code itself is never kept or reported: only who sent it.
+  const from = found.sender ? ` from ${found.sender}` : '';
+  chrome.runtime.sendMessage({event: 'fill-progress', id, message: filled.filled ? `Entered the code${from}.` : `The emailed code${from} could not be entered: ${filled.message}`}).catch(() => {});
+  return !!filled.filled;
+}
 async function autoFillPage(id) {
   const run=await getRun(id);
   try {
     const blocked=await pageBlocker(run);
     if(blocked) {
+      // A code the site emailed can be read in this browser's own Gmail and typed in, so the
+      // job carries on instead of waiting for you (see fillEmailedCode).
+      if(blocked.kind==='verification-code' && await fillEmailedCode(id,run)) {
+        await page(run.jobTabId,'settled').catch(()=>{});
+        return autoFillPage(id);
+      }
       // The panel checks back and carries on once the user has finished.
       await saveRun(id,{autopilot:{...run.autopilot,waiting:blocked.kind}});
       return {message:blocked.message,waiting:true};
@@ -956,6 +1024,12 @@ async function advanceOrFinish(id) {
   const needsYou=hardStop || !!autopilot.note || autopilot.failed.length>autopilot.pageFailures;
   const blocked=await pageBlocker(run);
   if(blocked) {
+    // The same as on the way in: a code this browser's Gmail holds is typed in, and the page
+    // is read again, rather than handing the job back to you for it.
+    if(blocked.kind==='verification-code' && await fillEmailedCode(id,run)) {
+      await page(run.jobTabId,'settled').catch(()=>{});
+      return autoFillPage(id);
+    }
     await saveRun(id,{autopilot:{...autopilot,waiting:blocked.kind}});
     return {message:blocked.message,waiting:true};
   }

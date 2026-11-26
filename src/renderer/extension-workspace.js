@@ -1495,6 +1495,9 @@
     // Not one of automatic mode's: it stays yours while automatic mode is on.
     const chatDelete = $('extension-delete-chat');
     if (chatDelete) {chatDelete.checked = profile.deleteChat !== false;chatDelete.disabled = !saveSetting;}
+    // Reading an emailed code is yours to allow, automatic mode included: it reads your mailbox.
+    const codes = $('extension-email-codes');
+    if (codes) {codes.checked = profile.emailCodes === true;codes.disabled = !saveSetting;}
   }
   async function setAutoPilot(count) {
     const limit = Math.min(10, Math.max(0, Math.trunc(Number(count) || 0)));
@@ -1608,6 +1611,16 @@
       try {
         await saveSetting({autoSubmit:on});
         $('extension-dispatch-status').textContent = on ? 'Auto-fill now clicks Submit itself once every page is filled with nothing left for you.' : 'Auto-fill now stops before Submit; you submit each application yourself.';
+      } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
+    });
+    $('extension-email-codes')?.addEventListener('change', async event => {
+      const on = event.target.checked;
+      try {
+        await saveSetting({emailCodes:on});
+        if (currentProfile) currentProfile.emailCodes = on;
+        $('extension-dispatch-status').textContent = on
+          ? "A job waiting for an emailed code now reads it from the Gmail this profile's Chrome is signed in to, and types it in."
+          : 'Jobs now wait for you to type an emailed code.';
       } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
     });
     $('extension-delete-chat')?.addEventListener('change', async event => {

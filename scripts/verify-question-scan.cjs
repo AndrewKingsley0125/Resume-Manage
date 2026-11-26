@@ -316,6 +316,33 @@ const cases=[
       assert.deepEqual(result.fields.map(field=>field.label),['First name']);
       assert.deepEqual(result.missed,[]);
     }},
+  // A site that emails a code and waits for it: the page says so, and the box it waits in is
+  // found whether it takes the whole code or one digit each. Filling it never touches a box
+  // that already holds something, and never submits.
+  {name:'a page waiting for an emailed code takes the code in its one box',
+    html:`<form><p>We sent a verification code to your email.</p><label>Code<input id="code" name="otp"></label><button type="submit">Continue</button></form>`,
+    fill:`()=>[]`,
+    after:`()=>({blocked:ResumeApplyPage.blocker()?.kind||'',put:ResumeApplyPage.fillCode('483920'),value:document.querySelector('#code').value})`,
+    check:result=>{
+      assert.equal(result.after.blocked,'verification-code');
+      assert.equal(result.after.put.filled,true);
+      assert.equal(result.after.value,'483920');
+    }},
+  {name:'a row of one-digit boxes takes a digit each',
+    html:`<form><p>Enter the code we sent you.</p><div><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"></div></form>`,
+    fill:`()=>[]`,
+    after:`()=>({put:ResumeApplyPage.fillCode('135790'),typed:[...document.querySelectorAll('input')].map(input=>input.value).join('')})`,
+    check:result=>{assert.equal(result.after.put.filled,true);assert.equal(result.after.typed,'135790');}},
+  {name:'a code already typed is left alone, and a page not asking for one takes nothing',
+    html:`<form><p>We sent a verification code to your email.</p><label>Code<input id="code" name="otp" value="111111"></label></form>`,
+    fill:`()=>[]`,
+    after:`()=>({put:ResumeApplyPage.fillCode('483920'),value:document.querySelector('#code').value})`,
+    check:result=>{assert.equal(result.after.put.filled,false);assert.equal(result.after.value,'111111');}},
+  {name:'a plain form is not mistaken for a code page',
+    html:`<form><label>First name<input name="f"></label><label>Postal code<input name="zip"></label></form>`,
+    fill:`()=>[]`,
+    after:`()=>({blocked:ResumeApplyPage.blocker()?.kind||'',put:ResumeApplyPage.fillCode('483920')})`,
+    check:result=>{assert.equal(result.after.blocked,'');assert.equal(result.after.put.filled,false);}},
   // After a submit attempt, "the form is gone" is what tells the background the application
   // went through when the site prints nothing. A step that merely came next must not read that
   // way, or a job still being applied for is marked Done and its windows close.

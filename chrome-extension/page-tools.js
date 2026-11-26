@@ -1,5 +1,5 @@
 (() => {
-  const version=45;
+  const version=46;
   if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
@@ -1346,11 +1346,44 @@
       const others=[...document.querySelectorAll('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="search"]),select,textarea')].filter(el=>visible(el) && !el.closest('header,nav,footer'));
       if(others.length<=3)return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
     }
-    if(/security code|verification code|enter the code|one[- ]time (?:pass)?code|code (?:was |has been )?sent/i.test(document.body?.innerText || '')) {
-      const hint=input=>[input.name,input.id,input.placeholder,input.getAttribute('aria-label'),input.autocomplete,input.labels?.[0]?.innerText].join(' ');
-      if([...document.querySelectorAll('input:not([type="hidden"])')].some(input=>visible(input) && /\bcode\b|otp|verif|one.?time/i.test(hint(input))))return {kind:'verification-code',message:'Enter the code the site sent you. Auto-fill will continue by itself.'};
-    }
+    if(codeBoxes().length)return {kind:'verification-code',message:'Enter the code the site sent you. Auto-fill will continue by itself.'};
     return null;
+  }
+  // The boxes a page is waiting for an emailed code in - empty only, so a code already typed is
+  // never written over. Sites use one box for the whole code, or one box per digit.
+  const CODE_PAGE=/security code|verification code|enter the code|one[- ]time (?:pass)?code|code (?:was |has been )?sent/i;
+  function codeBoxes() {
+    if(!CODE_PAGE.test(document.body?.innerText || ''))return [];
+    const hint=input=>[input.name,input.id,input.placeholder,input.getAttribute('aria-label'),input.autocomplete,input.labels?.[0]?.innerText].join(' ');
+    const named=[...document.querySelectorAll('input:not([type="hidden"])')].filter(input=>visible(input) && !input.disabled && !input.readOnly && /\bcode\b|otp|verif|one.?time/i.test(hint(input)));
+    if(named.length)return named;
+    // One box per digit, named nothing useful: short, numeric, and several in a row.
+    const digits=[...document.querySelectorAll('input:not([type="hidden"])')].filter(input=>visible(input) && !input.disabled && !input.readOnly
+      && (input.maxLength===1 || /^[0-9]$/.test(input.getAttribute('maxlength') || '')) && /text|tel|number|^$/i.test(input.type || ''));
+    return digits.length>=4 && digits.length<=8?digits:[];
+  }
+  // Puts the emailed code in. One box takes the whole code; a row of boxes takes a digit each.
+  // Only ever into empty boxes, and never a submit: the page's own Next is clicked as usual.
+  function fillCode(code) {
+    const value=String(code || '').trim();
+    if(!/^[0-9A-Za-z]{4,10}$/.test(value))return {filled:false,message:'That is not a code this page can take.'};
+    const boxes=codeBoxes();
+    if(!boxes.length)return {filled:false,message:'This page is not asking for a code now.'};
+    if(boxes.some(box=>String(box.value || '').trim()))return {filled:false,message:'A code is already typed on the page.'};
+    const put=(box,text)=>{
+      const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box),'value')?.set;
+      if(setter)setter.call(box,text);else box.value=text;
+      box.dispatchEvent(new Event('input',{bubbles:true}));
+      box.dispatchEvent(new Event('change',{bubbles:true}));
+    };
+    if(boxes.length===1) {
+      boxes[0].focus();put(boxes[0],value);
+    } else {
+      if(value.length!==boxes.length)return {filled:false,message:`The page wants ${boxes.length} digits; the code has ${value.length}.`};
+      boxes.forEach((box,index)=>{box.focus();put(box,value[index]);});
+    }
+    const shown=codeBoxes().map(box=>String(box.value || '')).join('');
+    return shown.replace(/\s+/g,'')===value?{filled:true}:{filled:false,message:'The page did not keep the code. Enter it yourself.'};
   }
   // Only an exact Next-style button, and never on a page offering a final action.
   function nextButton() {
@@ -1550,5 +1583,5 @@
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
 })();

@@ -427,6 +427,11 @@
                 <span>at once</span>
                 <input id="extension-autopilot-count" type="number" min="1" max="10" step="1" value="2" class="w-14 rounded-lg border border-line bg-bg px-2 py-1 text-[13px] tabular-nums text-ink outline-none focus:border-accent disabled:opacity-50" />
               </label>
+              <label class="toggle-switch m-0" title="On: when a job site emails a verification code and waits for it, the code is read from the Gmail this Chrome profile is signed in to and typed in, so the application carries on. Only while a page is asking for a code, only mail from the last hour, and only the code itself: nothing is stored. Off: the job waits for you to type it.">
+                <input type="checkbox" id="extension-email-codes" />
+                <span class="toggle-track"></span>
+                <span class="toggle-label text-[13px]">Read emailed codes</span>
+              </label>
               <label class="toggle-switch m-0" title="On: Full auto stops after ChatGPT writes the resume so you can check or edit it, and carries on after you confirm. Off: it exports the resume and goes straight on to the application.">
                 <input type="checkbox" id="extension-review-resume" />
                 <span class="toggle-track"></span>

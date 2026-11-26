@@ -207,6 +207,10 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       handsOff:hands,
       fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,
       autoSubmit:hands || profile?.autoSubmit === true,
+      // Whether a job waiting for a code the site emailed may read it from this browser's own
+      // Gmail. Off unless the profile turned it on: it opens the mailbox this Chrome is signed
+      // in to, and nothing is read until a page actually asks for a code.
+      emailCodes:profile?.emailCodes === true,
       // Whether a job that has ended deletes its own ChatGPT conversation from the account.
       // On unless this profile turned it off, automatic mode included: it is about tidiness,
       // not about how the application is run.
