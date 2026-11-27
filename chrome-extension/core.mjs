@@ -628,12 +628,43 @@ function jsonCandidates(response) {
 // JSON - no job description given, say - is something you can fix, so it is left to you with
 // its own message, as before.
 const ELIGIBILITY = /\bclearance\b|\bon-?site\b|\bhybrid\b|\bfully remote\b|\bremote option\b|\bpolygraph\b|\btop secret\b/i;
+// Curly quotes (a reply written as text rather than code often has them) read as plain ones.
+const plainQuotes = text => String(text || '').replace(/[“”„″]/g,'"').replace(/[‘’′]/g,"'");
 export function eligibilityError(reply) {
-  for(const candidate of jsonCandidates(reply).reverse()) {
+  const source = plainQuotes(reply);
+  for(const candidate of jsonCandidates(source).reverse()) {
     let data;try{data=JSON.parse(candidate);}catch(_){continue;}
     if(!data || typeof data!=='object' || Array.isArray(data) || typeof data.error!=='string')continue;
     const said=data.error.replace(/\s+/g,' ').trim();
     return said && said.length<=300 && ELIGIBILITY.test(said) ? said : '';
+  }
+  // An error key that is not valid JSON as written ({error: "..."}, a missing brace).
+  const loose = /["']?\berror["']?\s*:\s*["']([^"'{}]{5,300})["']/i.exec(source);
+  const said = loose ? loose[1].replace(/\s+/g,' ').trim() : '';
+  return said && ELIGIBILITY.test(said) ? said : '';
+}
+// The same refusal written out as text instead of JSON - most replies that refuse look like
+// this: "The position requires security clearance.", "Error: The position requires onsite or
+// hybrid work without a fully remote option.", or a few lines of reasoning ending in it. Read
+// only from a reply with no resume in it, and only for the prompt's own reasons (a clearance,
+// onsite or hybrid work); a requirement the posting merely prefers, or says it does not have,
+// is not one.
+const STATED = /\b(?:position|role|job|posting|opening)\s+(?:requires|required|mandates|demands|needs)\b[^.!?\n]{0,180}/gi;
+const STATED_REASONS = [
+  [/\bclearance\b|\bts\s*\/\s*sci\b|\btop secret\b|\bpolygraph\b/i, 'security clearance'],
+  [/\bon-?site\b|\bin-?office\b|\bin-?person\b/i, 'onsite work'],
+  [/\bhybrid\b/i, 'hybrid work'],
+];
+const NOT_REQUIRED = /\b(?:requires? no|not require[sd]?|n't require|no (?:\w+ )?(?:clearance|onsite|on-site|hybrid)\b|not (?:required|mandatory)|preferred|optional|nice to have)\b/i;
+export function statedIneligible(reply) {
+  const said = plainQuotes(reply).replace(/\s+/g,' ').trim();
+  // A resume that happens to mention a clearance or hybrid work is never read as a refusal.
+  if (!said || /"(?:experience|summary|skills)"\s*:/.test(said)) return '';
+  for (const match of said.slice(0, 2000).matchAll(STATED)) {
+    const sentence = match[0].trim().replace(/[\s,;:]+$/,'');
+    if (NOT_REQUIRED.test(sentence)) continue;
+    if (!STATED_REASONS.some(([pattern]) => pattern.test(sentence))) continue;
+    return `The ${sentence}.`.slice(0, 300);
   }
   return '';
 }
@@ -644,7 +675,7 @@ export function eligibilityError(reply) {
 // yourself - the job ends as Failed with the reason. Any other error JSON ("no job description
 // given") is yours to fix and is left with its own message.
 export function refusedJob(reply) {
-  return declinedResume(reply) || eligibilityError(reply);
+  return declinedResume(reply) || eligibilityError(reply) || statedIneligible(reply);
 }
 export function resumeResponse(response) {
   for(const candidate of jsonCandidates(response).reverse()) {

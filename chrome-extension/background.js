@@ -663,7 +663,8 @@ async function collectMonitoredResponse(message,sender) {
       // The prompt's eligibility refusal: this job is over, so it ends as Failed with the reason
       // instead of sitting blocked for someone to move it there. Only before a resume was
       // exported - a revised resume that refuses leaves the exported one, and the job, alone.
-      const ineligible=message.kind==='resume'?eligibilityError(error.reply):'';
+      // Read every way ChatGPT writes it: the error JSON, or the same words as plain text.
+      const ineligible=message.kind==='resume'?refusedJob(error.reply):'';
       const job=ineligible?await request(jobPath(message.id)).catch(()=>null):null;
       if(ineligible && job && !job.files) {
         await declineResume(message.id,ineligible);

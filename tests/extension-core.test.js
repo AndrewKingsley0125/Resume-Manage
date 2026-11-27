@@ -656,3 +656,22 @@ test('a resume reply still parses, and its eligibility error still throws, aroun
   assert.throws(() => resumeResponse('{"error":"The position requires security clearance."}'),/requires security clearance/);
   assert.throws(() => resumeResponse('Here is a thought, but no JSON.'),/No complete resume JSON/);
 });
+test('the prompt refusal is recognised written as plain text, not only as JSON in a code block', async () => {
+  const {refusedJob, statedIneligible} = await core;
+  assert.equal(refusedJob('The position requires security clearance.'),'The position requires security clearance.');
+  assert.equal(refusedJob('Error: The position requires onsite or hybrid work without a fully remote option.'),'The position requires onsite or hybrid work without a fully remote option.');
+  assert.match(refusedJob('After reviewing the JD, the role is hybrid, 3 days a week in Austin.\n\nThe position requires onsite or hybrid work without a fully remote option.'),/onsite or hybrid/);
+  assert.match(refusedJob('This role requires an active Secret clearance.'),/clearance/);
+  assert.match(refusedJob('The role requires onsite work in Seattle five days a week.'),/onsite work/);
+  // Curly quotes, and an error key that is not valid JSON as written.
+  assert.equal(refusedJob('{\u201cerror\u201d:\u201cThe position requires security clearance.\u201d}'),'The position requires security clearance.');
+  assert.equal(refusedJob('{error: "The position requires security clearance."}'),'The position requires security clearance.');
+  // Not refusals: a requirement it does not have, one it only prefers, another kind of
+  // requirement, a resume that mentions one, and an error you can fix.
+  assert.equal(statedIneligible('The position requires no security clearance and is fully remote.'),'');
+  assert.equal(refusedJob('Security clearance preferred. The role requires strong Python.'),'');
+  assert.equal(refusedJob('The job requires clearance preferred but not required.'),'');
+  assert.equal(refusedJob('The role requires 5 years of Python experience.'),'');
+  assert.equal(refusedJob('{"company":"Acme","summary":"The position requires hybrid cloud work with clearance"}'),'');
+  assert.equal(refusedJob('{"error":"No job description was provided."}'),'');
+});
