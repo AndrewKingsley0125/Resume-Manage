@@ -456,18 +456,26 @@ async function runChat(tabId, method, args, takeFocus) {
   // With focus emulation the ChatGPT tab works behind other windows; without it, its window
   // is brought to the front as before.
   const emulating = focusing ? await emulateFocus(tabId) : false;
-  if (focusing) {
-    await chrome.tabs.update(tabId,{active:true});
-    if (!emulating) await chrome.windows.update(tab.windowId,{focused:true});
-  }
-  if (method === 'send' || method === 'collectCodeBlocks') await waitComplete(tabId);
-  try {return await runChatScript(tabId, method, args);}
+  if (focusing) await chrome.tabs.update(tabId,{active:true});
+  const step = async () => {
+    if (method === 'send' || method === 'collectCodeBlocks') await waitComplete(tabId);
+    return runChatScript(tabId, method, args);
+  };
+  try {return focusing && !emulating ? await inFront(tab.windowId, step) : await step();}
   catch (error) {
     // The editor ignored the prompt while its window was in the background: once more in front.
     if (!emulating || method !== 'send' || !/editor is empty after insertion/.test(error.message || '')) throw error;
-    await chrome.windows.update(tab.windowId,{focused:true});
-    return runChatScript(tabId, method, args);
+    return inFront(tab.windowId, () => runChatScript(tabId, method, args));
   }
+}
+// A step that needs its window in front: brought forward for the step only, then minimized
+// again if it was minimized before, so a job working in the background never stays in front of
+// what you are doing.
+async function inFront(windowId, step) {
+  const before = await chrome.windows.get(windowId).catch(() => null);
+  await chrome.windows.update(windowId,{focused:true}).catch(() => {});
+  try {return await step();}
+  finally {if (before && before.state === 'minimized') await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});}
 }
 async function runChatScript(tabId, method, args) {
   // Native editor commands must run in the page's editing context.
@@ -1386,7 +1394,9 @@ function mediumBounds(area) {
 // hold one, and Chrome would make it by moving the pair into the window in front of you.
 // Otherwise it is made medium-sized on the app's screen.
 async function openJobWindow(url, id, {focus = true, minimized = false} = {}) {
-  let win = minimized ? await chrome.windows.create({url, type:'normal', focused:false, state:'minimized'}).catch(() => null) : null;
+  // No `focused` here: Chrome ignores state 'minimized' when focused:false is given, and makes
+  // an ordinary window instead (checked on Chrome for Windows).
+  let win = minimized ? await chrome.windows.create({url, type:'normal', state:'minimized'}).catch(() => null) : null;
   if (!win) {
     const bounds = mediumBounds(await jobWindowArea().catch(() => null));
     const focused = focus && !minimized;

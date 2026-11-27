@@ -14,7 +14,7 @@ export async function arrangeWorkspace(api, jobTabId, chatTabId, {split = true} 
   job = await api.tabs.get(jobTabId);chat = await api.tabs.get(chatTabId);
   if (chat.index !== job.index + 1) await api.tabs.move(chat.id,{index:chat.index < job.index ? job.index : job.index + 1});
   job = await api.tabs.get(jobTabId);chat = await api.tabs.get(chatTabId);
-  const groupId = job.groupId >= 0 && job.groupId === chat.groupId ? job.groupId : await api.tabs.group({tabIds:[job.id,chat.id]});
+  const groupId = job.groupId >= 0 && job.groupId === chat.groupId ? job.groupId : await api.tabs.group({tabIds:[job.id,chat.id],createProperties:{windowId:job.windowId}});
   if (sharedSplit) return {layout:'split',groupId,splitViewId:job.splitViewId};
   if (!split) return {layout:'grouped',groupId,layoutNotice:'',splitPending:true};
   if (typeof api.tabs.createSplit === 'function') {

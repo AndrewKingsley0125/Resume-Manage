@@ -8,7 +8,7 @@ function browser(split = true) {
   const api = {tabs:{
     get:async id=>({...tabs.find(t=>t.id===id)}),
     move:async(id,options)=>{calls.push(['move',id,options]);const tab=tabs.find(t=>t.id===id);tabs.splice(tabs.indexOf(tab),1);tabs.splice(options.index,0,tab);tabs.forEach((t,i)=>t.index=i);},
-    group:async({tabIds})=>{calls.push(['group',tabIds]);tabs.filter(t=>tabIds.includes(t.id)).forEach(t=>t.groupId=5);return 5;},
+    group:async({tabIds,createProperties})=>{calls.push(['group',tabIds,createProperties]);tabs.filter(t=>tabIds.includes(t.id)).forEach(t=>t.groupId=5);return 5;},
     unsplit:async id=>{calls.push(['unsplit',id]);tabs.forEach(t=>{if(t.splitViewId===id)t.splitViewId=-1;});},
   }};
   if(split)api.tabs.createSplit=async ids=>{calls.push(['split',ids]);tabs.filter(t=>ids.includes(t.id)).forEach(t=>t.splitViewId=7);return 7;};
@@ -48,4 +48,12 @@ test('a minimized window gets the pair grouped, with its split view left for whe
   assert.equal(b.calls.some(c=>c[0]==='split'),false);
   const shown = await arrangeWorkspace(b.api,1,2);
   assert.deepEqual(shown,{layout:'split',groupId:5,splitViewId:7});
+});
+test("the pair is grouped in the job's own window, never in the window you are using", async () => {
+  // Without a window, Chrome makes the group in its current window and moves both tabs there:
+  // that is how background jobs ended up as tabs in one window.
+  const b = browser();const {arrangeWorkspace} = await layout;
+  b.tabs.forEach(t=>t.windowId=3);
+  await arrangeWorkspace(b.api,1,2);
+  assert.deepEqual(b.calls.find(c=>c[0]==='group')[2],{windowId:3});
 });
