@@ -33,6 +33,14 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('discovery:event', listener);
     return () => ipcRenderer.removeListener('discovery:event', listener);
   },
+  // A Windows notification for a job that needs you; clicking it brings this window back and
+  // asks it to open that job (onOpenJob).
+  notify: info => ipcRenderer.invoke('app:notify', info),
+  onOpenJob: callback => {
+    const listener = (_event, message) => callback(message);
+    ipcRenderer.on('app:open-job', listener);
+    return () => ipcRenderer.removeListener('app:open-job', listener);
+  },
   generatePrompt: (profileId) => ipcRenderer.invoke('prompt:generate', profileId),
   listProfiles: () => ipcRenderer.invoke('profiles:list'),
   saveProfiles: (profiles) => ipcRenderer.invoke('profiles:save', profiles),

@@ -611,6 +611,45 @@ app.whenReady().then(async () => {
     await new Promise(resolve=>setTimeout(resolve,4000));
     assert.equal(assigns.length,settledAssigns,'nothing is sent once automatic mode is off');
     console.log('PASS: automatic mode sends and runs applications by itself, to its limit, and frees a slot when a job comes back to you.');
+    // A job that moves to Waiting on You raises a notification, and automatic mode sends nothing
+    // new while Waiting on You holds as many jobs as the limit beside its switch.
+    const notes=[];ipcMain.handle('app:notify',(_e,info)=>{notes.push(info);return true;});
+    const keptJobs=bridgeState.jobs;
+    await manager.webContents.executeJavaScript(`(()=>{const box=document.querySelector('#extension-job-links');box.value=['https://jobs.example.test/a','https://jobs.example.test/b','https://jobs.example.test/c'].join(String.fromCharCode(10));box.dispatchEvent(new Event('input'));document.querySelector('#extension-save-links').click();})()`);
+    await held(()=>(data[1].extensionJobLinks||[]).length===3,'the third link is saved');
+    await manager.webContents.executeJavaScript(`(()=>{const box=document.querySelector('#extension-wait-limit');box.value='1';box.dispatchEvent(new Event('change'));})()`);
+    await held(()=>data[1].autoWaitLimit===1,'the Waiting on You limit is saved on the profile');
+    const running={id:'b1',profileId:'extension',connectionId:'c1',url:'https://jobs.example.test/b',title:'Role B',status:'tabs-ready',createdAt:Date.now(),progress:{text:'Full auto is running',level:'busy',key:'full-auto',at:Date.now()}};
+    bridgeState.jobs=[keptJobs[0],running];
+    await manager.webContents.executeJavaScript(`(()=>{document.querySelector('#extension-autopilot-count').value='1';document.querySelector('#extension-autopilot').click();})()`);
+    await held(()=>data[1].autoPilot===1,'automatic mode is on again');
+    const sentBefore=assigns.length;
+    bridgeState.jobs=[keptJobs[0],{...running,progress:{text:'Needs you: sign in to the job site',level:'attention',key:'waiting-on-page',at:Date.now()}}];
+    await held(()=>notes.some(note=>note.jobId==='b1'),'a job that moves to Waiting on You raises a notification');
+    const note=notes.find(item=>item.jobId==='b1');
+    assert.match(note.title,/Waiting on you/);assert.match(note.body,/sign in/);assert.equal(note.profileId,'extension');
+    assert.equal(notes.filter(item=>item.jobId===keptJobs[0].id).length,0,'a job already waiting when the board opened is not announced');
+    // Two waiting, limit one: nothing is sent, although no job is running.
+    await new Promise(resolve=>setTimeout(resolve,4000));
+    assert.equal(assigns.length,sentBefore,'automatic mode sends nothing new while Waiting on You is full');
+    assert.match(await manager.webContents.executeJavaScript('document.querySelector("#extension-dispatch-status").textContent'),/paused/i);
+    // Clicking the notification selects its card and brings the job's Chrome window forward,
+    // exactly as a click on the card does.
+    manager.webContents.send('app:open-job',{profileId:'extension',jobId:'b1'});
+    await held(()=>commands.some(command=>command.jobId==='b1' && command.action==='focus'),"the notification's job is shown in Chrome");
+    await wait(manager,`document.querySelector('#extension-job-list [data-job="b1"].is-selected')!==null`);
+    // Both dealt with: room again, and the next card goes out.
+    bridgeState.jobs=[{...keptJobs[0],status:'completed',completedAt:Date.now(),progress:null},{...running,status:'completed',completedAt:Date.now(),progress:null}];
+    await held(()=>assigns.length===sentBefore+1,'automatic mode carries on once Waiting on You has room');
+    assert.equal(assigns.at(-1).url,'https://jobs.example.test/c');
+    await manager.webContents.executeJavaScript('document.querySelector("#extension-autopilot").click()');
+    await held(()=>data[1].autoPilot===0,'automatic mode is off again');
+    await manager.webContents.executeJavaScript(`(()=>{const box=document.querySelector('#extension-wait-limit');box.value='';box.dispatchEvent(new Event('change'));})()`);
+    await held(()=>data[1].autoWaitLimit===0,'an empty limit is no limit');
+    await manager.webContents.executeJavaScript(`(()=>{const box=document.querySelector('#extension-job-links');box.value=['https://jobs.example.test/a','https://jobs.example.test/b'].join(String.fromCharCode(10));box.dispatchEvent(new Event('input'));document.querySelector('#extension-save-links').click();})()`);
+    await held(()=>(data[1].extensionJobLinks||[]).length===2,'the links are back as they were');
+    bridgeState.jobs=keptJobs;
+    console.log('PASS: a job moving to Waiting on You raises a notification, and automatic mode pauses while Waiting on You is at its limit.');
     // Two windows, two people's applications at once: the profile's board belongs to one window
     // at a time, so the same job is never sent twice. The other window says who has it and keeps
     // every step pressable by hand.

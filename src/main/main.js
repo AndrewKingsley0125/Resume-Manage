@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, screen, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, screen, safeStorage, Tray, Menu, Notification, nativeImage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1397,12 +1397,27 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // Automatic mode runs in this page and keeps going while the window is hidden in the tray.
+      backgroundThrottling: false,
     },
   });
 
   win.setMenuBarVisibility(false);
   if (!mainWindow || mainWindow.isDestroyed()) mainWindow = win;
   appWindows.add(win);
+  // The close button puts the window away in the tray; the app goes on running. Only Quit in
+  // the tray icon's menu ends it.
+  // Windows shutting down or signing out: the window closes for real.
+  win.on('session-end', () => {quitting = true;});
+  win.on('close', event => {
+    if (quitting) return;
+    event.preventDefault();
+    win.hide();
+    if (!trayHintShown && Notification.isSupported()) {
+      trayHintShown = true;
+      new Notification({title:'Resume Manager is still running', body:'It keeps working in the tray. Right-click its tray icon and choose Quit to close it and its Chrome windows.', icon:appIcon()}).show();
+    }
+  });
   win.on('closed', () => {
     appWindows.delete(win);
     // Its profile is free for another window to run.
@@ -1416,22 +1431,89 @@ function createWindow() {
 // run at the same time without either writing over the other.
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) app.quit();
-app.on('second-instance', () => {if (app.isReady()) createWindow();});
+// A window put away in the tray comes back when the app is opened again; with every window
+// already showing, opening it again adds a window, as before.
+app.on('second-instance', () => {
+  if (!app.isReady()) return;
+  if ([...appWindows].some(win => !win.isDestroyed() && !win.isVisible())) showWindows();
+  else createWindow();
+});
+// ---------- Tray ----------
+// The app lives in the tray: closing a window hides it, a click on the tray icon brings the
+// windows back, and Quit in its right-click menu ends the app and closes the Chrome windows it
+// opened (see before-quit).
+let tray = null, quitting = false, trayHintShown = false;
+const appIcon = () => nativeImage.createFromPath(path.join(__dirname, '../icon.png'));
+function showWindows() {
+  const windows = [...appWindows].filter(win => !win.isDestroyed());
+  if (!windows.length) {createWindow();return;}
+  for (const win of windows) {if (win.isMinimized()) win.restore();win.show();}
+  windows.at(-1).focus();
+}
+function createTray() {
+  if (tray) return;
+  tray = new Tray(appIcon().resize({width:16, height:16}));
+  tray.setToolTip('Resume Manager');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    {label:'Open Resume Manager', click:showWindows},
+    {type:'separator'},
+    {label:'Quit Resume Manager', click:() => app.quit()},
+  ]));
+  tray.on('click', showWindows);
+}
+// ---------- Notifications ----------
+// A job that comes to need you: a Windows notification, like a new chat message. Clicking it
+// brings back the window that sent it and opens that job's details there.
+const notifications = new Set();
+function notifyJob(sender, {title, body, profileId, jobId} = {}) {
+  if (!Notification.isSupported()) return false;
+  const clean = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
+  const note = new Notification({title:clean(title, 120) || 'Resume Manager', body:clean(body, 300), icon:appIcon()});
+  // Held until it is dealt with: a notification that is collected loses its click.
+  notifications.add(note);
+  const forget = () => notifications.delete(note);
+  note.on('click', () => {
+    forget();
+    const win = BrowserWindow.fromWebContents(sender);
+    if (!win || win.isDestroyed()) {showWindows();return;}
+    if (win.isMinimized()) win.restore();
+    win.show();win.focus();
+    win.webContents.send('app:open-job', {profileId:clean(profileId, 200), jobId:clean(jobId, 200)});
+  });
+  note.on('close', forget);
+  note.show();
+  return true;
+}
 // The Chrome windows this app opened for its jobs close with it: the browsers are told, and
 // given a few seconds to do it. However the app is closed, it closes - a browser that does not
 // answer in time simply keeps its windows, and the board offers Reopen windows next time.
-let tidyingUp = false;
+// The local connection service is stopped only after the browsers have heard (it used to be
+// stopped in the same moment, before the message could reach them).
+let tidyingUp = false, tidiedUp = false;
 app.on('before-quit', event => {
-  if (tidyingUp || !extensionBridge) return;
-  tidyingUp = true;
+  quitting = true;
+  if (tidiedUp) return;
   event.preventDefault();
-  extensionBridge.closeBrowserWindows().catch(() => {}).finally(() => app.quit());
-  setTimeout(() => app.quit(), 6000);
+  if (tidyingUp) return;
+  tidyingUp = true;
+  const finish = () => {
+    if (tidiedUp) return;
+    tidiedUp = true;
+    if (extensionBridge) extensionBridge.stop().catch(() => {});
+    if (discovery) discovery.close().catch(() => {});
+    if (tray) {tray.destroy();tray = null;}
+    app.quit();
+  };
+  (extensionBridge ? extensionBridge.closeBrowserWindows() : Promise.resolve()).catch(() => {}).finally(finish);
+  setTimeout(finish, 6000);
 });
 app.whenReady().then(async () => {
   // A second launch handed its window to the app already running (see second-instance).
   if (!singleInstance) return;
   fs.mkdirSync(app.getPath('userData'), { recursive: true });
+  // Windows shows a notification under the app's own name only with this set. The installer's
+  // shortcut carries the same id; run from source, the Electron executable stands in.
+  app.setAppUserModelId(app.isPackaged ? 'com.resumemanage.app' : process.execPath);
   // Profiles saved before their SSN, licence and date of birth were encrypted are re-saved once,
   // encrypted. Nothing else in them changes.
   try {
@@ -1640,7 +1722,10 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('backup:apply', (_event, payload) => applyBackup(payload));
 
+  ipcMain.handle('app:notify', (event, info) => notifyJob(event.sender, info && typeof info === 'object' ? info : {}));
+
   createWindow();
+  createTray();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -1651,7 +1736,4 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-app.on('before-quit', () => {
-  if (extensionBridge) extensionBridge.stop();
-  if (discovery) discovery.close().catch(() => {});
-});
+

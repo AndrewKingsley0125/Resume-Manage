@@ -267,6 +267,9 @@
       // Automatic mode on the Auto apply board: how many applications it sends and runs at the
       // same time. 0 (the default) is off, and the board waits for you to press Send and Full auto.
       autoPilot: Math.min(10, Math.max(0, Math.trunc(Number(p.autoPilot) || 0))),
+      // Automatic mode sends nothing new while this many jobs are in Waiting on You. 0 (the
+      // default) is no limit.
+      autoWaitLimit: Math.min(50, Math.max(0, Math.trunc(Number(p.autoWaitLimit) || 0))),
       // Resume prompt source: built from the profile, or the profile's own custom prompt.
       resumePromptMode: p.resumePromptMode === 'custom' ? 'custom' : 'profile',
       customResumePrompt: typeof p.customResumePrompt === 'string' ? p.customResumePrompt : '',

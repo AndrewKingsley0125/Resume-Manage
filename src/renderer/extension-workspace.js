@@ -1447,6 +1447,10 @@
   // handed back to you instead of being pushed for ever.
   const autoTries = new Map();
   const autoLimit = () => currentProfile ? Math.min(10, Math.max(0, Math.trunc(Number(currentProfile.autoPilot) || 0))) : 0;
+  // How many jobs may sit in Waiting on You before automatic mode stops sending new ones (0: no
+  // limit). Each waiting job keeps its Chrome window open, so this is what keeps their number down.
+  const waitLimit = () => currentProfile ? Math.min(50, Math.max(0, Math.trunc(Number(currentProfile.autoWaitLimit) || 0))) : 0;
+  let waitPaused = false;
   // The one blocker that goes away by itself: the page had not finished loading (or settling)
   // when Full auto looked at it.
   const loadingStall = job => (job.progress && job.progress.key) === 'full-auto-blocked' && /still loading|load timed out|loading/i.test((job.progress && job.progress.text) || '');
@@ -1471,9 +1475,11 @@
     try {
       const links = workflow.normalizeJobLinks(currentProfile.extensionJobLinks);
       const running = [], unsent = [], stalled = [];
+      let waiting = 0;
       for (const link of links) {
         const job = sentJob(link);
         if (!job) {unsent.push(link);continue;}
+        if (column(job) === 'waiting') waiting++;
         const spent = (autoTries.get(job.id) || 0) >= AUTO_TRIES;
         // A job automatic mode has given up on is yours now: it no longer holds a slot, so the
         // queue keeps moving.
@@ -1489,7 +1495,16 @@
         if (active === token && !sent) $('extension-dispatch-status').textContent = `Automatic mode could not start ${jobName(job)}; it is left for you.`;
         return;
       }
-      // 2. Room for another: send the next To do card, in the order To do shows them.
+      // 2. Room for another: send the next To do card, in the order To do shows them - unless
+      // Waiting on You is full, then nothing new until you have dealt with some.
+      const full = waitLimit() > 0 && waiting >= waitLimit();
+      if (full !== waitPaused) {
+        waitPaused = full;
+        if (active === token) $('extension-dispatch-status').textContent = full
+          ? `Automatic mode paused: ${waiting} job${waiting === 1 ? '' : 's'} waiting on you (the limit is ${waitLimit()}). It carries on when you have dealt with some.`
+          : 'Automatic mode carries on: Waiting on You has room again.';
+      }
+      if (full) return;
       if (running.length >= autoLimit() || !unsent.length) return;
       const next = sortMode() === 'site' ? unsent.slice().sort((a, b) => siteOf(a).rank - siteOf(b).rank)[0] : unsent[0];
       await sendJob(next);
@@ -1515,6 +1530,11 @@
         else if (!count.value) count.value = '2';
       }
       count.disabled = !on || !saveSetting;
+    }
+    const waitBox = $('extension-wait-limit');
+    if (waitBox) {
+      if (document.activeElement !== waitBox) waitBox.value = waitLimit() ? String(waitLimit()) : '';
+      waitBox.disabled = !saveSetting || !driving;
     }
     const review = $('extension-review-resume');
     if (review) {review.checked = on ? false : profile.fullAutoReviewResume === true;review.disabled = on || !saveSetting;}
@@ -1596,6 +1616,7 @@
       lastLinked = linked;
       renderJobs(workflow.normalizeJobLinks(currentProfile.extensionJobLinks));
       await claimProfile();
+      notifyWaiting(jobs);
       syncAutoControls();
       // Automatic mode acts on what this poll just read. Its own calls to refresh are no-ops
       // while this one is still running, so it cannot drive itself in a loop.
@@ -1604,6 +1625,22 @@
     finally {pollBusy = false;}
   }
 
+  // ---------- Notifications ----------
+  // A job that has just moved to Waiting on You gets a Windows notification, from the one window
+  // running this profile. Jobs already waiting when the board opens do not; one that moves out
+  // and straight back is not announced again within a minute.
+  let waitingSeen = null;
+  const notifiedAt = new Map();
+  function notifyWaiting(jobs) {
+    const waitingNow = new Set(jobs.filter(job => column(job) === 'waiting').map(job => job.id));
+    if (waitingSeen && driving && window.api && window.api.notify) for (const job of jobs) {
+      if (!waitingNow.has(job.id) || waitingSeen.has(job.id)) continue;
+      if (Date.now() - (notifiedAt.get(job.id) || 0) < 60000) continue;
+      notifiedAt.set(job.id, Date.now());
+      window.api.notify({title:`Waiting on you: ${jobName(job)}`, body:jobState(job)[0], profileId:currentProfile.id, jobId:job.id}).catch(() => {});
+    }
+    waitingSeen = waitingNow;
+  }
   // The note in the corner after an action goes away by itself.
   let noteTimer = null;
   function watchNote() {
@@ -1652,6 +1689,29 @@
       const limit = Math.min(10, Math.max(1, Math.trunc(Number(event.target.value) || 0)));
       event.target.value = String(limit);
       if (autoLimit()) setAutoPilot(limit);
+    });
+    $('extension-wait-limit')?.addEventListener('change', async event => {
+      const limit = Math.min(50, Math.max(0, Math.trunc(Number(event.target.value) || 0)));
+      event.target.value = limit ? String(limit) : '';
+      try {
+        await saveSetting({autoWaitLimit:limit});
+        if (currentProfile) currentProfile.autoWaitLimit = limit;
+        waitPaused = false;
+        $('extension-dispatch-status').textContent = limit
+          ? `Automatic mode now stops sending new jobs while ${limit} ${limit === 1 ? 'is' : 'are'} waiting on you.`
+          : 'No limit on Waiting on You: automatic mode keeps sending jobs.';
+        syncAutoControls();
+        driveAutomatic();
+      } catch (error) {syncAutoControls();$('extension-dispatch-status').textContent = error.message;}
+    });
+    // Clicking a "needs you" notification does what a click on its card does: the card is selected
+    // (and scrolled into view) here, and the job's Chrome window comes to the front.
+    if (window.api && window.api.onOpenJob) window.api.onOpenJob(message => {
+      if (!message || !currentProfile || message.profileId !== currentProfile.id || !message.jobId) return;
+      const job = liveState && liveState.jobs.find(item => item.id === message.jobId);
+      if (!job) return;
+      activate(job);
+      document.querySelector(`#extension-job-list [data-job="${CSS.escape(job.id)}"]`)?.scrollIntoView({block:'nearest', behavior:'smooth'});
     });
     $('extension-review-resume').addEventListener('change', async event => {
       const on = event.target.checked;
@@ -1766,6 +1826,7 @@
     editProfile = onEdit;
     saveSetting = onSetting || null;
     autoTries.clear();
+    waitingSeen = null;waitPaused = false;
     driving = true;
     claimProfile().then(syncAutoControls);
     syncAutoControls();
