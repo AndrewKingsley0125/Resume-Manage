@@ -49,31 +49,32 @@ npm start
 
 ### Profile fields
 
-First name (required), last name, DOB, location, SSN, driver's license number + issued/expire dates, and LinkedIn URL.
+First name (required), last name, DOB, location, phone, email, SSN, driver's license number + issued/expire dates, LinkedIn and GitHub URLs, title, save folder, work history, education, certifications, and application details.
+
+SSN, driver's license number and DOB are encrypted in `profiles.json` with Electron `safeStorage` (the Windows credential store, macOS keychain or Linux keyring) and decrypted when the app reads them. Profiles saved before this are encrypted once at startup. Backups still carry these values readable, so they restore on another computer; keep backup files private. Without a key store the values are saved as before.
 
 ### Resume JSON shape
 
-The header on the rendered resume (name, location, LinkedIn) is taken from the **profile**. The JSON only carries the per-resume content:
+The header on the rendered resume (name, location, LinkedIn) is taken from the **profile**. The JSON carries exactly these top-level keys (`src/shared/resume.js` is the authority):
 
 ```jsonc
 {
   "company": "Company name from the job description",
+  "title": "Target title",
   "summary": "",
   "skills": [
     { "Category1": ["Skill1", "Skill2", "..."] }
   ],
   "experience": [
     {
-      "company": "",
-      "sentences": [
-        "Sentence 1",
-        "Sentence 2"
-      ]
+      "company": "Exact profile employer name",
+      "title": "Generated role title",
+      "overview": "First contextual sentence. Second contextual sentence.",
+      "sentences": ["A contribution."],
+      "technologies": ["JavaScript"]
     }
   ],
-  "education": [
-    { "degree": "Degree and Major" }
-  ]
+  "education": []
 }
 ```
 
@@ -147,6 +148,7 @@ For a completely different layout, call `register({ id, name, description, contr
 │   │   ├── main.js          # Window + IPC + JSON persistence + PDF export
 │   │   ├── docx.js          # Native Word (.docx) export
 │   │   ├── prompt.js        # Fills the prompt's {{CANDIDATE_PROFILE}} placeholder
+│   │   ├── safe-storage.js  # Atomic file writes, encrypted profile fields
 │   │   └── preload.js       # contextBridge: window.api
 │   ├── prompts/
 │   │   └── resume-new.md    # Base resume-generation prompt
@@ -172,8 +174,14 @@ For a completely different layout, call `register({ id, name, description, contr
 
 Inside Electron's `userData` directory:
 
-- `profiles.json` — list of profiles
+- `profiles.json` — list of profiles (SSN, license number and DOB encrypted)
 - `resumes/<profileId>.json` — one file per profile
+- `prompts/`, `jds/` — saved prompt and job description per profile
+- `site-credentials.json` — job-site passwords, encrypted with `safeStorage`
+- `extension-bridge.json` — linked browsers and job history
+- `discovery.db` — Find jobs database (SQLite)
+
+Each file is written to a temporary file and renamed into place, so a crash never leaves it half-written. If `profiles.json` cannot be read, it is copied to `profiles.json.unreadable-<time>` before the app continues, so a later save cannot overwrite the only copy.
 
 Locations:
 
@@ -186,9 +194,8 @@ Locations:
 - Form-based resume editor (drag-to-reorder sections) alongside the JSON editor
 - Import resume from a `.json` file
 - Page-break hints in templates
-- Optional encryption (Electron `safeStorage` / OS keychain) for sensitive profile fields
 
 
 ## Chrome extension
 
-The separate [Resume Manager Apply extension](chrome-extension/README.md) connects to this app, automatically opens assigned job links beside ChatGPT in native split view, keeps its controls in Chrome's side panel, and provides manually triggered JD capture, ChatGPT resume/answer steps, review, and approved application filling. Select Chrome extension mode on a profile to pair an extension and send saved jobs. Up to eight extensions can be linked across the app. Application submission remains manual.
+The separate [Resume Manager Apply extension](chrome-extension/README.md) connects to this app, automatically opens assigned job links beside ChatGPT in native split view, keeps its controls in Chrome's side panel, and provides manually triggered JD capture, ChatGPT resume/answer steps, review, and approved application filling. Select Chrome extension mode on a profile to pair an extension and send saved jobs. Up to eight extensions can be linked across the app. Submit is clicked only when **Auto-click Submit** is on (automatic mode turns it on); otherwise the final page is left to you.

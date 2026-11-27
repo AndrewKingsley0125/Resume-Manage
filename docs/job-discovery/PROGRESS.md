@@ -17,7 +17,7 @@ Last updated: 2026-11-10
 | Application tasks and tracking | `src/main/extension-bridge.js`: a local HTTP bridge on `127.0.0.1:17373`. `assign(profileId, url, connectionId, style)` creates a job; statuses move through `assigned → tabs-opened → tabs-ready → questions-scanned → answers-reviewed → filled → completed`. IPC: `extension:assign`, `extension:state`. |
 | Chrome extension | MV3, `chrome-extension/`. Watches the bridge for assigned jobs, opens the job beside ChatGPT, scans and fills forms (`page-tools.js`). Site adapters: Greenhouse, Ashby, Lever, Workday, Workable, BambooHR, Rippling, Recruiterflow, Dover, Gem, Comeet, Deel, plus a generic fallback. The user always submits. |
 | Tests | `node --test tests/*.test.js`; real-DOM and real-Chrome checks in `scripts/verify-*.cjs`. |
-| Unused | `src/adapters/*` are Playwright-era page adapters; nothing loads them. They are not job collectors. |
+| Removed | `src/adapters/*` (Playwright-era page adapters that nothing loaded) were deleted on 2026-11-27; they remain in git history. |
 
 ### Integration points
 - **Apply:** call the existing `extensionBridge.assign(profileId, verifiedUrl, connectionId)`. The extension then opens and fills the job exactly as for a manually assigned job. No second auto-apply engine.

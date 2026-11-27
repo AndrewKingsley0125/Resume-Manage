@@ -9,6 +9,7 @@ const { buildPrompt } = require('./prompt');
 const { createExtensionBridge } = require('./extension-bridge');
 const { renderExtensionResume } = require('./extension-render');
 const { createDiscovery, registerDiscoveryIpc } = require('./discovery');
+const { writeFileAtomic, keepUnreadable, sealProfiles, openProfiles, hasPlainSensitive } = require('./safe-storage');
 let extensionBridge = null;
 let discovery = null;
 
@@ -65,9 +66,11 @@ function readProfiles() {
     if (!fs.existsSync(filePath)) return [];
     const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? openProfiles(parsed, safeStorage) : [];
   } catch (err) {
-    console.error('Failed to read profiles:', err);
+    // Copied aside first, so a save made after this cannot overwrite the only copy.
+    const copy = keepUnreadable(filePath);
+    console.error('Failed to read profiles:', err, copy ? `(kept as ${copy})` : '');
     return [];
   }
 }
@@ -75,8 +78,7 @@ function readProfiles() {
 function writeProfiles(profiles) {
   const filePath = getProfilesPath();
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(profiles, null, 2), 'utf-8');
+    writeFileAtomic(filePath, JSON.stringify(sealProfiles(profiles, safeStorage), null, 2));
     return true;
   } catch (err) {
     console.error('Failed to write profiles:', err);
@@ -99,8 +101,7 @@ function writeResume(profileId, data) {
   const filePath = getResumePath(profileId);
   if (!filePath) return false;
   try {
-    fs.mkdirSync(getResumesDir(), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+    writeFileAtomic(filePath, JSON.stringify(data, null, 2));
     return true;
   } catch (err) {
     console.error('Failed to write resume:', err);
@@ -135,8 +136,7 @@ function writePrompt(profileId, text) {
   const filePath = getPromptPath(profileId);
   if (!filePath) return false;
   try {
-    fs.mkdirSync(getPromptsDir(), { recursive: true });
-    fs.writeFileSync(filePath, String(text == null ? '' : text), 'utf-8');
+    writeFileAtomic(filePath, String(text == null ? '' : text));
     return true;
   } catch (err) {
     console.error('Failed to write prompt:', err);
@@ -171,8 +171,7 @@ function writeJd(profileId, text) {
   const filePath = getJdPath(profileId);
   if (!filePath) return false;
   try {
-    fs.mkdirSync(getJdsDir(), { recursive: true });
-    fs.writeFileSync(filePath, String(text == null ? '' : text), 'utf-8');
+    writeFileAtomic(filePath, String(text == null ? '' : text));
     return true;
   } catch (err) {
     console.error('Failed to write JD:', err);
@@ -1163,16 +1162,9 @@ function readDirToMap(dir, ext) {
 }
 
 function gatherBackup() {
-  const profilesPath = getProfilesPath();
-  let profilesText = '[]';
-  if (fs.existsSync(profilesPath)) {
-    try { profilesText = fs.readFileSync(profilesPath, 'utf-8'); } catch (_) { /* ignore */ }
-  }
-  let profiles = [];
-  try {
-    const parsed = JSON.parse(profilesText);
-    if (Array.isArray(parsed)) profiles = parsed;
-  } catch (_) { /* ignore */ }
+  // Decrypted, as backups have always carried them: a backup must restore on another computer,
+  // whose key store cannot open this one's encrypted values.
+  const profiles = readProfiles();
 
   const resumesText = readDirToMap(getResumesDir(), '.json');
   const resumes = {};
@@ -1231,12 +1223,7 @@ function applyBackup(payload) {
   const counts = { profiles: 0, resumes: 0, prompts: 0, jds: 0 };
 
   try {
-    fs.mkdirSync(path.dirname(getProfilesPath()), { recursive: true });
-    fs.writeFileSync(
-      getProfilesPath(),
-      JSON.stringify(payload.profiles, null, 2),
-      'utf-8'
-    );
+    writeFileAtomic(getProfilesPath(), JSON.stringify(sealProfiles(payload.profiles, safeStorage), null, 2));
     counts.profiles = payload.profiles.length;
 
     for (const [dir, ext, dataKey, mode] of [
@@ -1387,12 +1374,12 @@ function saveSitePassword(profileId, password) {
   const all = readCredentials();
   if (!String(password || '')) {
     delete all[profileId];
-    fs.writeFileSync(credentialsPath(), JSON.stringify(all, null, 2), {encoding:'utf8', mode:0o600});
+    writeFileAtomic(credentialsPath(), JSON.stringify(all, null, 2), {encoding:'utf8', mode:0o600});
     return {saved:false};
   }
   if (!safeStorage.isEncryptionAvailable()) return {error:'This computer has no key store to encrypt the password with, so it is not saved. Sign in to job sites yourself.'};
   all[profileId] = safeStorage.encryptString(String(password)).toString('base64');
-  fs.writeFileSync(credentialsPath(), JSON.stringify(all, null, 2), {encoding:'utf8', mode:0o600});
+  writeFileAtomic(credentialsPath(), JSON.stringify(all, null, 2), {encoding:'utf8', mode:0o600});
   return {saved:true};
 }
 function createWindow() {
@@ -1445,6 +1432,12 @@ app.whenReady().then(async () => {
   // A second launch handed its window to the app already running (see second-instance).
   if (!singleInstance) return;
   fs.mkdirSync(app.getPath('userData'), { recursive: true });
+  // Profiles saved before their SSN, licence and date of birth were encrypted are re-saved once,
+  // encrypted. Nothing else in them changes.
+  try {
+    const raw = JSON.parse(fs.readFileSync(getProfilesPath(), 'utf-8'));
+    if (hasPlainSensitive(raw) && safeStorage.isEncryptionAvailable()) writeProfiles(openProfiles(raw, safeStorage));
+  } catch (_) { /* no profiles yet, or unreadable: readProfiles reports it */ }
   extensionBridge = createExtensionBridge({
     statePath: path.join(app.getPath('userData'), 'extension-bridge.json'),
     getProfiles: readProfiles,
