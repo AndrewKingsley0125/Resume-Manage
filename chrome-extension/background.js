@@ -436,6 +436,19 @@ chrome.debugger?.onDetach.addListener((source, reason) => {
   if (reason === 'canceled_by_user') chrome.storage.session.set({focusEmulationOff:true}).catch(() => {});
 });
 chrome.tabs.onRemoved.addListener(tabId => emulated.delete(tabId));
+// A job's tabs are never thrown out of memory by Chrome (Memory Saver): a job page or ChatGPT tab
+// that sits unseen behind the other while ChatGPT writes would come back blank, under another
+// tab id, and the job would stop at "Page load timed out" with its resume already exported.
+const keepLoaded = tabId => Number.isInteger(tabId) ? chrome.tabs.update(tabId,{autoDiscardable:false}).catch(() => {}) : Promise.resolve();
+// A tab Chrome replaced anyway (discarded, or swapped for a prerendered page) keeps its place in
+// its job under the new id.
+chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
+  emulated.delete(removedTabId);
+  for (const [id, run] of Object.entries(await runs())) {
+    if (run.jobTabId === removedTabId) {await saveRun(id,{jobTabId:addedTabId});keepLoaded(addedTabId);}
+    if (run.chatTabId === removedTabId) {await saveRun(id,{chatTabId:addedTabId});keepLoaded(addedTabId);}
+  }
+});
 async function page(tabId, method, args = [], frameId = 0) {
   await emulateFocus(tabId);
   // Lets a fill read React's own value for a field (see page-main.js).
@@ -693,6 +706,41 @@ async function resumeResponseMonitors() {
       if(value.responseMonitor.kind==='answers' && !run.fields?.length){await saveRun(id,{responseMonitor:{...value.responseMonitor,status:'error',message:'The question scan was cleared. Scan the application again before requesting answers.'}});return;}
       if(receipt){await quietChat(run.chatTabId,'watchResponse',{id,kind:value.responseMonitor.kind,receipt});await quietChat(run.chatTabId,'checkResponse').catch(()=>{});}
     }catch(_){}
+  }));
+}
+// A second look at every job still waiting for its resume, every heartbeat, that does not rely
+// on the reply watch: ChatGPT's finished reply is read as plain text, and a refusal ends the job
+// as Failed. A refusal is often a few plain lines with no resume JSON in them, and a reply that
+// the watch never reported left the job waiting until someone marked it failed. A reply that is
+// on screen but still uncollected after a while is named on the card, so it can be looked into.
+const STALL_NOTE_MS=90*1000;
+async function checkWaitingReplies() {
+  const all=await runs();
+  await Promise.all(Object.entries(all).map(async ([id,run]) => {
+    const monitor=run.responseMonitor;
+    if(monitor?.kind!=='resume' || monitor.status!=='waiting' || !Number.isInteger(run.chatTabId) || locks.has(id))return;
+    if(Date.now()-(monitor.startedAt || 0)<15000)return;
+    let seen;
+    try {seen=await quietChat(run.chatTabId,'lastReply');}catch(_){return;}
+    if(!seen || seen.generating || !seen.text)return;
+    // A resume is the watch's to collect, never read as a refusal here.
+    let resume=false;try {resumeResponse(seen.text);resume=true;}catch(_){}
+    const reason=resume?'':refusedJob(seen.text);
+    if(reason) {
+      if(locks.has(id))return;
+      locks.add(id);
+      try {
+        const current=(await runs())[id];
+        if(current?.responseMonitor?.status!=='waiting')return;
+        const detail=await request(jobPath(id)).catch(()=>null);
+        if(detail && !detail.files)await declineResume(id,reason);
+      } finally {locks.delete(id);}
+      return;
+    }
+    if(Date.now()-(monitor.startedAt || 0)>=STALL_NOTE_MS && !monitor.stalled) {
+      const words=seen.text.replace(/\s+/g,' ').slice(0,80);
+      await saveRun(id,{responseMonitor:{...monitor,stalled:`ChatGPT's reply is on screen but was not collected (${seen.length} characters, found by ${seen.found || 'nothing'}): "${words}${seen.length>80?'...':''}"`}});
+    }
   }));
 }
 const outcomeKey=field=>`${field.frameId}|${field.type}|${field.label}`;
@@ -1101,6 +1149,7 @@ async function adoptJobTab(id,run,tabId) {
   const layout=await arrangeJob(tabId,run.chatTabId).catch(()=>null);
   const tab=await chrome.tabs.get(tabId);
   await saveRun(id,{jobTabId:tabId,windowId:tab.windowId,ready:false,fields:[],answers:[],...(layout || {})});
+  keepLoaded(tabId);
   await chrome.tabs.remove(run.jobTabId).catch(()=>{});
 }
 const answeredByYou=field=>!!field.answered && !field.preset;
@@ -1340,10 +1389,19 @@ async function exportPendingResume(id,response) {
 }
 async function waitComplete(tabId) {
   const until = Date.now() + 60000;
-  while (Date.now() < until) {const tab = await chrome.tabs.get(tabId);if (tab.status === 'complete') return tab;await new Promise(resolve => setTimeout(resolve,500));}
+  let reloaded = false;
+  while (Date.now() < until) {
+    const tab = await chrome.tabs.get(tabId);
+    // A tab Chrome discarded does not load again until it is reloaded.
+    if (tab.discarded && !reloaded) {reloaded = true;await chrome.tabs.reload(tabId).catch(() => {});}
+    else if (tab.status === 'complete') return tab;
+    await new Promise(resolve => setTimeout(resolve,500));
+  }
   throw new Error('Page load timed out. Finish any sign-in or verification and retry.');
 }
 async function requireReady(run) {
+  // Jobs opened before tabs were kept loaded are covered here too.
+  await Promise.all([keepLoaded(run.jobTabId),keepLoaded(run.chatTabId)]);
   await Promise.all([waitComplete(run.jobTabId),waitComplete(run.chatTabId)]);
   const tab = await chrome.tabs.get(run.jobTabId);
   if (!tab.url || !await chrome.permissions.contains({origins:[new URL(tab.url).origin + '/*']})) throw new Error('Grant access to the current job-site origin from Open / check tabs.');
@@ -1612,6 +1670,7 @@ async function openTabs(id, {checkReady = true, show = false} = {}) {
   await chrome.tabGroups.update(layout.groupId,{title:(job.company || job.title || 'Job application').slice(0,80),color:'blue',collapsed:false});
   const hasAccess = await chrome.permissions.contains({origins:[new URL(job.url).origin+'/*']});
   run = await saveRun(id,{jobTabId:jobTab.id,chatTabId:chatTab.id,panelTabId:null,panelWindowId,windowId:jobTab.windowId,deleteChat:job.deleteChat !== false,...(freshChat ? {chatConversation:''} : {}),...layout,layoutNotice:layout.layoutNotice || '',ready:false,autoOpened:true,needsSiteAccess:!hasAccess,autoOpenError:''});
+  await Promise.all([keepLoaded(jobTab.id),keepLoaded(chatTab.id)]);
   await chrome.storage.session.set({activeJobId:id});
   await request(jobPath(id)+'/status',{status:'tabs-opened'});
   await chrome.tabs.update(jobTab.id,{active:true});
@@ -2115,7 +2174,7 @@ chrome.action.onClicked.addListener(tab => {
   startWatcher();
 });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === 'heartbeat') {resumeResponseMonitors();resumeSubmitWatches().catch(() => {});resumeWaitingAutoFill().catch(() => {});startWatcher();request('/v1/state').then(state => {rememberAppArea(state);return openNewAssignments(state);}).catch(() => {});}
+  if (alarm.name === 'heartbeat') {resumeResponseMonitors();checkWaitingReplies().catch(() => {});resumeSubmitWatches().catch(() => {});resumeWaitingAutoFill().catch(() => {});startWatcher();request('/v1/state').then(state => {rememberAppArea(state);return openNewAssignments(state);}).catch(() => {});}
 });
 chrome.runtime.onStartup.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});
 chrome.runtime.onInstalled.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});

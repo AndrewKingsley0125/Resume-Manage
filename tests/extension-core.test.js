@@ -675,3 +675,8 @@ test('the prompt refusal is recognised written as plain text, not only as JSON i
   assert.equal(refusedJob('{"company":"Acme","summary":"The position requires hybrid cloud work with clearance"}'),'');
   assert.equal(refusedJob('{"error":"No job description was provided."}'),'');
 });
+test('a resume reply left uncollected is named on the card while the job waits', async () => {
+  const {runProgress} = await core;
+  assert.equal(runProgress({responseMonitor:{kind:'resume',status:'waiting'}}).text,'Waiting for ChatGPT to write the resume');
+  assert.match(runProgress({responseMonitor:{kind:'resume',status:'waiting',stalled:"ChatGPT's reply is on screen but was not collected (42 characters)"}}).text,/^Waiting for ChatGPT to write the resume - ChatGPT's reply is on screen but was not collected/);
+});

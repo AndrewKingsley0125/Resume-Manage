@@ -1704,6 +1704,12 @@
         driveAutomatic();
       } catch (error) {syncAutoControls();$('extension-dispatch-status').textContent = error.message;}
     });
+    // The Options menu closes on a click outside it, or Escape.
+    const options = $('extension-options');
+    if (options && document.addEventListener) {
+      document.addEventListener('click', event => {if (options.open && !options.contains(event.target)) options.open = false;});
+      document.addEventListener('keydown', event => {if (event.key === 'Escape' && options.open) {options.open = false;options.querySelector('summary')?.focus();}});
+    }
     // Clicking a "needs you" notification does what a click on its card does: the card is selected
     // (and scrolled into view) here, and the job's Chrome window comes to the front.
     if (window.api && window.api.onOpenJob) window.api.onOpenJob(message => {

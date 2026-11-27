@@ -1,5 +1,5 @@
 (() => {
-  const version = 18;
+  const version = 19;
   if (globalThis.ResumeApplyChat && globalThis.ResumeApplyChat.version === version) return;
   globalThis.ResumeApplyChat?.stopResponseWatch?.();
   const visible = el => !!el && el.getClientRects().length > 0;
@@ -473,5 +473,20 @@
       throw error;
     }
   }
-  globalThis.ResumeApplyChat = {version,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation};
+  // ChatGPT's newest reply as plain text, read on its own: found by the plainest markers there
+  // are and never from your own messages (the resume prompt quotes example error lines). Used to
+  // notice a refusal even when the reply watch above does not report it, and to say on the card
+  // what is on screen when a reply sits uncollected.
+  function lastReply() {
+    const mine = node => !!node.closest('[data-message-author-role="user"],[data-turn="user"],#prompt-textarea,[contenteditable="true"],textarea,form');
+    const users = [...document.querySelectorAll('[data-message-author-role="user"],[data-turn="user"]')];
+    const user = users.at(-1);
+    const after = node => !user || !!(user.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const newest = selector => [...document.querySelectorAll(selector)].filter(node => !mine(node) && after(node)).at(-1);
+    const node = newest('[data-message-author-role="assistant"]') || newest('[data-turn="assistant"]') || newest('.markdown,[class*="markdown"]');
+    const text = node ? (node.innerText || node.textContent || '').trim() : '';
+    return {generating:generating(), text:text.slice(0, 20000), length:text.length, users:users.length,
+      found:node ? (node.matches('[data-message-author-role="assistant"]') ? 'author' : node.matches('[data-turn="assistant"]') ? 'turn' : 'markdown') : '', url:location.pathname};
+  }
+  globalThis.ResumeApplyChat = {version,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply};
 })();

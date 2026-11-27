@@ -422,45 +422,71 @@
                 <button type="button" role="radio" data-view="table" aria-checked="false" class="ext-view-option cursor-pointer rounded-lg border-0 bg-transparent px-3 py-1 text-[13px] font-semibold text-muted transition-colors hover:text-ink aria-checked:bg-elev aria-checked:text-ink aria-checked:shadow-[0_1px_3px_rgba(0,0,0,0.15)]" title="One row per job, grouped by state">Table</button>
               </div>
             </div>
-            <div class="ext-toolbar-actions flex items-center gap-2">
-              <!-- Automatic mode: the board sends and runs applications by itself, this many at a time. -->
-              <label class="toggle-switch m-0" title="On: the board works through To do by itself. It sends a job, runs Full auto on it, and when one finishes (or comes back to you) it starts the next, keeping as many running as the number beside it. Off: you press Send and Full auto yourself.">
-                <input type="checkbox" id="extension-autopilot" />
-                <span class="toggle-track"></span>
-                <span class="toggle-label text-[13px]">Automatic mode</span>
-              </label>
+            <div class="ext-toolbar-actions flex flex-wrap items-center gap-2">
+              <!-- Automatic mode and its two numbers, together: the board sends and runs applications
+                   by itself, this many at a time, and pauses while this many wait on you. -->
+              <div class="ext-auto flex items-center gap-2.5 rounded-xl border border-line bg-bg py-1 pl-2.5 pr-1.5">
+                <label class="toggle-switch m-0" title="On: the board works through To do by itself. It sends a job, runs Full auto on it, and when one finishes (or comes back to you) it starts the next, keeping as many running as the number beside it. Off: you press Send and Full auto yourself.">
+                  <input type="checkbox" id="extension-autopilot" />
+                  <span class="toggle-track"></span>
+                  <span class="toggle-label text-[13px] font-semibold">Automatic mode</span>
+                </label>
+                <span class="h-5 w-px bg-line" aria-hidden="true"></span>
+                <label class="m-0 flex items-center gap-1.5 text-[13px] text-muted" for="extension-autopilot-count" title="How many applications automatic mode keeps running at the same time. Each one opens its own Chrome window, so a small number is usually enough.">
+                  <span>Run</span>
+                  <input id="extension-autopilot-count" type="number" min="1" max="10" step="1" value="2" class="w-12 rounded-md border border-line bg-elev px-1.5 py-0.5 text-center text-[13px] tabular-nums text-ink outline-none focus:border-accent disabled:opacity-50" />
+                  <span>at once</span>
+                </label>
+                <span class="h-5 w-px bg-line" aria-hidden="true"></span>
+                <!-- Automatic mode stops sending new jobs while this many are in Waiting on You. -->
+                <label class="m-0 flex items-center gap-1.5 text-[13px] text-muted" for="extension-wait-limit" title="Automatic mode stops sending new jobs while this many are in Waiting on You, and carries on by itself once you have dealt with some. Each waiting job keeps its Chrome window open. Empty: no limit.">
+                  <span>Pause at</span>
+                  <input id="extension-wait-limit" type="number" min="1" max="50" step="1" placeholder="-" class="w-12 rounded-md border border-line bg-elev px-1.5 py-0.5 text-center text-[13px] tabular-nums text-ink outline-none focus:border-accent disabled:opacity-50" />
+                  <span>waiting</span>
+                </label>
+              </div>
               <span id="extension-driving-note" class="ext-driving-note rounded-full bg-lz-warning-bg px-2.5 py-0.5 text-[12px] font-semibold text-lz-warning" hidden></span>
-              <label class="m-0 flex items-center gap-1.5 text-[13px] text-muted" for="extension-autopilot-count" title="How many applications automatic mode keeps running at the same time. Each one opens its own Chrome window, so a small number is usually enough.">
-                <span>at once</span>
-                <input id="extension-autopilot-count" type="number" min="1" max="10" step="1" value="2" class="w-14 rounded-lg border border-line bg-bg px-2 py-1 text-[13px] tabular-nums text-ink outline-none focus:border-accent disabled:opacity-50" />
-              </label>
-              <!-- Automatic mode stops sending new jobs while this many are in Waiting on You. -->
-              <label class="m-0 flex items-center gap-1.5 text-[13px] text-muted" for="extension-wait-limit" title="Automatic mode stops sending new jobs while this many are in Waiting on You, and carries on by itself once you have dealt with some. Each waiting job keeps its Chrome window open. Empty: no limit.">
-                <span>pause at</span>
-                <input id="extension-wait-limit" type="number" min="1" max="50" step="1" placeholder="-" class="w-14 rounded-lg border border-line bg-bg px-2 py-1 text-[13px] tabular-nums text-ink outline-none focus:border-accent disabled:opacity-50" />
-                <span>waiting</span>
-              </label>
-              <label class="toggle-switch m-0" title="On: when a job site emails a verification code and waits for it, the code is read from the Gmail this Chrome profile is signed in to and typed in, so the application carries on. Only while a page is asking for a code, only mail from the last hour, and only the code itself: nothing is stored. Off: the job waits for you to type it.">
-                <input type="checkbox" id="extension-email-codes" />
-                <span class="toggle-track"></span>
-                <span class="toggle-label text-[13px]">Read emailed codes</span>
-              </label>
-              <label class="toggle-switch m-0" title="On: Full auto stops after ChatGPT writes the resume so you can check or edit it, and carries on after you confirm. Off: it exports the resume and goes straight on to the application.">
-                <input type="checkbox" id="extension-review-resume" />
-                <span class="toggle-track"></span>
-                <span class="toggle-label text-[13px]">Review resume in Full auto</span>
-              </label>
-              <label class="toggle-switch m-0" title="On: once every page is filled with nothing left for you, Auto-fill clicks the final Submit itself and moves the job to Done when the site confirms it. Off: it stops before Submit so you can check the form and submit it yourself.">
-                <input type="checkbox" id="extension-auto-submit" />
-                <span class="toggle-track"></span>
-                <span class="toggle-label text-[13px]">Auto-click Submit</span>
-              </label>
-              <label class="toggle-switch m-0" title="On: when a job ends (submitted, failed, or started over), the ChatGPT conversation it used is deleted from your ChatGPT history. Only that job's own conversation, and it cannot be undone from here. Off: finished jobs leave their conversations in ChatGPT.">
-                <input type="checkbox" id="extension-delete-chat" />
-                <span class="toggle-track"></span>
-                <span class="toggle-label text-[13px]">Delete ChatGPT chat when done</span>
-              </label>
-              <span class="muted small"><span id="extension-job-count">0</span> links</span>
+              <!-- The on/off settings, folded into one menu. -->
+              <details id="extension-options" class="relative">
+                <summary class="btn btn-ghost btn-sm list-none [&::-webkit-details-marker]:hidden" title="Settings for how applications are run">Options <span aria-hidden="true" class="text-[10px] text-muted">&#9662;</span></summary>
+                <div class="absolute right-0 top-full z-30 mt-1.5 flex w-[300px] flex-col gap-0.5 rounded-card border border-line bg-elev p-1.5 shadow-soft">
+                  <label class="toggle-switch m-0 w-full items-start justify-between gap-3 rounded-lg px-2 py-1.5 hover:bg-hover" title="On: Full auto stops after ChatGPT writes the resume so you can check or edit it, and carries on after you confirm. Off: it exports the resume and goes straight on to the application.">
+                    <span class="flex min-w-0 flex-col">
+                      <span class="text-[13px] font-semibold text-ink">Review resume in Full auto</span>
+                      <span class="text-[12px] leading-snug text-muted">Stop to check the resume before applying.</span>
+                    </span>
+                    <input type="checkbox" id="extension-review-resume" />
+                    <span class="toggle-track mt-0.5 shrink-0"></span>
+                  </label>
+                  <label class="toggle-switch m-0 w-full items-start justify-between gap-3 rounded-lg px-2 py-1.5 hover:bg-hover" title="On: once every page is filled with nothing left for you, Auto-fill clicks the final Submit itself and moves the job to Done when the site confirms it. Off: it stops before Submit so you can check the form and submit it yourself.">
+                    <span class="flex min-w-0 flex-col">
+                      <span class="text-[13px] font-semibold text-ink">Auto-click Submit</span>
+                      <span class="text-[12px] leading-snug text-muted">Submit by itself once every page is filled.</span>
+                    </span>
+                    <input type="checkbox" id="extension-auto-submit" />
+                    <span class="toggle-track mt-0.5 shrink-0"></span>
+                  </label>
+                  <label class="toggle-switch m-0 w-full items-start justify-between gap-3 rounded-lg px-2 py-1.5 hover:bg-hover" title="On: when a job site emails a verification code and waits for it, the code is read from the Gmail this Chrome profile is signed in to and typed in, so the application carries on. Only while a page is asking for a code, only mail from the last hour, and only the code itself: nothing is stored. Off: the job waits for you to type it.">
+                    <span class="flex min-w-0 flex-col">
+                      <span class="text-[13px] font-semibold text-ink">Read emailed codes</span>
+                      <span class="text-[12px] leading-snug text-muted">Type in codes sites send to your Gmail.</span>
+                    </span>
+                    <input type="checkbox" id="extension-email-codes" />
+                    <span class="toggle-track mt-0.5 shrink-0"></span>
+                  </label>
+                  <label class="toggle-switch m-0 w-full items-start justify-between gap-3 rounded-lg px-2 py-1.5 hover:bg-hover" title="On: when a job ends (submitted, failed, or started over), the ChatGPT conversation it used is deleted from your ChatGPT history. Only that job&#39;s own conversation, and it cannot be undone from here. Off: finished jobs leave their conversations in ChatGPT.">
+                    <span class="flex min-w-0 flex-col">
+                      <span class="text-[13px] font-semibold text-ink">Delete ChatGPT chat when done</span>
+                      <span class="text-[12px] leading-snug text-muted">Remove each job&#39;s own conversation when it ends.</span>
+                    </span>
+                    <input type="checkbox" id="extension-delete-chat" />
+                    <span class="toggle-track mt-0.5 shrink-0"></span>
+                  </label>
+                  <p class="m-0 px-2 pb-1 pt-1.5 text-[12px] leading-snug text-muted">Automatic mode reviews no resume and clicks Submit for you; your choices return when it is off.</p>
+                </div>
+              </details>
+              <span class="mx-0.5 h-6 w-px bg-line" aria-hidden="true"></span>
+              <span class="muted small whitespace-nowrap"><span id="extension-job-count">0</span> links</span>
               <button id="extension-links-edit" class="btn btn-primary btn-sm" type="button">+ Add links</button>
               <button id="extension-links-clear" class="btn btn-ghost btn-sm" type="button" title="Remove links that are not open in Chrome">Clear not sent</button>
             </div>

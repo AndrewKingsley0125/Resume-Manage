@@ -148,6 +148,11 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     // a single window and puts every tab in it, whatever is asked for. What is checked is that
     // the two tabs are grouped and split together, which is what the window is for.
     console.log('PASS: each job window shows the job site and ChatGPT side by side, with no extra window.');
+    // Chrome's Memory Saver must not throw a job's tabs out of memory while they sit unseen: a
+    // discarded job page came back under a new id and stopped the job after its resume.
+    const keptLoaded=await evaluate(`Promise.all([chrome.tabs.get(${live.run.jobTabId}),chrome.tabs.get(${live.run.chatTabId})]).then(t=>t.map(x=>x.autoDiscardable))`);
+    assert.deepEqual(keptLoaded,[false,false],"a job's tabs can be discarded by Chrome");
+    console.log("PASS: a job's two tabs are kept in memory, not discarded by Chrome.");
     bridge.command(profile.id,job.id,'details');
     let detailsRun;
     for(let i=0;i<100;i++){detailsRun=(await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`)).run;if(detailsRun.panelWindowId)break;await delay(100);}
