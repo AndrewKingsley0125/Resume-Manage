@@ -41,3 +41,11 @@ test('the extension window docks to the right of the job window, inside the scre
   // Not enough room: the job window narrows so the extension window stays on screen.
   assert.deepEqual(panelBounds({left:100,top:40,width:1800,height:900},{left:0,top:0,width:1920,height:1040},400),{job:{width:1420},panel:{left:1520,top:40,width:400,height:900}});
 });
+test('a minimized window gets the pair grouped, with its split view left for when it is shown', async () => {
+  const b = browser();const {arrangeWorkspace} = await layout;
+  const hidden = await arrangeWorkspace(b.api,1,2,{split:false});
+  assert.deepEqual(hidden,{layout:'grouped',groupId:5,layoutNotice:'',splitPending:true});
+  assert.equal(b.calls.some(c=>c[0]==='split'),false);
+  const shown = await arrangeWorkspace(b.api,1,2);
+  assert.deepEqual(shown,{layout:'split',groupId:5,splitViewId:7});
+});

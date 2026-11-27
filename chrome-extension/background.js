@@ -1089,7 +1089,7 @@ async function openApplicationForm(id,run) {
 }
 async function adoptJobTab(id,run,tabId) {
   await waitComplete(tabId).catch(()=>{});
-  const layout=await arrangeWorkspace(chrome,tabId,run.chatTabId).catch(()=>null);
+  const layout=await arrangeJob(tabId,run.chatTabId).catch(()=>null);
   const tab=await chrome.tabs.get(tabId);
   await saveRun(id,{jobTabId:tabId,windowId:tab.windowId,ready:false,fields:[],answers:[],...(layout || {})});
   await chrome.tabs.remove(run.jobTabId).catch(()=>{});
@@ -1371,22 +1371,75 @@ async function jobWindowArea() {
   if (area) await chrome.storage.session.set({jobWindowArea:area});
   return area;
 }
-// Each job window opens maximized, filling the screen the app is on. Chrome maximizes a window
-// onto the screen it already stands on, so it is placed inside that screen first. Without a
-// screen from the app it opens where Chrome chooses, as before.
-// Each job gets a window of its own, holding the job page and that job's ChatGPT side by side.
-// It is made as an ordinary window, unfocused, and put away only once that pair is arranged
-// (openTabs): a window made minimized cannot be split, so Chrome moves the pair into a window
-// that can be - which is how every job ended up as tabs in one window instead.
-async function openJobWindow(url, id, {focus = true} = {}) {
-  const area = await appArea();
-  const inside = area ? {left:area.left + 20, top:area.top + 20, width:Math.max(640, area.width - 40), height:Math.max(480, area.height - 40)} : null;
-  // No state at the making of it: Chrome refuses a state on a window that is not being focused.
-  const win = await chrome.windows.create(inside ? {url, type:'normal', focused:focus, ...inside} : {url, type:'normal', focused:focus})
-    .catch(() => chrome.windows.create({url, type:'normal', focused:focus}));
-  await chrome.windows.update(win.id,{state:'maximized'}).catch(() => {});
+// A job window's size whenever it is shown: medium, not filling the screen. Most of the app's
+// screen, centred, with room on the right for its docked Resume Apply window. Without a screen
+// to go by, Chrome places it.
+function mediumBounds(area) {
+  if (!area || !(area.width > 0) || !(area.height > 0)) return null;
+  const width = Math.max(640, Math.min(area.width - PANEL_WIDTH, Math.max(900, Math.round(area.width * 0.6))));
+  const height = Math.max(480, Math.min(area.height, Math.max(600, Math.round(area.height * 0.8))));
+  return {left:area.left + Math.max(0, Math.round((area.width - width - PANEL_WIDTH) / 2)), top:area.top + Math.max(0, Math.round((area.height - height) / 2)), width, height};
+}
+// Each job gets a window of its own, holding the job page and that job's ChatGPT.
+// In automatic mode it is made minimized, so nothing flashes onto the screen you are working
+// on. Its split view waits until the window is shown (arrangeJob): a minimized window cannot
+// hold one, and Chrome would make it by moving the pair into the window in front of you.
+// Otherwise it is made medium-sized on the app's screen.
+async function openJobWindow(url, id, {focus = true, minimized = false} = {}) {
+  let win = minimized ? await chrome.windows.create({url, type:'normal', focused:false, state:'minimized'}).catch(() => null) : null;
+  if (!win) {
+    const bounds = mediumBounds(await jobWindowArea().catch(() => null));
+    const focused = focus && !minimized;
+    win = await chrome.windows.create(bounds ? {url, type:'normal', focused, ...bounds} : {url, type:'normal', focused})
+      .catch(() => chrome.windows.create({url, type:'normal', focused}));
+  }
   await saveRun(id,{windowId:win.id, windowSlot:null});
   return win.tabs[0];
+}
+// The job page beside its ChatGPT: split where the window is on screen, only grouped while it
+// is minimized (the split is made when it is shown, see presentJobWindow).
+// Showing a window and the focus that follows both ask for the split: they share one attempt,
+// since a second one made at the same moment fails on a tab that is already split.
+const arranging = new Map();
+function arrangeJob(jobTabId, chatTabId) {
+  if (arranging.has(jobTabId)) return arranging.get(jobTabId);
+  const attempt = (async () => {
+    const tab = await chrome.tabs.get(jobTabId);
+    const win = await chrome.windows.get(tab.windowId).catch(() => null);
+    const layout = await arrangeWorkspace(chrome, jobTabId, chatTabId, {split:!win || win.state !== 'minimized'});
+    return {...layout, splitPending:!!layout.splitPending};
+  })().finally(() => arranging.delete(jobTabId));
+  arranging.set(jobTabId, attempt);
+  return attempt;
+}
+// Showing one job: every other job's window and Resume Apply window is minimized, and this
+// one comes back medium-sized on the app's screen, never filling it. A split view that waited
+// for the window to be shown is made now.
+async function presentJobWindow(id) {
+  const run = await ensureRun(id);
+  let tab;try {tab = await chrome.tabs.get(run.jobTabId);} catch (_) {throw new Error("This job's window was closed. Click Reopen.");}
+  for (const [otherId, other] of Object.entries(await runs())) {
+    if (otherId === id) continue;
+    for (const windowId of [other.panelWindowId, other.windowId]) {
+      if (!windowId || windowId === tab.windowId || windowId === run.panelWindowId) continue;
+      const win = await chrome.windows.get(windowId).catch(() => null);
+      if (win && win.state !== 'minimized') await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
+    }
+  }
+  const win = await chrome.windows.get(tab.windowId);
+  if (win.state !== 'normal') {
+    await chrome.windows.update(tab.windowId,{state:'normal'}).catch(() => {});
+    const bounds = mediumBounds(await jobWindowArea().catch(() => null));
+    if (bounds) await chrome.windows.update(tab.windowId,bounds).catch(() => {});
+  }
+  if (run.splitPending && run.chatTabId) {
+    const layout = await arrangeJob(tab.id, run.chatTabId).catch(() => null);
+    const settled = await chrome.tabs.get(tab.id).catch(() => tab);
+    if (layout) await saveRun(id,{...layout, layoutNotice:layout.layoutNotice || '', windowId:settled.windowId});
+    tab = settled;
+  }
+  await chrome.tabs.update(tab.id,{active:true}).catch(() => {});
+  return {run:await getRun(id), tab};
 }
 // The job's own Resume Apply window: a narrow window without tabs or address bar, docked
 // to the right of the job window, that only ever works on this job. Opens by itself.
@@ -1419,8 +1472,7 @@ async function showDetails(id) {
   let tab;try {tab = await chrome.tabs.get(run.jobTabId);} catch (_) {throw new Error("This job's window was closed. Choose Reopen windows.");}
   // Its Resume Apply window docks to the job window's edge, so the job window is brought back
   // first: docking against a minimized one would place it off the side of the screen.
-  const win = await chrome.windows.get(tab.windowId).catch(() => null);
-  if (win && win.state === 'minimized') await chrome.windows.update(tab.windowId,{state:'maximized'}).catch(() => {});
+  ({tab} = await presentJobWindow(id));
   const docked = await openPanelWindow(id, tab.windowId, run.panelWindowId);
   await saveRun(id,{panelWindowId:docked.id, panelShrink:(run.panelWindowId === docked.id ? run.panelShrink || 0 : 0) + docked.shrink});
   raising = Date.now();
@@ -1433,7 +1485,18 @@ async function showDetails(id) {
 // window closes its Resume Apply window.
 let raising = 0;
 chrome.windows.onFocusChanged.addListener(async windowId => {
-  if (windowId === chrome.windows.WINDOW_ID_NONE || Date.now() - raising < 800) return;
+  if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+  // A job window you brought back yourself (from the taskbar) gets the split view it was opened
+  // without while it was minimized.
+  const [pendingId, pending] = Object.entries(await runs()).find(([, item]) => item.windowId === windowId && item.splitPending && item.chatTabId) || [];
+  if (pending) {
+    const win = await chrome.windows.get(windowId).catch(() => null);
+    if (win && win.state !== 'minimized') {
+      const layout = await arrangeJob(pending.jobTabId, pending.chatTabId).catch(() => null);
+      if (layout) await saveRun(pendingId,{...layout, layoutNotice:layout.layoutNotice || ''});
+    }
+  }
+  if (Date.now() - raising < 800) return;
   const run = Object.values(await runs()).find(item => item.windowId === windowId && item.panelWindowId);
   if (!run) return;
   raising = Date.now();
@@ -1512,10 +1575,10 @@ async function renderedPosting(url, windowId) {
     return description.length >= 200 ? {title:found.title || '', company:found.company || '', description} : null;
   } finally {await chrome.tabs.remove(tab.id).catch(() => {});}
 }
-// Opening a job's windows. They open out of the way - minimized, and out of sight altogether
-// where the profile asked for that - whoever started the job: the board is where a job is
-// watched, and a click on its card brings its window up. Only "Reopen windows", which you press
-// to see them, opens them in front of you.
+// Opening a job's windows. In automatic mode they are made minimized, so nothing flashes onto
+// your screen: the board is where those jobs are watched, and a click on a card brings its
+// window up. With automatic mode off they open medium-sized on the app's screen. "Reopen
+// windows" always shows them, medium-sized and in front.
 async function openTabs(id, {checkReady = true, show = false} = {}) {
   const job = await request(jobPath(id));
   let run = (await runs())[id] || await recoverRun(id) || {};
@@ -1524,12 +1587,15 @@ async function openTabs(id, {checkReady = true, show = false} = {}) {
   try {chatTab = await chrome.tabs.get(run.chatTabId);} catch (_) { /* not opened yet */ }
   // Each job gets its own window with the job site and its own new ChatGPT conversation
   // side by side, and its own Resume Apply window docked on the right.
-  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:show});
+  // Automatic mode opens the window minimized from the start; otherwise it opens medium-sized.
+  const automatic = !!job.automatic && !show;
+  const created = !jobTab;
+  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:show || !automatic, minimized:automatic});
   const freshChat = !chatTab;
   if (!chatTab) chatTab = await chrome.tabs.create({url:'https://chatgpt.com/',windowId:jobTab.windowId,active:false});
   // A Resume Apply tab from an earlier layout is replaced by the docked window.
   if (run.panelTabId) {await chrome.tabs.remove(run.panelTabId).catch(() => {});}
-  const layout = await arrangeWorkspace(chrome,jobTab.id,chatTab.id);
+  const layout = await arrangeJob(jobTab.id,chatTab.id);
   let panelWindowId = null;
   if (run.panelWindowId) {try {await chrome.windows.get(run.panelWindowId);panelWindowId = (await openPanelWindow(id,jobTab.windowId,run.panelWindowId)).id;} catch (_) { /* closed */ }}
   await chrome.tabGroups.update(layout.groupId,{title:(job.company || job.title || 'Job application').slice(0,80),color:'blue',collapsed:false});
@@ -1538,16 +1604,18 @@ async function openTabs(id, {checkReady = true, show = false} = {}) {
   await chrome.storage.session.set({activeJobId:id});
   await request(jobPath(id)+'/status',{status:'tabs-opened'});
   await chrome.tabs.update(jobTab.id,{active:true});
-  // Nothing takes the keyboard from what you are doing: the window stays where it opened unless
-  // you asked for it.
-  if (show) await chrome.windows.update(jobTab.windowId,{focused:true});
-  else {
-    // Put away last of all. Arranging the job beside its ChatGPT can move both tabs into
-    // another window - Chrome does that to make their split view - so the window to put away is
-    // the one the job tab is in now, not the one that was opened for it.
+  // Reopen windows shows the job, medium-sized and in front. Otherwise a window already open is
+  // left as it is, so a window you are looking at is never put away under you.
+  if (show) {
+    const {tab} = await presentJobWindow(id);
+    await chrome.windows.update(tab.windowId,{focused:true}).catch(() => {});
+  } else if (automatic && created) {
+    // Made minimized already; this only catches a window Chrome would not make minimized. The
+    // window to check is the one the job tab is in now, not the one opened for it.
     const settled = await chrome.tabs.get(jobTab.id).catch(() => null);
     const windowId = settled?.windowId ?? jobTab.windowId;
-    await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
+    const win = await chrome.windows.get(windowId).catch(() => null);
+    if (win && win.state !== 'minimized') await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
     await saveRun(id,{windowId});
   }
   if (checkReady) await requireReady(run);
@@ -1595,22 +1663,20 @@ const APP_COMMANDS = {
   // Brings the job's window to the front with its application tab showing; its Resume Apply
   // window comes up with it.
   focus: async id => {
-    const run = await ensureRun(id);
-    let tab;try {tab = await chrome.tabs.get(run.jobTabId);} catch (_) {throw new Error("This job's window was closed. Click Reopen.");}
-    const win = await chrome.windows.get(tab.windowId);
     // Resume Apply first, then the job window on top of it, so typing goes to the job page.
     // The focus handler that brings Resume Apply along is held off meanwhile.
     raising = Date.now();
-    // A click on its card shows the job the way you would want to see it: on the screen the app
-    // is on, filling it, and in front of everything else. A window that was minimized while the
-    // board worked in it has never been placed, so it is put there now and then filled.
-    if (win.state !== 'fullscreen') {
-      const area = await appArea();
-      if (area && win.state === 'minimized') await chrome.windows.update(tab.windowId,{state:'normal', left:area.left + 20, top:area.top + 20, width:Math.max(640, area.width - 40), height:Math.max(480, area.height - 40)}).catch(() => {});
-      await chrome.windows.update(tab.windowId,{state:'maximized'}).catch(() => {});
+    // A click on its card shows that job medium-sized on the app's screen, in front of
+    // everything else, and puts the job window shown before it away.
+    const {run, tab} = await presentJobWindow(id);
+    raising = Date.now();
+    if (run.panelWindowId) {
+      // Docked again to the job window's new edge.
+      const docked = await openPanelWindow(id, tab.windowId, run.panelWindowId).catch(() => null);
+      if (docked) await saveRun(id,{panelShrink:(run.panelShrink || 0) + docked.shrink});
+      raising = Date.now();
+      await chrome.windows.update(run.panelWindowId,{focused:true}).catch(() => {});
     }
-    await chrome.tabs.update(tab.id,{active:true});
-    if (run.panelWindowId) await chrome.windows.update(run.panelWindowId,{focused:true}).catch(() => {});
     raising = Date.now();
     await chrome.windows.update(tab.windowId,{focused:true});
     return {message:'Showing this job in Chrome.'};

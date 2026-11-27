@@ -97,15 +97,16 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     }
     assert.ok(automatic && automatic.autoOpened,JSON.stringify(automatic));
     assert.equal(automatic.layout,'split',JSON.stringify(automatic));
-    // Every job window opens out of the way, whoever started the job: minimized, so nothing
-    // lands in front of what you are doing - on this desktop or any other. Where the app is
-    // reaches the worker too, which is what places the window when you ask to see it.
+    // With automatic mode off, a job's window opens medium-sized - on screen, not filling it, and
+    // not minimized - with the job beside its ChatGPT. Where the app is reaches the worker too,
+    // which is what places the window.
     assert.deepEqual(await evaluate(`chrome.storage.session.get('appArea').then(saved=>saved.appArea)`),appArea,
       "the app's screen did not reach the extension worker");
     const fresh=(await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`)).run;
     const placed=await evaluate(`chrome.windows.get(${fresh.windowId})`);
-    assert.equal(placed.state,'minimized',`the job window opened ${placed.state}, not out of the way`);
-    console.log("PASS: a job's window opens out of the way, whoever started the job.");
+    assert.equal(placed.state,'normal',`the job window opened ${placed.state}, not medium-sized`);
+    assert.ok(placed.width < appArea.width,`the job window fills the screen (${placed.width} of ${appArea.width})`);
+    console.log("PASS: with automatic mode off, a job's window opens medium-sized.");
     console.log('PASS: assignment automatically opens the job in its own window.');
     const detail=await evaluate(`chrome.runtime.sendMessage({action:'detail',id:${JSON.stringify(job.id)}})`);
     assert.equal(detail.job.profile.firstName,'Fixture');
@@ -179,11 +180,36 @@ const editor=document.createElement('div');editor.className='cm-editor';const co
     assert.equal((await evaluate(`chrome.tabs.get(${live.run.jobTabId})`)).active,true);
     console.log("PASS: clicking a job's card in the app runs the show-window step in its browser.");
     // Start over on a second job: its tabs close and its browser reports the clean-up.
+    // In automatic mode the job's window is made minimized from the start, so nothing flashes
+    // onto the screen; its split view waits until the window is shown. Clicking its card shows
+    // it medium-sized, makes the split, and minimizes the job window shown before it.
+    profile.autoPilot=1;
     profile.extensionJobLinks.push('http://127.0.0.1:17373/fixture-restart');
     const restart=bridge.assign(profile.id,'http://127.0.0.1:17373/fixture-restart',connection.id);
     let restartRun;
-    for(let i=0;i<100;i++){restartRun=(await evaluate(`chrome.runtime.sendMessage({action:'state'})`))?.runs?.[restart.id];if(restartRun?.jobTabId)break;await delay(100);}
+    // The window read is the one the job tab is in once opening has settled. This headless
+    // browser puts every new window's tabs into one window, so it cannot show that the window is
+    // the job's own; real Chrome keeps it separate.
+    const settledWindow=async run=>(await evaluate(`chrome.tabs.get(${run.jobTabId})`)).windowId;
+    for(let i=0;i<100;i++){restartRun=(await evaluate(`chrome.runtime.sendMessage({action:'state'})`))?.runs?.[restart.id];if(restartRun?.jobTabId && restartRun?.autoOpened && restartRun.windowId===await settledWindow(restartRun))break;await delay(100);}
     assert.ok(restartRun?.jobTabId,JSON.stringify(restartRun));
+    const hiddenWindow=await evaluate(`chrome.windows.get(${await settledWindow(restartRun)})`);
+    assert.equal(hiddenWindow.state,'minimized',`in automatic mode the job window opened ${hiddenWindow.state}`);
+    assert.equal(restartRun.splitPending,true,JSON.stringify(restartRun));
+    console.log("PASS: in automatic mode a job's window opens minimized, with its split view left for later.");
+    bridge.command(profile.id,restart.id,'focus');
+    for(let i=0;i<100 && bridge.dashboard(profile.id).jobs.find(j=>j.id===restart.id).commands.length;i++)await delay(100);
+    const shownRun=(await evaluate(`chrome.runtime.sendMessage({action:'state'})`)).runs[restart.id];
+    const shownWindow=await evaluate(`chrome.windows.get(${await settledWindow(shownRun)})`);
+    assert.equal(shownWindow.state,'normal',`a clicked card's window is ${shownWindow.state}`);
+    assert.ok(shownWindow.width < appArea.width,'a clicked card does not fill the screen');
+    assert.equal(shownRun.layout,'split',JSON.stringify(shownRun));
+    assert.equal(shownRun.splitPending,false);
+    const before=(await evaluate(`chrome.runtime.sendMessage({action:'state'})`)).runs[job.id];
+    if(await settledWindow(before)!==shownWindow.id)assert.equal((await evaluate(`chrome.windows.get(${await settledWindow(before)})`)).state,'minimized','the job shown before is minimized');
+    console.log("PASS: clicking a card shows its window medium-sized, split, and minimizes the one shown before.");
+    delete profile.autoPilot;
+    restartRun=shownRun;
     bridge.reset(profile.id,restart.id);
     let restartTabs=1;
     for(let i=0;i<100;i++){restartTabs=await evaluate(`chrome.tabs.query({}).then(tabs=>tabs.filter(t=>[${restartRun.jobTabId},${restartRun.chatTabId}].includes(t.id)).length)`);if(!restartTabs && (await evaluate(`chrome.runtime.sendMessage({action:'state'})`))?.runs?.[restart.id]===undefined)break;await delay(100);}

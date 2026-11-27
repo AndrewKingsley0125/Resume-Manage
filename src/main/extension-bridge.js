@@ -216,6 +216,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // it off brings the saved settings back.
     const hands = autoPilot(profile) > 0;
     return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), resume:job.resume || null,
+      // Automatic mode opens a job's window minimized; otherwise it opens medium-sized.
+      automatic:hands,
       fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,
       autoSubmit:hands || profile?.autoSubmit === true,
       // Whether a job waiting for a code the site emailed may read it from this browser's own
