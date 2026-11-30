@@ -1,6 +1,9 @@
 (() => {
-  const version = 24;
-  if (globalThis.ResumeApplyChat && globalThis.ResumeApplyChat.version === version) return;
+  const version = 25;
+  // A copy left in this tab by the extension before it reloaded can no longer reach it, so it is
+  // replaced, as an older version is.
+  const alive = () => {try {return !!chrome.runtime?.id;} catch (_) {return false;}};
+  if (globalThis.ResumeApplyChat && globalThis.ResumeApplyChat.version === version && globalThis.ResumeApplyChat.alive?.()) return;
   globalThis.ResumeApplyChat?.stopResponseWatch?.();
   const visible = el => !!el && el.getClientRects().length > 0;
   // Collapsed long prompts can omit their marker from innerText while retaining it in textContent.
@@ -539,5 +542,5 @@
     return {generating:generating(), busy:busy.join(', '), visibility:document.visibilityState, text:text.slice(0, 20000), length:text.length, users:users.length,
       found:node ? (node.matches('[data-message-author-role="assistant"]') ? 'author' : node.matches('[data-turn="assistant"]') ? 'turn' : 'markdown') : '', url:location.pathname};
   }
-  globalThis.ResumeApplyChat = {version,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply,conversationReply};
+  globalThis.ResumeApplyChat = {version,alive,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply,conversationReply};
 })();

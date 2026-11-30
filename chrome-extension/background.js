@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, mailCode, pickCodeMail, jobInFlight, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -12,7 +12,20 @@ const request = async (path, body, publicRequest = false) => {
   if (!res.ok) throw Object.assign(new Error(data.error || `App returned ${res.status}`), data.code ? {code:data.code} : {});
   return data;
 };
-async function runs() {return (await chrome.storage.session.get('runs')).runs || {};}
+// Jobs live in session storage, which Chrome empties when the extension reloads. When it reloads
+// itself for a new build (newerOnDisk), it first hands that storage over in local storage, and
+// it is put back here before anything reads it: the browser kept running, so every tab id and
+// every job - its scanned questions, its answers, the reply it waits for - is still valid.
+const HANDOVER_MS = 2 * 60 * 1000;
+const restored = (async () => {
+  const {handover} = await chrome.storage.local.get('handover');
+  if (!handover) return;
+  await chrome.storage.local.remove('handover');
+  if (Date.now() - (handover.at || 0) > HANDOVER_MS) return;
+  if (Object.keys(await chrome.storage.session.get(null)).length) return;
+  await chrome.storage.session.set(handover.session || {});
+})().catch(() => {});
+async function runs() {await restored;return (await chrome.storage.session.get('runs')).runs || {};}
 async function saveRun(id, patch) {
   const saved = runWrites.then(async () => {const all = await runs();all[id] = {...all[id],id,...patch};await chrome.storage.session.set({runs:all});
     const {runAnchors={}}=await chrome.storage.local.get('runAnchors');
@@ -112,7 +125,7 @@ async function deleteJobChat(id, run) {
 // in another session are never reused.
 let sessionMark = null;
 function browserSession() {
-  return sessionMark ||= chrome.storage.session.get('browserSession').then(async ({browserSession: mark}) => {
+  return sessionMark ||= restored.then(() => chrome.storage.session.get('browserSession')).then(async ({browserSession: mark}) => {
     if (mark) return mark;
     const fresh = crypto.randomUUID();await chrome.storage.session.set({browserSession:fresh});return fresh;
   });
@@ -274,7 +287,7 @@ async function watchSubmission(id) {
     for(;;) {
       const run=(await runs())[id],watch=run?.submitWatch;
       if(!watch)return;
-      if(Date.now()-watch.at>SUBMIT_VERIFY_MS) {
+      if(Date.now()-watch.at>(watch.waitMs || SUBMIT_VERIFY_MS)) {
         // The submission was never confirmed (the form is still up, or the site stayed silent):
         // the job is left needing a manual step, not moved to Done, and its windows stay open.
         await saveRun(id,{submitWatch:null,autoSummary:{text:`Needs you: "${watch.clicked}" was clicked, but the application was not confirmed submitted. Check the page, fix any errors and submit, then click Confirm application ended.`,needsYou:true}});
@@ -287,12 +300,38 @@ async function watchSubmission(id) {
       // the page it was on must have been left, over several checks in a row: a next step that
       // was still loading, or one asking a single question, keeps the application open instead.
       if(state.confirmed)return await onSubmitSucceeded(id,watch,state);
+      // The site asks for a code it emailed before it takes the application (Greenhouse's
+      // "security code"): once per submit, read it from Gmail, type it and submit again.
+      if(!watch.code && !state.formGone) {
+        const blocked=await pageBlocker(run);
+        if(blocked?.kind==='verification-code') {await codeAfterSubmit(id,run,watch);gone=0;continue;}
+      }
       const left=!watch.url || !state.urls.includes(watch.url);
       gone=state.formGone && left?gone+1:0;
       if(gone>=SUBMIT_GONE_CHECKS)return await onSubmitSucceeded(id,watch,state);
       await new Promise(resolve=>setTimeout(resolve,SUBMIT_CHECK_MS));
     }
   } finally {watchingSubmit.delete(id);}
+}
+// The code asked for after Submit. Typed from Gmail when the profile allows it, and Submit
+// clicked again unless the page went on by itself; otherwise the job waits for you to type it,
+// and the watch goes on long enough that a code you enter and submit is still confirmed.
+const SUBMIT_CODE_WAIT_MS = 10 * 60000;
+async function codeAfterSubmit(id,run,watch) {
+  const say=message=>chrome.runtime.sendMessage({event:'fill-progress',id,message}).catch(()=>{});
+  await saveRun(id,{submitWatch:{...watch,code:'asked'}});
+  const typed=await fillEmailedCode(id,run,{since:watch.at-60000});
+  if(!typed.filled) {
+    await saveRun(id,{submitWatch:{...watch,code:'yours',at:Date.now(),waitMs:SUBMIT_CODE_WAIT_MS},
+      autoSummary:{text:'Needs you: the site emailed a security code. Enter it on the page and submit; the job moves to Done once the site confirms it.',needsYou:true}});
+    return;
+  }
+  await new Promise(resolve=>setTimeout(resolve,2500));
+  await waitComplete(run.jobTabId).catch(()=>{});
+  const state=await submitStateOf(run.jobTabId,watch.before);
+  const again=state && !state.confirmed && !state.formGone ? await page(run.jobTabId,'clickSubmit',[],typed.frameId || 0).catch(()=>null) : null;
+  await saveRun(id,{submitWatch:{...watch,code:'entered',at:Date.now(),before:[...new Set([...(watch.before || []),...(again?.before || []).map(String)])]}});
+  if(again)say(`Entered the emailed code and clicked "${again.clicked}" again. Confirming the application went through.`);
 }
 // The submission is confirmed: move the job to Done and close its windows.
 async function onSubmitSucceeded(id,watch,state) {
@@ -916,66 +955,103 @@ async function pageBlocker(run) {
   }catch(_){return page(run.jobTabId,'blocker').catch(()=>null);}
 }
 // ---------- The emailed code ----------
-// Some sites post a code to your inbox mid-application and wait for it. The browser this job
-// runs in is already signed in to Gmail, so the code is read there: a background tab is opened
-// on a search narrow enough to see only the last few minutes of mail, the newest message is
-// read, and its code is typed into the page. Nothing is stored, nothing else in the mailbox is
-// read, and the tab is closed again. Off unless the profile turns it on (emailCodes).
-const CODE_WORDS = /(?:verification|security|confirmation|one[- ]?time|access|login|sign[- ]?in)\s*(?:code|pin)|code\s*(?:is|:)|\bOTP\b|your code/i;
-// Runs inside the Gmail tab. Returns the newest message's code with who sent it, or why not.
-function readMailCode() {
+// Some sites email a code and wait for it to be typed back: during the application, or, as
+// Greenhouse does, after Submit ("Security code for your application to ..."). The browser this
+// job runs in is already signed in to Gmail, so the code is read there: a background tab searches
+// only mail that arrived since the code was asked for, keeps checking while the email is on its
+// way, takes the code email naming this job's company (or else the newest), opens it if its
+// preview does not show the code, and types the code into the page. Nothing is stored, and the
+// tab is closed again. Off unless the profile turns it on (emailCodes).
+const CODE_MAIL_WAIT_MS = 90000, CODE_MAIL_POLL_MS = 5000;
+// Runs inside the Gmail tab: the search results, newest first, or {} while Gmail is still drawing.
+function listMail() {
   const text = node => (node?.innerText || '').replace(/\s+/g, ' ').trim();
-  // The message list Gmail's search produced, newest first.
-  const rows = [...document.querySelectorAll('tr.zA')];
-  if (!rows.length) return {reason: document.body?.innerText?.includes('No messages matched') ? 'no message yet' : 'the inbox could not be read'};
-  const row = rows[0];
-  const sender = row.querySelector('.yW span[email]')?.getAttribute('email') || text(row.querySelector('.yW')) || '';
-  const subject = text(row.querySelector('.y6'));
-  const preview = text(row.querySelector('.y2'));
-  const body = `${subject} ${preview}`;
-  if (!CODE_WORDS.test(body)) return {reason: 'the newest message does not look like a code', sender};
-  // The code itself: 4-8 characters, beside the words that introduce it.
-  const near = body.match(/(?:code|pin|otp)\D{0,20}([0-9]{4,8}|[0-9A-Z]{6,8})\b/i) || body.match(/\b([0-9]{4,8})\b/);
-  const code = near && near[1];
-  return code ? {code: code.toUpperCase(), sender, subject: subject.slice(0, 120)} : {reason: 'no code in the newest message', sender};
+  const rows = [...document.querySelectorAll('tr.zA')].filter(row => row.offsetParent);
+  if (!rows.length) return /No messages matched|didn.t match any/i.test(document.body?.innerText || '') ? {rows: []} : {};
+  return {rows: rows.slice(0, 10).map((row, index) => ({index,
+    sender: row.querySelector('.yW span[email]')?.getAttribute('email') || text(row.querySelector('.yW')),
+    subject: text(row.querySelector('.y6')) || text(row.querySelector('.bog')),
+    preview: text(row.querySelector('.y2'))}))};
 }
-// What Gmail is asked for: the last few minutes, and only mail that says it carries a code.
-const mailSearch = () => '#search/' + encodeURIComponent('newer_than:1h (code OR verification OR "one-time" OR OTP)') + '/p1';
-async function codeFromMail(id, run) {
-  let tab;
+// Runs inside the Gmail tab: opens one result and returns its text.
+async function openMail(index) {
+  const row = [...document.querySelectorAll('tr.zA')].filter(item => item.offsetParent)[index];
+  if (!row) return {};
+  row.click();
+  for (let tries = 0; tries < 25; tries++) {
+    const bodies = [...document.querySelectorAll('.a3s')].filter(body => body.offsetParent);
+    if (bodies.length) return {text: bodies.map(body => body.innerText || '').join('\n')};
+    await new Promise(resolve => setTimeout(resolve, 300));
+  }
+  return {};
+}
+// What Gmail is asked for: mail since the code was asked for, that says it carries a code.
+const mailSearch = since => '#search/' + encodeURIComponent(`after:${Math.floor(since / 1000)} (code OR verification OR passcode OR "one-time" OR OTP)`);
+async function inMail(tabId, func, args = []) {
+  const results = await chrome.scripting.executeScript({target: {tabId}, func, args}).catch(() => null);
+  return results?.[0]?.result || {};
+}
+async function codeFromMail(run, {since, company = '', waitMs = CODE_MAIL_WAIT_MS}) {
+  let tab, last = 'no code email has arrived';
+  const deadline = Date.now() + waitMs;
   try {
-    tab = await chrome.tabs.create({url: 'https://mail.google.com/mail/u/0/' + mailSearch(), windowId: run.jobTabId ? (await chrome.tabs.get(run.jobTabId)).windowId : undefined, active: false});
-    await waitComplete(tab.id);
-    // Gmail draws its list after the page loads.
-    for (let tries = 0; tries < 12; tries++) {
-      const results = await chrome.scripting.executeScript({target: {tabId: tab.id}, func: readMailCode}).catch(() => null);
-      const found = results?.[0]?.result;
-      if (found?.code) return found;
-      if (found?.reason && found.reason !== 'the inbox could not be read' && tries > 2) return found;
-      await new Promise(resolve => setTimeout(resolve, 500));
+    tab = await chrome.tabs.create({url: 'https://mail.google.com/mail/u/0/' + mailSearch(since), windowId: run.jobTabId ? (await chrome.tabs.get(run.jobTabId)).windowId : undefined, active: false});
+    for (let round = 0; ; round++) {
+      if (round) await chrome.tabs.reload(tab.id).catch(() => {});
+      await waitComplete(tab.id).catch(() => {});
+      // Gmail draws its list after the page loads.
+      let rows = null;
+      for (let tries = 0; tries < 16 && !rows; tries++) {
+        rows = (await inMail(tab.id, listMail)).rows || null;
+        if (!rows) await new Promise(resolve => setTimeout(resolve, 500));
+      }
+      if (!rows) last = 'Gmail could not be read in this browser (is it signed in to Gmail?)';
+      else {
+        const pick = pickCodeMail(rows, company);
+        if (pick) {
+          const code = pick.code || mailCode((await inMail(tab.id, openMail, [pick.index])).text);
+          if (code) return {code, sender: pick.sender};
+          last = 'the code email holds no code that could be read';
+        }
+      }
+      if (Date.now() + CODE_MAIL_POLL_MS > deadline) return {reason: last};
+      await new Promise(resolve => setTimeout(resolve, CODE_MAIL_POLL_MS));
     }
-    return {reason: 'no code arrived in the last few minutes'};
   } catch (error) {
     return {reason: `the mailbox could not be opened (${error.message})`};
   } finally {
     if (tab) await chrome.tabs.remove(tab.id).catch(() => {});
   }
 }
-// The job is waiting for a code the site emailed: read it and type it in. Returns true when the
-// page took it, so auto-fill carries on; false leaves the job waiting for you, as before.
-async function fillEmailedCode(id, run) {
+// Types the code into whichever frame of the job page asks for it (Greenhouse forms are often
+// embedded in a company's own careers page). Returns {filled, frameId, message}.
+async function fillCodeInPage(tabId, code) {
+  await chrome.scripting.executeScript({target: {tabId, allFrames: true}, files: ['page-tools.js']}).catch(() => {});
+  const results = await chrome.scripting.executeScript({target: {tabId, allFrames: true}, args: [code],
+    func: value => {try {return globalThis.ResumeApplyPage.fillCode(value);} catch (error) {return {filled: false, message: error.message};}}}).catch(() => []);
+  const filled = results.find(item => item.result?.filled);
+  if (filled) return {filled: true, frameId: filled.frameId};
+  const asked = results.find(item => item.result && item.result.message !== 'This page is not asking for a code now.');
+  return {filled: false, message: asked?.result?.message || 'This page is not asking for a code now.'};
+}
+// The job is waiting for a code the site emailed: read it and type it in. Returns {filled,
+// frameId}; not filled leaves the job waiting for you, as before. `since` is when the code was
+// asked for: only mail from then on is searched.
+async function fillEmailedCode(id, run, {since = Date.now() - 10 * 60000} = {}) {
   const job = await request(jobPath(id)).catch(() => null);
-  if (!job?.emailCodes) return false;
-  const found = await codeFromMail(id, run);
+  if (!job?.emailCodes) return {filled: false};
+  const say = message => chrome.runtime.sendMessage({event: 'fill-progress', id, message}).catch(() => {});
+  say('The site emailed a code. Looking for it in Gmail.');
+  const found = await codeFromMail(run, {since, company: job.company || job.resume?.company || ''});
   if (!found.code) {
-    chrome.runtime.sendMessage({event: 'fill-progress', id, message: `No emailed code to use yet: ${found.reason}. Enter it yourself, and auto-fill carries on.`}).catch(() => {});
-    return false;
+    say(`No emailed code to use: ${found.reason}. Enter it yourself, and auto-fill carries on.`);
+    return {filled: false};
   }
-  const filled = await page(run.jobTabId, 'fillCode', [found.code]).catch(error => ({filled: false, message: error.message}));
+  const typed = await fillCodeInPage(run.jobTabId, found.code);
   // The code itself is never kept or reported: only who sent it.
   const from = found.sender ? ` from ${found.sender}` : '';
-  chrome.runtime.sendMessage({event: 'fill-progress', id, message: filled.filled ? `Entered the code${from}.` : `The emailed code${from} could not be entered: ${filled.message}`}).catch(() => {});
-  return !!filled.filled;
+  say(typed.filled ? `Entered the code${from}.` : `The emailed code${from} could not be entered: ${typed.message}`);
+  return typed;
 }
 // ---------- A site that wants an account ----------
 // Applying as a guest comes first: it leaves no account behind. Where a site insists, an account
@@ -1059,7 +1135,7 @@ async function autoFillPage(id) {
     if(blocked) {
       // A code the site emailed can be read in this browser's own Gmail and typed in, so the
       // job carries on instead of waiting for you (see fillEmailedCode).
-      if(blocked.kind==='verification-code' && await fillEmailedCode(id,run)) {
+      if(blocked.kind==='verification-code' && (await fillEmailedCode(id,run)).filled) {
         await page(run.jobTabId,'settled').catch(()=>{});
         return autoFillPage(id);
       }
@@ -1216,7 +1292,7 @@ async function advanceOrFinish(id) {
   if(blocked) {
     // The same as on the way in: a code this browser's Gmail holds is typed in, and the page
     // is read again, rather than handing the job back to you for it.
-    if(blocked.kind==='verification-code' && await fillEmailedCode(id,run)) {
+    if(blocked.kind==='verification-code' && (await fillEmailedCode(id,run)).filled) {
       await page(run.jobTabId,'settled').catch(()=>{});
       return autoFillPage(id);
     }
@@ -1484,23 +1560,24 @@ function mediumBounds(area) {
   const height = Math.max(480, Math.min(area.height, Math.max(600, Math.round(area.height * 0.8))));
   return {left:area.left + Math.max(0, Math.round((area.width - width - PANEL_WIDTH) / 2)), top:area.top + Math.max(0, Math.round((area.height - height) / 2)), width, height};
 }
-// Each job gets a window of its own, holding the job page and that job's ChatGPT.
-// In automatic mode it is made minimized, so nothing flashes onto the screen you are working
-// on. Its split view waits until the window is shown (arrangeJob): a minimized window cannot
-// hold one, and Chrome would make it by moving the pair into the window in front of you.
-// Otherwise it is made medium-sized on the app's screen.
-async function openJobWindow(url, id, {focus = true, minimized = false} = {}) {
-  // No `focused` here: Chrome ignores state 'minimized' when focused:false is given, and makes
-  // an ordinary window instead (checked on Chrome for Windows).
-  let win = minimized ? await chrome.windows.create({url, type:'normal', state:'minimized'}).catch(() => null) : null;
-  if (!win) {
-    const bounds = mediumBounds(await jobWindowArea().catch(() => null));
-    const focused = focus && !minimized;
-    win = await chrome.windows.create(bounds ? {url, type:'normal', focused, ...bounds} : {url, type:'normal', focused})
-      .catch(() => chrome.windows.create({url, type:'normal', focused}));
-  }
+// Each job gets a window of its own, holding the job page and that job's ChatGPT, made
+// medium-sized on the app's screen. Never minimized (see openTabs): in automatic mode it opens
+// behind the window you are using, without the focus, so it does not take over your screen.
+async function openJobWindow(url, id, {focus = true} = {}) {
+  const bounds = mediumBounds(await jobWindowArea().catch(() => null));
+  const win = await chrome.windows.create(bounds ? {url, type:'normal', focused:focus, ...bounds} : {url, type:'normal', focused:focus})
+    .catch(() => chrome.windows.create({url, type:'normal', focused:focus}));
   await saveRun(id,{windowId:win.id, windowSlot:null});
   return win.tabs[0];
+}
+// A job window minimized before windows stopped being minimized is brought back, medium-sized,
+// so its pages are drawn and run at full speed again.
+async function unminimize(windowId) {
+  const win = await chrome.windows.get(windowId).catch(() => null);
+  if (!win || win.state !== 'minimized') return;
+  const bounds = mediumBounds(await jobWindowArea().catch(() => null));
+  await chrome.windows.update(windowId,{state:'normal', focused:false}).catch(() => {});
+  if (bounds) await chrome.windows.update(windowId,bounds).catch(() => {});
 }
 // The job page beside its ChatGPT: split where the window is on screen, only grouped while it
 // is minimized (the split is made when it is shown, see presentJobWindow).
@@ -1518,20 +1595,13 @@ function arrangeJob(jobTabId, chatTabId) {
   arranging.set(jobTabId, attempt);
   return attempt;
 }
-// Showing one job: every other job's window and Resume Apply window is minimized, and this
-// one comes back medium-sized on the app's screen, never filling it. A split view that waited
+// Showing one job: it comes in front of the others, medium-sized on the app's screen, never
+// filling it. The other jobs' windows are left as they are, behind it, not minimized: they may
+// be working, and a minimized window stops ChatGPT drawing its reply. A split view that waited
 // for the window to be shown is made now.
 async function presentJobWindow(id) {
   const run = await ensureRun(id);
   let tab;try {tab = await chrome.tabs.get(run.jobTabId);} catch (_) {throw new Error("This job's window was closed. Click Reopen.");}
-  for (const [otherId, other] of Object.entries(await runs())) {
-    if (otherId === id) continue;
-    for (const windowId of [other.panelWindowId, other.windowId]) {
-      if (!windowId || windowId === tab.windowId || windowId === run.panelWindowId) continue;
-      const win = await chrome.windows.get(windowId).catch(() => null);
-      if (win && win.state !== 'minimized') await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
-    }
-  }
   const win = await chrome.windows.get(tab.windowId);
   if (win.state !== 'normal') {
     await chrome.windows.update(tab.windowId,{state:'normal'}).catch(() => {});
@@ -1696,7 +1766,11 @@ async function openTabs(id, {checkReady = true, show = false} = {}) {
   // Automatic mode opens the window minimized from the start; otherwise it opens medium-sized.
   const automatic = !!job.automatic && !show;
   const created = !jobTab;
-  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:show || !automatic, minimized:automatic});
+  // Never minimized, automatic mode included: ChatGPT does not draw its reply in a minimized
+  // window and Chrome slows a minimized page down, which left jobs waiting. An automatic job's
+  // window opens behind the one you are using instead, without taking the focus.
+  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:show || !automatic});
+  else if (automatic) await unminimize(jobTab.windowId);
   const freshChat = !chatTab;
   if (!chatTab) chatTab = await chrome.tabs.create({url:'https://chatgpt.com/',windowId:jobTab.windowId,active:false});
   // A Resume Apply tab from an earlier layout is replaced by the docked window.
@@ -1717,13 +1791,9 @@ async function openTabs(id, {checkReady = true, show = false} = {}) {
     const {tab} = await presentJobWindow(id);
     await chrome.windows.update(tab.windowId,{focused:true}).catch(() => {});
   } else if (automatic && created) {
-    // Made minimized already; this only catches a window Chrome would not make minimized. The
-    // window to check is the one the job tab is in now, not the one opened for it.
+    // The window the job tab is in now, which the split view may have changed.
     const settled = await chrome.tabs.get(jobTab.id).catch(() => null);
-    const windowId = settled?.windowId ?? jobTab.windowId;
-    const win = await chrome.windows.get(windowId).catch(() => null);
-    if (win && win.state !== 'minimized') await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
-    await saveRun(id,{windowId});
+    if (settled?.windowId != null) await saveRun(id,{windowId:settled.windowId});
   }
   if (checkReady) await requireReady(run);
   return {message:layout.layout === 'split' ? 'Job site and ChatGPT are side by side.' : layout.layoutNotice,layout:layout.layout};
@@ -1865,18 +1935,21 @@ function cleanUpJobs(ids) {
 }
 // This extension is loaded unpacked from the app's own folder, so a new build of Resume Manager
 // puts newer files on disk while Chrome keeps running the old ones until it is reloaded by hand.
-// It checks now and then, and reloads itself once nothing is being worked on - the jobs are all
-// kept in storage, and their windows stay open, so they pick up where they were.
+// It checks now and then, and reloads itself once no job is part-way through a step (a job
+// waiting for ChatGPT's answers holds no lock, but a reload then would lose them). Its jobs are
+// handed over across the reload (see restored), and their windows stay open, so they pick up
+// where they were.
 let diskChecked = 0;
 async function newerOnDisk() {
   if (Date.now() - diskChecked < 20000) return false;
   diskChecked = Date.now();
-  if (locks.size || runningCommands.size) return false;
+  if (locks.size || runningCommands.size || Object.values(await runs()).some(jobInFlight)) return false;
   try {
     const onDisk = await (await fetch(chrome.runtime.getURL('manifest.json'), {cache:'no-store'})).json();
     const running = chrome.runtime.getManifest().version;
     if (!onDisk?.version || onDisk.version === running) return false;
     console.info(`[Resume Apply] ${onDisk.version} is on disk and ${running} is running: reloading.`);
+    await chrome.storage.local.set({handover:{at:Date.now(), session:await chrome.storage.session.get(null)}});
     chrome.runtime.reload();
     return true;
   } catch (_) {return false;}

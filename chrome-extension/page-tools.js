@@ -1,6 +1,9 @@
 (() => {
-  const version=53;
-  if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version) return;
+  const version=55;
+  // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
+  // replaced, as an older version is.
+  const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
+  if (globalThis.ResumeApplyPage && globalThis.ResumeApplyPage.version===version && globalThis.ResumeApplyPage.alive?.()) return;
   // Controls you changed yourself on this page (real clicks and keys; the extension's own
   // fills are not counted). Kept across newer copies of these tools.
   const touched=globalThis.ResumeApplyTouched ||= new WeakSet();
@@ -1570,7 +1573,7 @@
   function codeBoxes() {
     if(!CODE_PAGE.test(document.body?.innerText || ''))return [];
     const hint=input=>[input.name,input.id,input.placeholder,input.getAttribute('aria-label'),input.autocomplete,input.labels?.[0]?.innerText].join(' ');
-    const named=[...document.querySelectorAll('input:not([type="hidden"])')].filter(input=>visible(input) && !input.disabled && !input.readOnly && /\bcode\b|otp|verif|one.?time/i.test(hint(input)));
+    const named=[...document.querySelectorAll('input:not([type="hidden"])')].filter(input=>visible(input) && !input.disabled && !input.readOnly && /\bcode\b|otp|verif|one.?time|security[-_ ]?(?:code|input|pin)/i.test(hint(input)));
     if(named.length)return named;
     // One box per digit, named nothing useful: short, numeric, and several in a row.
     const digits=[...document.querySelectorAll('input:not([type="hidden"])')].filter(input=>visible(input) && !input.disabled && !input.readOnly
@@ -1820,5 +1823,5 @@
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,alive,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
 })();

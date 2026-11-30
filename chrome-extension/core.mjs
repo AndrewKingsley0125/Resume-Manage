@@ -959,3 +959,56 @@ export function declinedResume(reply) {
   const quote = (said.split(/(?<=[.!?])\s+/).find(line => DECLINE.test(line)) || said).trim().slice(0, 150);
   return `the job requires ${named.slice(0, 2).join(' and ')} - ChatGPT said: "${quote}"`;
 }
+
+// ---------- Emailed security codes ----------
+// A site that emails a code (Greenhouse sends one after Submit: "Security code for your
+// application to Acme" - "Copy and paste this code into the security code field on your
+// application: X7kQ2mPa") waits for it to be typed back. These read Gmail's search results.
+const CODE_MAIL = /(?:verification|security|confirmation|one[- ]?time|access|login|sign[- ]?in|authentication)\s*(?:code|pin|passcode)|\bpasscode\b|\bOTP\b|\byour code\b|\bcode (?:is|:)/i;
+export function looksLikeCodeMail(text) {return CODE_MAIL.test(String(text || ''));}
+// Whether a word right after "code:" is the code and not the next word of a sentence. A code has
+// a digit, or is a random mix of cases; a capitalised or lower-case word is prose ("Please").
+function codeLike(token) {
+  if (!/^[A-Za-z0-9]{4,10}$/.test(token)) return false;
+  if (/\d/.test(token)) return true;
+  if (/^[A-Z][a-z]*$/.test(token) || /^[a-z]+$/.test(token)) return false;
+  return token.length >= 6;
+}
+// The code an email carries, with its own upper and lower case (Greenhouse's are case-sensitive),
+// or ''. Only a code the email introduces counts: "code is 482913", "code: 4821", "...the security
+// code field on your application: X7kQ2mPa", or else a run of 6-8 digits standing alone.
+export function mailCode(text) {
+  const said = String(text || '').replace(/\s+/g, ' ');
+  const introduced = [
+    /\b(?:code|pin|passcode|otp)\s*(?:is|:|-|=)\s*([A-Za-z0-9]{4,10})\b/gi,
+    /\b(?:code|pin|passcode|otp)\b[^.:!?]{0,80}:\s*([A-Za-z0-9]{4,10})\b/gi,
+  ];
+  for (const pattern of introduced) {
+    for (const match of said.matchAll(pattern)) if (codeLike(match[1])) return match[1];
+  }
+  const digits = said.match(/(?<![\w$.,/-])(\d{6,8})(?![\w%.,/-])/);
+  return digits ? digits[1] : '';
+}
+const companyWords = name => String(name || '').toLowerCase()
+  .replace(/\b(?:inc|llc|ltd|corp|corporation|co|company|plc|gmbh|the)\b\.?/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+// Which of Gmail's results (newest first: {index, sender, subject, preview}) holds this job's code:
+// a code email that names the job's company, or else the newest code email. The search only
+// covers mail since the code was asked for. Returns {index, sender, code} - code '' when the
+// preview does not show it and the email must be opened - or null.
+export function pickCodeMail(rows, company = '') {
+  const mails = (rows || []).filter(row => row && looksLikeCodeMail(`${row.subject || ''} ${row.preview || ''}`));
+  if (!mails.length) return null;
+  const name = companyWords(company);
+  const named = name && mails.find(row => ` ${companyWords(`${row.subject} ${row.preview} ${row.sender}`)} `.includes(` ${name} `));
+  const row = named || mails[0];
+  return {index: row.index, sender: row.sender || '', code: mailCode(`${row.subject || ''} ${row.preview || ''}`)};
+}
+
+// Whether a job is part-way through a step that a reload of the extension would cut off: waiting
+// for ChatGPT's reply, auto-filling, running Full auto, choosing from a site's search results, or
+// confirming a submission. A job stopped for you (a CAPTCHA, a sign-in) is not: it may wait for
+// hours, and it picks up again from what is saved.
+export function jobInFlight(run = {}) {
+  return !!(run && (run.responseMonitor?.status === 'waiting' || (run.autopilot?.active && !run.autopilot.waiting)
+    || run.fullAuto?.active || run.submitWatch || run.pickFields?.length));
+}

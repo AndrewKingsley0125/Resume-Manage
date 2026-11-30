@@ -691,3 +691,42 @@ test('a resume that is the prompt\'s own example JSON is not taken as the reply'
   // ChatGPT sometimes wraps its refusal in stray <escape> markers.
   assert.equal(refusedJob('<escape>{"error": "The position requires security clearance."}<escape>'), 'The position requires security clearance.');
 });
+
+test('an emailed security code is read with its own case, only where the email introduces it', async () => {
+  const {mailCode, looksLikeCodeMail, pickCodeMail} = await import('../chrome-extension/core.mjs');
+  // Greenhouse: the subject carries no code, the body introduces it after a colon.
+  assert.equal(mailCode('Security code for your application to Acme'), '');
+  assert.equal(mailCode('Hi Jane, Copy and paste this code into the security code field on your application: X7kQ2mPa After you enter the code, resubmit your application.'), 'X7kQ2mPa');
+  assert.equal(mailCode('Code: QwErTyUi'), 'QwErTyUi');
+  assert.equal(mailCode('Your verification code is 482913.'), '482913');
+  assert.equal(mailCode('Your Workday code: 1234'), '1234');
+  assert.equal(mailCode('Use 123456 to sign in'), '123456');
+  // Prose after "code:", years and words are never taken for a code.
+  assert.equal(mailCode('Your code: Please use it within 10 minutes'), '');
+  assert.equal(mailCode('Your application code was received in 2026'), '');
+  assert.ok(looksLikeCodeMail('Security code for your application to Acme'));
+  assert.ok(!looksLikeCodeMail('Thank you for applying to Acme'));
+  // The code email naming this job's company wins over a newer one for another job.
+  const rows = [
+    {index: 0, sender: 'no-reply@us.greenhouse-mail.io', subject: 'Security code for your application to Globex', preview: 'Copy and paste this code into the security code field on your application: aaBB11cc'},
+    {index: 1, sender: 'news@example.com', subject: 'Weekly digest', preview: 'Nothing here'},
+    {index: 2, sender: 'no-reply@us.greenhouse-mail.io', subject: 'Security code for your application to Acme', preview: 'Hi Jane, Copy and paste this code'},
+  ];
+  assert.deepEqual(pickCodeMail(rows, 'Acme, Inc.'), {index: 2, sender: 'no-reply@us.greenhouse-mail.io', code: ''});
+  assert.equal(pickCodeMail(rows, '').code, 'aaBB11cc');
+  assert.equal(pickCodeMail([rows[1]], 'Acme'), null);
+});
+
+test('the extension reloads itself for a new build only when no job is part-way through a step', async () => {
+  const {jobInFlight} = await import('../chrome-extension/core.mjs');
+  // Waiting for ChatGPT's answers holds no lock, but a reload then lost them (Basis, Lever).
+  assert.ok(jobInFlight({responseMonitor: {kind: 'answers', status: 'waiting'}}));
+  assert.ok(jobInFlight({autopilot: {active: true, waiting: null}}));
+  assert.ok(jobInFlight({fullAuto: {active: true}}));
+  assert.ok(jobInFlight({submitWatch: {at: 1}}));
+  assert.ok(jobInFlight({pickFields: [{id: 'q1'}]}));
+  // Idle, or stopped for you (a CAPTCHA can wait for hours): a reload is safe.
+  assert.ok(!jobInFlight({}));
+  assert.ok(!jobInFlight({responseMonitor: {status: 'ready'}, autopilot: null, fullAuto: null, submitWatch: null, pickFields: null}));
+  assert.ok(!jobInFlight({autopilot: {active: true, waiting: 'captcha'}}));
+});
