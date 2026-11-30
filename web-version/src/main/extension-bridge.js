@@ -3,6 +3,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { MAX_EXTENSIONS, parseJobLinks } = require('../shared/profile-workflow');
+const Resume = require('../shared/resume');
+const { insertJd, isJdDriven } = require('./prompt');
 const { normalize: applicationDetails } = require('../shared/application-profile');
 const PORT = 17373;
 const originPattern = /^chrome-extension:\/\/[a-p]{32}$/;
@@ -197,15 +199,24 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (!client) throw fail('Extension is not linked. Pair with the app again.', 401);
     client.lastSeen = now();return client;
   }
-  function questionProfile(profile) {
-    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','workHistory','education','certifications','customAnswers'].map(key => [key,profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
+  // A JD-driven profile holds employment periods only: ChatGPT chose the employers for this job,
+  // so application questions about work history are answered from this job's own resume.
+  function workHistoryFor(profile, job) {
+    if (!isJdDriven(profile)) return profile.workHistory || '';
+    if (!job || !job.resume) return profile.jdWorkHistory || '';
+    try {
+      return Resume.experience(profile, job.resume).map(role => ({company:role.company, role:role.title, period:role.period, location:role.location, workType:role.workType, workArrangement:role.workArrangement}));
+    } catch (_) {return profile.jdWorkHistory || '';}
+  }
+  function questionProfile(profile, job) {
+    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','workHistory','education','certifications','customAnswers'].map(key => [key,key === 'workHistory' ? workHistoryFor(profile, job) : profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
   }
   function detail(job) {
     const profile = profileFor(job);
     let prompt = '';
     if (job.jd) {
       const base = buildPrompt(profile);
-      prompt = base.includes('[PASTE THE JOB DESCRIPTION HERE]') ? base.replace('[PASTE THE JOB DESCRIPTION HERE]', () => job.jd) : base + '\n\nJOB DESCRIPTION:\n' + job.jd;
+      prompt = insertJd(base, job.jd);
       // Read last, so it holds over any research step: a company the JD does not name stays
       // blank, and Resume Manager asks for it when the resume is reviewed.
       prompt += '\n\nHIRING COMPANY RULE: Set the top-level "company" to the hiring company only when the job description above names it explicitly. If it does not, or the name is ambiguous, return exactly "company": "". Do not guess it, and do not take it from research, the job link, a recruiting agency, a job board, or the candidate\'s employers.';
@@ -215,7 +226,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // switches are therefore forced while it is on, whatever the profile has saved, so turning
     // it off brings the saved settings back.
     const hands = autoPilot(profile) > 0;
-    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), resume:job.resume || null,
+    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile, job), resume:job.resume || null,
       // Automatic mode opens a job's window minimized; otherwise it opens medium-sized.
       automatic:hands,
       fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,

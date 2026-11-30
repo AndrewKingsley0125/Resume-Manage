@@ -707,16 +707,35 @@
             </div>
           </div>
 
+          <fieldset class="form-section mb-3 mt-[18px] border-t border-line pt-3.5">
+            <div class="form-section-header mb-2.5 flex items-center justify-between gap-3"><h3 class="m-0 text-sm font-semibold tracking-[0.2px]">Resume prompt</h3></div>
+            <div class="profile-mode-options flex flex-wrap gap-3">
+              <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line px-3 py-2.5 has-[:checked]:border-accent has-[:checked]:bg-accent-ring"><input class="accent-accent" type="radio" name="profile-resume-prompt-mode" id="resume-prompt-profile" value="profile" checked /> Standard (your employers)</label>
+              <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line px-3 py-2.5 has-[:checked]:border-accent has-[:checked]:bg-accent-ring"><input class="accent-accent" type="radio" name="profile-resume-prompt-mode" id="resume-prompt-jd-driven" value="jd-driven" /> JD-driven (ChatGPT selects employers)</label>
+              <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line px-3 py-2.5 has-[:checked]:border-accent has-[:checked]:bg-accent-ring"><input class="accent-accent" type="radio" name="profile-resume-prompt-mode" id="resume-prompt-custom" value="custom" /> Custom prompt</label>
+            </div>
+            <p class="muted small mb-0 mt-3">Standard builds the built-in prompt around the employers in Work History. JD-driven uses the built-in research prompt: you give three employment periods, and ChatGPT researches the job, selects three real employers that fit it, and writes the resume around their products (Work History below switches to employment periods). Custom uses your own prompt as written. All three are used by Manual and Auto mode alike.</p>
+            <div id="custom-resume-prompt-field" class="hidden">
+              <label class="field full mb-2 mt-4 flex flex-col gap-3">
+                <span class="field-label m-0 block">Custom resume prompt</span>
+                <p id="custom-resume-prompt-help" class="muted small m-0">Used exactly as written. Optional placeholders: {{CANDIDATE_PROFILE}} is replaced with this profile's candidate info; [PASTE THE JOB DESCRIPTION HERE] marks where Auto mode inserts the JD (otherwise it is appended at the end).</p>
+                <textarea id="custom-resume-prompt" class="field-input min-h-[150px] resize-y rounded-lg bg-elev p-4 leading-normal" rows="10" aria-describedby="custom-resume-prompt-help" spellcheck="false"></textarea>
+              </label>
+            </div>
+          </fieldset>
+
           <div class="form-section mb-3 mt-[18px] border-t border-line pt-3.5">
             <div class="form-section-header mb-2.5 flex items-center justify-between gap-3">
               <h3 class="m-0 text-sm font-semibold tracking-[0.2px]">Work History</h3>
             </div>
+            <!-- JD-driven prompt: the profile gives three employment periods; ChatGPT selects the employers. -->
+            <p id="work-history-jd-note" class="muted small mb-4 mt-1 hidden">JD-driven prompt: enter three employment periods, most recent first, each with its work type and work model (both optional). ChatGPT researches and selects the employer for each period from the job description, and the resume shows the employer names, job titles and company locations from its resume JSON. These periods are saved separately from your Standard work history, which stays as it is.</p>
             <label class="toggle-switch employer-names-toggle mt-1">
               <input type="checkbox" id="use-json-employer-names" />
               <span class="toggle-track"></span>
               <span class="toggle-label">Use employer names from the resume JSON</span>
             </label>
-            <p class="muted small mb-4 mt-1.5">Off: the resume shows the company names entered below. On: it shows the names ChatGPT wrote in the resume JSON (dates and locations still come from below).</p>
+            <p id="employer-names-help" class="muted small mb-4 mt-1.5">Off: the resume shows the company names entered below. On: it shows the names ChatGPT wrote in the resume JSON (dates and locations still come from below).</p>
             <label class="field full mb-4 block">
               <span class="field-label mb-1.5 block">Target level / prompt guidance</span>
               <input
@@ -728,14 +747,22 @@
                 autocomplete="off"
               />
             </label>
-            <div id="work-history-list" class="entry-list mb-2.5 flex flex-col gap-2.5"></div>
-            <button
-              type="button"
-              id="add-work"
-              class="btn btn-ghost btn-sm add-entry-btn gap-1"
-            >
-              + Add work history
-            </button>
+            <!-- Standard prompt: the employers. JD-driven prompt: three employment periods, saved
+                 separately, so switching prompts leaves both lists as they are. -->
+            <div id="standard-work-history">
+              <div id="work-history-list" class="entry-list mb-2.5 flex flex-col gap-2.5"></div>
+              <button
+                type="button"
+                id="add-work"
+                class="btn btn-ghost btn-sm add-entry-btn gap-1"
+              >
+                + Add work history
+              </button>
+            </div>
+            <div id="jd-periods" class="hidden">
+              <div id="jd-periods-list" class="entry-list mb-2.5 flex flex-col gap-2.5"></div>
+            </div>
+            <p id="work-history-error" class="mb-0 mt-2.5 hidden text-[13px] text-danger" role="alert"></p>
           </div>
 
           <div class="form-section mb-3 mt-[18px] border-t border-line pt-3.5">
@@ -765,22 +792,6 @@
               + Add certification
             </button>
           </div>
-
-          <fieldset class="form-section mb-3 mt-[18px] border-t border-line pt-3.5">
-            <div class="form-section-header mb-2.5 flex items-center justify-between gap-3"><h3 class="m-0 text-sm font-semibold tracking-[0.2px]">Resume prompt</h3></div>
-            <div class="profile-mode-options flex flex-wrap gap-3">
-              <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line px-3 py-2.5 has-[:checked]:border-accent has-[:checked]:bg-accent-ring"><input class="accent-accent" type="radio" name="profile-resume-prompt-mode" id="resume-prompt-profile" value="profile" checked /> Generated from profile</label>
-              <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line px-3 py-2.5 has-[:checked]:border-accent has-[:checked]:bg-accent-ring"><input class="accent-accent" type="radio" name="profile-resume-prompt-mode" id="resume-prompt-custom" value="custom" /> Custom prompt</label>
-            </div>
-            <p class="muted small mb-0 mt-3">Generated builds the prompt from the built-in template and the profile above. Custom uses your own prompt as written.</p>
-            <div id="custom-resume-prompt-field" class="hidden">
-              <label class="field full mb-2 mt-4 flex flex-col gap-3">
-                <span class="field-label m-0 block">Custom resume prompt</span>
-                <p id="custom-resume-prompt-help" class="muted small m-0">Used exactly as written. Optional placeholders: {{CANDIDATE_PROFILE}} is replaced with this profile's candidate info; [PASTE THE JOB DESCRIPTION HERE] marks where Auto mode inserts the JD (otherwise it is appended at the end).</p>
-                <textarea id="custom-resume-prompt" class="field-input min-h-[150px] resize-y rounded-lg bg-elev p-4 leading-normal" rows="10" aria-describedby="custom-resume-prompt-help" spellcheck="false"></textarea>
-              </label>
-            </div>
-          </fieldset>
 
           <div class="form-section mb-3 mt-[18px] border-t border-line pt-3.5">
             <div class="form-section-header mb-2.5 flex items-center justify-between gap-3"><h3 class="m-0 text-sm font-semibold tracking-[0.2px]">Application details</h3></div>

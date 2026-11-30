@@ -269,12 +269,14 @@
     ].filter(([, v]) => v != null && String(v).trim() !== '');
     out.push(detailGridSection('Settings', settings));
 
-    const wh = Array.isArray(p.workHistory) ? p.workHistory : [];
+    // A JD-driven profile lists its employment periods: ChatGPT selects the employers per job.
+    const jdDriven = window.App.Resume.isJdDriven(p);
+    const wh = window.App.Resume.workOf(p);
     if (wh.length) {
       const items = wh
-        .map((it) => {
+        .map((it, i) => {
           if (!it || typeof it !== 'object') return '';
-          const titleParts = [it.title, it.company].filter(Boolean).map(escHtml);
+          const titleParts = jdDriven ? [`Employment period ${i + 1}`] : [it.title, it.company].filter(Boolean).map(escHtml);
           const heading = titleParts.length
             ? titleParts.join(' \u00B7 ')
             : '<span class="detail-empty">(empty entry)</span>';
@@ -291,7 +293,7 @@
         .filter(Boolean)
         .join('');
       if (items) {
-        out.push(`<section class="detail-section"><h3>Work History</h3><ul class="detail-list">${items}</ul></section>`);
+        out.push(`<section class="detail-section"><h3>${jdDriven ? 'Employment Periods (JD-driven prompt)' : 'Work History'}</h3><ul class="detail-list">${items}</ul></section>`);
       }
     }
 
@@ -952,7 +954,9 @@
     ta.dispatchEvent(new Event('input', { bubbles: true }));
     showToast(profile.resumePromptMode === 'custom' && (profile.customResumePrompt || '').trim()
       ? 'Resume prompt created from your custom prompt'
-      : 'Resume prompt created using the latest default rules and profile');
+      : profile.resumePromptMode === 'jd-driven'
+        ? 'JD-driven resume prompt created: ChatGPT will select the employers for your three employment periods'
+        : 'Resume prompt created using the latest default rules and profile');
   }
 
   function renderHtml() {

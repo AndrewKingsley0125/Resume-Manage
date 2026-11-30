@@ -72,7 +72,7 @@
    * @property {string} title
    * @property {string} saveFolder
    * @property {string} templateId
-   * @property {'profile'|'custom'} resumePromptMode
+   * @property {'profile'|'jd-driven'|'custom'} resumePromptMode
    * @property {string} customResumePrompt
    * @property {Array<{company:string,role:string,title:string,period:string,location:string,bulletsCount:(number|null)}>} workHistory
    * @property {Array<{institution:string,degree:string,period:string}>} education
@@ -271,7 +271,7 @@
       // default) is no limit.
       autoWaitLimit: Math.min(50, Math.max(0, Math.trunc(Number(p.autoWaitLimit) || 0))),
       // Resume prompt source: built from the profile, or the profile's own custom prompt.
-      resumePromptMode: p.resumePromptMode === 'custom' ? 'custom' : 'profile',
+      resumePromptMode: ['custom', 'jd-driven'].includes(p.resumePromptMode) ? p.resumePromptMode : 'profile',
       customResumePrompt: typeof p.customResumePrompt === 'string' ? p.customResumePrompt : '',
       saveFolder: typeof p.saveFolder === 'string' ? p.saveFolder : '',
       // Profiles saved with a since-removed template fall back to Classic.
@@ -294,6 +294,13 @@
             bulletsCount: normalizeCount(w && w.bulletsCount),
           }))
         : [],
+      // The JD-driven prompt's three employment periods (period, work type, work model), kept
+      // apart from workHistory so switching prompts never changes either list.
+      jdWorkHistory: (Array.isArray(p.jdWorkHistory) ? p.jdWorkHistory : []).slice(0, 3).map((w) => ({
+        period: (w && w.period) || '',
+        workType: (w && w.workType) || '',
+        workArrangement: (w && w.workArrangement) || '',
+      })),
       education: Array.isArray(p.education)
         ? p.education.map((e) => ({
             institution: (e && e.institution) || '',
@@ -754,20 +761,25 @@
       out[key] = el ? !!el.checked : false;
     }
     out.applicationMode = document.getElementById('profile-extension-mode').checked ? 'extension' : 'manual';
-    out.resumePromptMode = promptCustomRadio.checked ? 'custom' : 'profile';
+    out.resumePromptMode = selectedPromptMode();
     out.customResumePrompt = customPromptInput.value;
     out.customAnswers = readOwnAnswers();
     return out;
   }
 
+  // Resume prompt: Standard (built around the profile's employers), JD-driven (the profile gives
+  // employment periods; ChatGPT selects the employers), or the profile's own Custom prompt.
   const promptProfileRadio = document.getElementById('resume-prompt-profile');
+  const promptJdRadio = document.getElementById('resume-prompt-jd-driven');
   const promptCustomRadio = document.getElementById('resume-prompt-custom');
   const customPromptField = document.getElementById('custom-resume-prompt-field');
   const customPromptInput = document.getElementById('custom-resume-prompt');
+  const selectedPromptMode = () => (promptCustomRadio.checked ? 'custom' : promptJdRadio.checked ? 'jd-driven' : 'profile');
 
   function writePromptMode(mode, text) {
     promptCustomRadio.checked = mode === 'custom';
-    promptProfileRadio.checked = mode !== 'custom';
+    promptJdRadio.checked = mode === 'jd-driven';
+    promptProfileRadio.checked = mode !== 'custom' && mode !== 'jd-driven';
     customPromptInput.value = text || '';
     customPromptInput.style.borderColor = '';
     syncPromptMode();
@@ -775,9 +787,11 @@
 
   function syncPromptMode() {
     customPromptField.classList.toggle('hidden', !promptCustomRadio.checked);
+    applyWorkMode();
   }
 
   promptProfileRadio.addEventListener('change', syncPromptMode);
+  promptJdRadio.addEventListener('change', syncPromptMode);
   promptCustomRadio.addEventListener('change', syncPromptMode);
 
   function writeForm(profile) {
@@ -937,6 +951,68 @@
     return buildEntryRow(fields, (row) => row.remove());
   }
 
+  // ---------- JD-driven employment periods ----------
+  // The JD-driven prompt takes exactly three employment periods, each with only its work type and
+  // work model: ChatGPT selects the employer and researches its location. They are saved apart from
+  // the Standard work history (profile.jdWorkHistory), so switching prompts never hides, changes or
+  // loses either list. The first time, they are filled in from the first three Standard entries.
+  const JD_DRIVEN_PERIODS = 3;
+  const JD_STAGES = ['most recent', 'middle', 'earliest'];
+  const jdListEl = document.getElementById('jd-periods-list');
+  const jdPeriod = (w) => ({
+    period: String((w && w.period) || '').trim(),
+    workType: String((w && w.workType) || '').trim(),
+    workArrangement: String((w && w.workArrangement) || '').trim(),
+  });
+  function buildJdRow(entry, i) {
+    const row = document.createElement('div');
+    row.className = 'jd-period-row rounded-[10px] border border-line bg-bg p-2.5';
+    const label = document.createElement('div');
+    label.className = 'mb-2 text-xs font-semibold text-muted';
+    label.textContent = `Employment period ${i + 1} · ${JD_STAGES[i]}`;
+    const fields = document.createElement('div');
+    fields.className = 'grid grid-cols-2 gap-2';
+    fields.append(
+      makeInput('period', 'Period (e.g. Aug 2022 – Oct 2026)', entry.period, { spanFull: true }),
+      makeInput('workType', 'Work type (e.g. Full-time)', entry.workType),
+      makeInput('workArrangement', 'Work model (e.g. Remote)', entry.workArrangement),
+    );
+    row.append(label, fields);
+    return row;
+  }
+  function populateJdPeriods(saved, standard) {
+    const source = Array.isArray(saved) && saved.some((w) => jdPeriod(w).period)
+      ? saved
+      : (standard || []).slice(0, JD_DRIVEN_PERIODS);
+    jdListEl.replaceChildren(...Array.from({ length: JD_DRIVEN_PERIODS }, (_, i) => buildJdRow(jdPeriod(source[i]), i)));
+  }
+  function readJdPeriods() {
+    return [...jdListEl.querySelectorAll('.jd-period-row')].map((row) =>
+      jdPeriod(Object.fromEntries([...row.querySelectorAll('[data-k]')].map((el) => [el.dataset.k, el.value]))));
+  }
+
+  // Shows the work list of the selected prompt. The other list stays as it is, just not shown.
+  function applyWorkMode() {
+    if (!jdListEl) return;
+    const jd = promptJdRadio.checked;
+    for (const [id, hide] of [
+      ['jd-periods', !jd], ['work-history-jd-note', !jd],
+      ['standard-work-history', jd], ['employer-names-help', jd],
+    ]) {
+      const el = document.getElementById(id);
+      if (el) el.classList.toggle('hidden', hide);
+    }
+    const toggle = document.querySelector('.employer-names-toggle');
+    if (toggle) toggle.classList.toggle('hidden', jd);
+    showWorkError('');
+  }
+  function showWorkError(message) {
+    const el = document.getElementById('work-history-error');
+    if (!el) return;
+    el.textContent = message;
+    el.classList.toggle('hidden', !message);
+  }
+
   function buildEduRow(entry) {
     const inputs = [
       makeInput('institution', 'Institution', entry.institution, { spanFull: true }),
@@ -1008,6 +1084,8 @@
 
     populateApplicationDetails(profile ? profile.applicationDetails : null);
     populateWorkList(profile ? profile.workHistory : []);
+    populateJdPeriods(profile ? profile.jdWorkHistory : [], profile ? profile.workHistory : []);
+    applyWorkMode();
     populateEduList(profile ? profile.education : []);
     populateCertList(profile ? profile.certifications : []);
 
@@ -1027,7 +1105,9 @@
   async function saveFromEditor() {
     const data = readForm();
     data.applicationDetails = readApplicationDetails();
+    // Both lists are saved whichever prompt is selected, so switching never loses either.
     data.workHistory = readEntries(workListEl);
+    data.jdWorkHistory = readJdPeriods();
     data.education = readEntries(eduListEl);
     data.certifications = readEntries(certListEl);
 
@@ -1036,6 +1116,15 @@
       fieldEls.firstName.style.borderColor = 'var(--danger)';
       return;
     }
+
+    // The JD-driven prompt is built from exactly three employment periods.
+    if (data.resumePromptMode === 'jd-driven' && data.jdWorkHistory.some((w) => !w.period)) {
+      showWorkError(`Enter all ${JD_DRIVEN_PERIODS} employment periods for the JD-driven prompt, most recent first.`);
+      const empty = [...jdListEl.querySelectorAll('[data-k="period"]')].find((input) => !input.value.trim());
+      if (empty) {empty.scrollIntoView({ block: 'center', behavior: 'smooth' });empty.focus();}
+      return;
+    }
+    showWorkError('');
     fieldEls.firstName.style.borderColor = '';
 
     // A custom prompt mode needs a prompt to use.
@@ -1221,8 +1310,7 @@
 
   document.getElementById('add-work').addEventListener('click', () => {
     workListEl.append(buildWorkRow({}));
-    const last = workListEl.lastElementChild;
-    if (last) last.querySelector('input')?.focus();
+    workListEl.lastElementChild?.querySelector('input')?.focus();
   });
   document.getElementById('add-education').addEventListener('click', () => {
     eduListEl.append(buildEduRow({}));

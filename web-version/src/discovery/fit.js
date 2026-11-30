@@ -87,7 +87,7 @@ function profileTargets(profile = {}, resume = null, { now = new Date() } = {}) 
     name: [profile.firstName, profile.lastName].filter(Boolean).join(' '),
     titles: [...new Set(titles)],
     skills: [...new Map(skills.map(skill => [skill.toLowerCase(), skill])).values()],
-    years: yearsOfExperience(profile.workHistory, now),
+    years: yearsOfExperience(profile.resumePromptMode === 'jd-driven' ? profile.jdWorkHistory : profile.workHistory, now),
     homeState: homeState(profile.location),
     needsSponsorship: /^yes$/i.test(details.sponsorshipNow || '') || /^yes$/i.test(details.sponsorshipFuture || ''),
     authorizedUS: !/^no$/i.test(details.authorizedToWork || ''),
