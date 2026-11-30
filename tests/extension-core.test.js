@@ -680,3 +680,14 @@ test('a resume reply left uncollected is named on the card while the job waits',
   assert.equal(runProgress({responseMonitor:{kind:'resume',status:'waiting'}}).text,'Waiting for ChatGPT to write the resume');
   assert.match(runProgress({responseMonitor:{kind:'resume',status:'waiting',stalled:"ChatGPT's reply is on screen but was not collected (42 characters)"}}).text,/^Waiting for ChatGPT to write the resume - ChatGPT's reply is on screen but was not collected/);
 });
+
+test('a resume that is the prompt\'s own example JSON is not taken as the reply', async () => {
+  const {notPromptExample, resumeResponse, refusedJob} = await import('../chrome-extension/core.mjs');
+  const example = '{\n  "company": "",\n  "title": "JD-aligned resume title",\n  "summary": "Four connected sentences with selective **keyword highlighting**.",\n  "skills": [],\n  "experience": [],\n  "education": []\n}';
+  const prompt = `Return the resume as JSON:\n\n\`\`\`json\n${example}\n\`\`\`\n\nRequest reference: RM-1.`;
+  assert.throws(() => notPromptExample(resumeResponse(example), prompt), /own example/);
+  const real = JSON.stringify({company:'Acme', title:'Senior Engineer', summary:'Built reliable payment systems for millions of customers.', skills:[], experience:[], education:[]});
+  assert.equal(notPromptExample(resumeResponse(real), prompt), real);
+  // ChatGPT sometimes wraps its refusal in stray <escape> markers.
+  assert.equal(refusedJob('<escape>{"error": "The position requires security clearance."}<escape>'), 'The position requires security clearance.');
+});

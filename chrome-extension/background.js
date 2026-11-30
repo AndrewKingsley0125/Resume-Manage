@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -511,7 +511,13 @@ async function readChatJson(run, receipt, parse, expectedPrompt, {quiet=false}={
     said=String(result.response || '');
     return {...result,response:parse(result.response)};
   }catch(error){
-    if(/still generating|still changing/.test(error.message))throw error;
+    if(/still generating|still changing/.test(error.message)) {
+      // The page may never finish drawing in a window that is not shown: the conversation says.
+      const finished=await conversationReply(run,receipt,read);
+      if(!finished)throw error;
+      try {return {response:parse(finished.text),url:finished.url,matched:true};}
+      catch(parseError){throw Object.assign(parseError,{reply:finished.text});}
+    }
     originalError=error;
   }
   const blocks=await read(run.chatTabId,'collectCodeBlocks');
@@ -533,9 +539,24 @@ async function readChatJson(run, receipt, parse, expectedPrompt, {quiet=false}={
     response=copied?.text && fromCandidates([copied.text]);
     if(response)return {response,url:blocks.url,matched:false};
   }
+  // Nothing readable on the page, which ChatGPT leaves empty in a window that is not shown:
+  // the reply is read from the conversation itself.
+  const finished=await conversationReply(run,receipt,read);
+  if(finished) {
+    said=finished.text;
+    try {return {response:parse(finished.text),url:finished.url,matched:true};}catch(_){}
+  }
   throw Object.assign(new Error(`The completed response could not be read from the assigned ChatGPT tab${blocks.title ? ' ('+blocks.title+')' : ''}. Open the finished conversation in that tab and retry Read. Plain JSON is supported; a code block is optional. `+(originalError?.message || '')),{reply:said});
 }
-async function readResumeJson(run,expectedPrompt,options) {return readChatJson(run,run.resumeReceipt,resumeResponse,expectedPrompt,options);}
+// The job's own finished reply, from the conversation rather than the page, or null.
+async function conversationReply(run,receipt,read=quietChat) {
+  if(!receipt?.marker)return null;
+  const reply=await read(run.chatTabId,'conversationReply',receipt.marker).catch(()=>null);
+  return reply?.state==='finished' && reply.matched && reply.text ? reply : null;
+}
+// The resume prompt shows the JSON it wants, so its own example is never taken as the resume:
+// with the reply not drawn yet, that example can be the only resume-shaped JSON on the page.
+async function readResumeJson(run,expectedPrompt,options) {return readChatJson(run,run.resumeReceipt,source=>notPromptExample(resumeResponse(source),expectedPrompt),expectedPrompt,options);}
 function answerJson(source,fields) {
   const trimmed=String(source).trim(),start=trimmed.indexOf('{'),end=trimmed.lastIndexOf('}');
   return JSON.stringify(decodeReply(start>=0 ? trimmed.slice(start,end+1) : trimmed,fields));
@@ -718,11 +739,29 @@ async function checkWaitingReplies() {
   const all=await runs();
   await Promise.all(Object.entries(all).map(async ([id,run]) => {
     const monitor=run.responseMonitor;
-    if(monitor?.kind!=='resume' || monitor.status!=='waiting' || !Number.isInteger(run.chatTabId) || locks.has(id))return;
-    if(Date.now()-(monitor.startedAt || 0)<15000)return;
+    if(!['resume','answers'].includes(monitor?.kind) || monitor.status!=='waiting' || !Number.isInteger(run.chatTabId) || locks.has(id))return;
+    const waited=Date.now()-(monitor.startedAt || 0);
+    if(waited<15000)return;
     let seen;
     try {seen=await quietChat(run.chatTabId,'lastReply');}catch(_){return;}
-    if(!seen || seen.generating || !seen.text)return;
+    if(!seen)return;
+    const note=async text=>{if(waited>=STALL_NOTE_MS && monitor.stalled!==text)await saveRun(id,{responseMonitor:{...monitor,stalled:text}});};
+    if(seen.generating || !seen.text) {
+      // The page shows nothing finished, which is how ChatGPT leaves a window that is not shown.
+      // If the conversation itself holds the finished reply, it is collected now, as the watch
+      // would have: a resume, the answers, or a refusal that ends the job.
+      const receipt=run[monitor.kind==='resume'?'resumeReceipt':'answerReceipt'];
+      if(await conversationReply(run,receipt)) {
+        await collectMonitoredResponse({event:'chat-response-ready',id,kind:monitor.kind,marker:monitor.marker},{tab:{id:run.chatTabId},url:'https://chatgpt.com/'}).catch(()=>{});
+        return;
+      }
+      await note(`ChatGPT still looks busy after ${Math.round(waited/1000)}s (page ${seen.visibility || 'unknown'}${seen.busy?`; ${seen.busy}`:''}; ${seen.length || 0} characters on screen)`);
+      return;
+    }
+    if(monitor.kind!=='resume') {
+      await note(`ChatGPT's reply is on screen but was not collected (page ${seen.visibility || 'unknown'}; ${seen.length} characters)`);
+      return;
+    }
     // A resume is the watch's to collect, never read as a refusal here.
     let resume=false;try {resumeResponse(seen.text);resume=true;}catch(_){}
     const reason=resume?'':refusedJob(seen.text);
@@ -737,10 +776,8 @@ async function checkWaitingReplies() {
       } finally {locks.delete(id);}
       return;
     }
-    if(Date.now()-(monitor.startedAt || 0)>=STALL_NOTE_MS && !monitor.stalled) {
-      const words=seen.text.replace(/\s+/g,' ').slice(0,80);
-      await saveRun(id,{responseMonitor:{...monitor,stalled:`ChatGPT's reply is on screen but was not collected (${seen.length} characters, found by ${seen.found || 'nothing'}): "${words}${seen.length>80?'...':''}"`}});
-    }
+    const words=seen.text.replace(/\s+/g,' ').slice(0,80);
+    await note(`ChatGPT's reply is on screen but was not collected (page ${seen.visibility || 'unknown'}; ${seen.length} characters, found by ${seen.found || 'nothing'}): "${words}${seen.length>80?'...':''}"`);
   }));
 }
 const outcomeKey=field=>`${field.frameId}|${field.type}|${field.label}`;

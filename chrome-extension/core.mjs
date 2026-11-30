@@ -352,7 +352,7 @@ const WAITING_FOR_USER={'captcha':'Needs you: solve the CAPTCHA on the job page'
 export function runProgress(run={}) {
   const auto=run.autopilot,monitor=run.responseMonitor;
   if(auto?.waiting)return {text:auto.waitingText && auto.waiting==='login'?`Needs you: ${auto.waitingText}`:WAITING_FOR_USER[auto.waiting] || 'Needs you on the job page',level:'attention',key:'waiting-on-page'};
-  if(monitor?.status==='waiting')return {text:monitor.kind==='resume'?`Waiting for ChatGPT to write the resume${monitor.stalled?` - ${monitor.stalled}`:''}`:'Waiting for ChatGPT to answer the questions',level:'busy',key:'chatgpt-working'};
+  if(monitor?.status==='waiting')return {text:monitor.kind==='resume'?`Waiting for ChatGPT to write the resume${monitor.stalled?` - ${monitor.stalled}`:''}`:`Waiting for ChatGPT to answer the questions${monitor.stalled?` - ${monitor.stalled}`:''}`,level:'busy',key:'chatgpt-working'};
   if(monitor?.status==='error')return {text:`Needs you: ${monitor.message || 'the ChatGPT reply could not be read'}`,level:'attention',key:'chatgpt-error'};
   if(auto?.active)return {text:`Auto-filling page ${auto.page || 1}`,level:'busy',key:'auto-filling'};
   if(run.fullAuto?.active)return {text:run.fullAuto.stage==='resume'?'Full auto: preparing the resume':'Full auto: opening the job pages',level:'busy',key:'full-auto'};
@@ -676,6 +676,14 @@ export function statedIneligible(reply) {
 // given") is yours to fix and is left with its own message.
 export function refusedJob(reply) {
   return declinedResume(reply) || eligibilityError(reply) || statedIneligible(reply);
+}
+// A resume that is word for word the example JSON in the prompt it answers is the prompt, not
+// a reply. Spacing is ignored; short values are left alone.
+export function notPromptExample(resume, prompt) {
+  const squash = value => String(value || '').replace(/\s+/g, '');
+  const json = squash(resume);
+  if (json.length > 80 && squash(prompt).includes(json)) throw new Error("This is the resume prompt's own example JSON, not ChatGPT's reply.");
+  return resume;
 }
 export function resumeResponse(response) {
   for(const candidate of jsonCandidates(response).reverse()) {

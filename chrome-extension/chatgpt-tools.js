@@ -1,5 +1,5 @@
 (() => {
-  const version = 19;
+  const version = 24;
   if (globalThis.ResumeApplyChat && globalThis.ResumeApplyChat.version === version) return;
   globalThis.ResumeApplyChat?.stopResponseWatch?.();
   const visible = el => !!el && el.getClientRects().length > 0;
@@ -351,7 +351,7 @@
     if(responseWatch?.receipt.marker===receipt.marker)return {watching:true};
     stopResponseWatch();
     const initial=responseSnapshot();
-    const watch={id,kind,receipt,signature:initial.signature,changedAt:Date.now(),notifying:false,laterAt:0};
+    const watch={id,kind,receipt,signature:initial.signature,changedAt:Date.now(),startedAt:Date.now(),notifying:false,laterAt:0};
     // The ChatGPT tab is usually a background tab, where Chrome slows its timers to as little as
     // once a minute. The extension's worker is not slowed, so it is asked to check again.
     function later(ms) {
@@ -367,7 +367,7 @@
       later(POLL_MS);
       const snapshot=responseSnapshot();
       if(snapshot.signature!==watch.signature){watch.signature=snapshot.signature;watch.changedAt=Date.now();}
-      if(generating())return;
+      if(generating() || !snapshot.present){fromConversation();return;}
       const quietFor=Date.now()-watch.changedAt;
       // ChatGPT's own error: press its Retry, twice at most, then hand the job back.
       const failed=chatError();
@@ -388,6 +388,21 @@
         if(responseWatch===watch && (result?.collected || result?.stop))stopResponseWatch();
         else if(responseWatch===watch){watch.notifying=false;later(1000);}
       }catch(_){}finally{if(responseWatch===watch)watch.notifying=false;}
+    }
+    // The page shows no finished reply: ask the conversation itself, every few seconds, since a
+    // window that is not shown may never draw it. A finished reply there is collected as usual.
+    async function fromConversation() {
+      if(watch.asking || Date.now()-watch.startedAt<8000 || Date.now()-(watch.askedAt || 0)<4000)return;
+      watch.asking=true;watch.askedAt=Date.now();
+      try {
+        const reply=await conversationReply(receipt.marker);
+        if(responseWatch!==watch || reply.state!=='finished' || !reply.matched || watch.notifying)return;
+        watch.notifying=true;
+        try {
+          const result=await chrome.runtime.sendMessage({event:'chat-response-ready',id,kind,marker:receipt.marker});
+          if(responseWatch===watch && (result?.collected || result?.stop))stopResponseWatch();
+        }finally{if(responseWatch===watch)watch.notifying=false;}
+      }catch(_){}finally{watch.asking=false;}
     }
     watch.check=check;
     // Attributes too: the Stop button turning back into Send is often only an attribute change.
@@ -422,6 +437,37 @@
       body:JSON.stringify({is_visible:false})});
     if (!res.ok) throw new Error(`ChatGPT refused to delete the conversation (${res.status}).`);
     if ((await res.json().catch(() => ({})))?.success === false) throw new Error('ChatGPT refused to delete the conversation.');
+  }
+  // ChatGPT's newest reply read from the conversation itself rather than from the page. ChatGPT
+  // does not draw a conversation in a window that is minimized or never shown: the page can
+  // hold no messages at all while the reply is long finished, and a job waited there until
+  // someone opened its window. The same signed-in request ChatGPT's own page makes to load a
+  // conversation. Only a reply to the job's own request (its reference in the message) counts.
+  let tokenCache = null;
+  async function bearer() {
+    if (!tokenCache || Date.now() - tokenCache.at > 5 * 60 * 1000) tokenCache = {token:await accessToken(), at:Date.now()};
+    return tokenCache.token;
+  }
+  async function conversationReply(marker) {
+    if (location.hostname !== 'chatgpt.com') throw new Error('The assigned ChatGPT tab is no longer on chatgpt.com.');
+    const id = conversationId(location.pathname);
+    if (!id) return {state:'none'};
+    let res = await fetch(`/backend-api/conversation/${id}`, {credentials:'include', headers:{accept:'application/json', authorization:`Bearer ${await bearer()}`}});
+    if (res.status === 401 || res.status === 403) {tokenCache = null;res = await fetch(`/backend-api/conversation/${id}`, {credentials:'include', headers:{accept:'application/json', authorization:`Bearer ${await bearer()}`}});}
+    if (!res.ok) throw new Error(`ChatGPT would not return the conversation (${res.status}).`);
+    const data = await res.json();
+    const chain = [];
+    for (let node = data?.current_node, guard = 0; node && data.mapping?.[node] && guard < 10000; node = data.mapping[node].parent, guard++) if (data.mapping[node].message) chain.unshift(data.mapping[node].message);
+    const textOf = message => (message?.content?.parts || []).filter(part => typeof part === 'string').join('\n').trim();
+    let userAt = -1;
+    for (let index = chain.length - 1; index >= 0; index--) if (chain[index].author?.role === 'user') {userAt = index;break;}
+    if (userAt < 0) return {state:'none'};
+    const matched = !!marker && textOf(chain[userAt]).includes(marker);
+    const replies = chain.slice(userAt + 1).filter(message => message.author?.role === 'assistant' && message.content?.content_type === 'text' && (message.recipient || 'all') === 'all' && textOf(message));
+    const reply = replies.at(-1);
+    if (!reply) return {state:'pending', matched};
+    const finished = chain.at(-1) === reply && reply.status === 'finished_successfully' && reply.end_turn !== false;
+    return {state:finished ? 'finished' : 'pending', matched, text:textOf(reply), url:location.href};
   }
   const press = node => {
     node.scrollIntoView({block:'center'});
@@ -485,8 +531,13 @@
     const newest = selector => [...document.querySelectorAll(selector)].filter(node => !mine(node) && after(node)).at(-1);
     const node = newest('[data-message-author-role="assistant"]') || newest('[data-turn="assistant"]') || newest('.markdown,[class*="markdown"]');
     const text = node ? (node.innerText || node.textContent || '').trim() : '';
-    return {generating:generating(), text:text.slice(0, 20000), length:text.length, users:users.length,
+    // What makes the page look busy, named on the card when a reply sits uncollected.
+    const busy = [...document.querySelectorAll(STOP_CONTROLS)].filter(visible).map(el => `stop control ${el.getAttribute('data-testid') || el.getAttribute('aria-label') || el.id || el.tagName}`);
+    const reply = assistantMessages().at(-1);
+    const marker = reply?.querySelector('.result-streaming,[data-is-streaming="true"],[class*="streaming-animation"]');
+    if (marker) busy.push(`streaming marker ${String(marker.className || marker.getAttribute('data-is-streaming') || '').slice(0,60)}`);
+    return {generating:generating(), busy:busy.join(', '), visibility:document.visibilityState, text:text.slice(0, 20000), length:text.length, users:users.length,
       found:node ? (node.matches('[data-message-author-role="assistant"]') ? 'author' : node.matches('[data-turn="assistant"]') ? 'turn' : 'markdown') : '', url:location.pathname};
   }
-  globalThis.ResumeApplyChat = {version,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply};
+  globalThis.ResumeApplyChat = {version,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply,conversationReply};
 })();
