@@ -1,0 +1,492 @@
+const http = require('node:http');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { MAX_EXTENSIONS, parseJobLinks } = require('../shared/profile-workflow');
+const { normalize: applicationDetails } = require('../shared/application-profile');
+const PORT = 17373;
+const originPattern = /^chrome-extension:\/\/[a-p]{32}$/;
+const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+// What a generated DOCX is, so the file handed to a browser can be checked against the one this
+// job exported: its length and content digest. A job description's fingerprint ignores spacing
+// and case, so a page redrawn with the same words still counts as the same description.
+const fileStamp = file => {try {const bytes = fs.readFileSync(file);return {bytes:bytes.length, sha256:digest(bytes)};} catch (_) {return null;}};
+const jdStamp = jd => {const words = String(jd || '').replace(/\s+/g, ' ').trim().toLowerCase();return words ? digest(words).slice(0, 32) : '';};
+// Automatic mode's limit on a profile: how many applications it runs at once (0, or missing, is
+// off). Saved profiles are plain JSON, so it is read the same careful way everywhere.
+const autoPilot = profile => {const count = Math.trunc(Number(profile && profile.autoPilot) || 0);return count > 0 ? Math.min(count, 10) : 0;};
+const fail = (message, status = 400, code = '') => Object.assign(new Error(message), {status, ...(code ? {code} : {})});
+const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
+
+function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, sitePassword = () => '', now = Date.now}) {
+  let state = {connections:[], jobs:[]};
+  let server = null, error = '';
+  const busy = new Set();
+  const eventWaiters = new Map();
+  // Closing: every browser running this app's jobs is told, so it can close the windows this
+  // app had it open, and the app waits a moment to hear that it has.
+  let closing = false;
+  let closedWaiters = null;
+  if (statePath && fs.existsSync(statePath)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (Array.isArray(saved.connections) && Array.isArray(saved.jobs)) state = saved;
+    } catch (_) { error = 'Saved extension state could not be read.'; }
+  }
+  state.connections.forEach(c => {c.lastSeen = 0;});
+  // Every linked browser belongs to a profile. A browser linked before that rule takes the
+  // profile of the last job it ran; one that never ran a job is removed and pairs again.
+  {
+    const before = state.connections.length;
+    state.connections = state.connections.filter(c => {
+      if (c.profileId) return true;
+      const last = state.jobs.filter(j => j.connectionId === c.id).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).at(-1);
+      if (last) c.profileId = last.profileId;
+      return !!c.profileId;
+    });
+    if (state.connections.length !== before) for (const job of state.jobs) if (!state.connections.some(c => c.id === job.connectionId) && job.status !== 'completed') job.status = 'unlinked';
+  }
+  function persist() {
+    if (!statePath) return;
+    const tmp = statePath + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), {encoding:'utf8', mode:0o600});
+    fs.renameSync(tmp, statePath);
+  }
+  function profileFor(job) {
+    const profile = getProfiles().find(p => p.id === job.profileId);
+    if (!profile) throw fail('Profile no longer exists.', 404);
+    return profile;
+  }
+  const safeConnection = c => ({id:c.id, name:c.name, connected:c.lastSeen > 0 && now() - c.lastSeen < 90000, lastSeen:c.lastSeen, pairedAt:c.pairedAt || null, profileId:c.profileId || null});
+  const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, needsCompany:!!job.needsCompany, needsPassword:!!job.needsPassword, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null});
+  // Steps the app can start for a job; its extension runs them and reports back.
+  const COMMANDS = ['open','fullAuto','prepare','confirmResume','replaceResume','auto','scan','ask','fill','complete','fail','focus','details','stop'];
+  const pendingCommands = job => (job.commands || []).filter(c => !c.done);
+  const COMMAND_NAMES = {focus:'Show in Chrome', details:'Show details in Chrome', open:'Reopen windows', prepare:'Detect JD & write resume', confirmResume:'Confirm resume', auto:'Auto-fill', scan:'Scan questions', ask:'Ask ChatGPT', fill:'Fill form', complete:'Complete', fail:'Mark as failed', replaceResume:'Use revised resume', stop:'Stop'};
+  const STATUS_EVENTS = {'tabs-opened':'Job window opened', 'tabs-ready':'Job page and ChatGPT ready', 'questions-scanned':'Questions scanned', 'answers-reviewed':'Answers approved for filling', 'filled':'Answers filled on the form'};
+  function logEvent(job, text, level = 'info') {
+    const message = String(text || '').trim();
+    if (!message) return;
+    const events = job.events || (job.events = []);
+    if (events.length && events.at(-1).text === message) return;
+    events.push({at:now(), text:message.slice(0, 400), level});
+    if (events.length > 40) events.splice(0, events.length - 40);
+  }
+  const profileName = id => {const p = getProfiles().find(item => item.id === id);return p ? [p.firstName, p.lastName].filter(Boolean).join(' ') || 'Unnamed profile' : '';};
+  // Each linked browser belongs to one profile and runs only that profile's jobs: the
+  // profile's own pairing code is the only way to link one.
+  const profileCodes = new Map();
+  function codeFor(profileId) {
+    if (!profileId) return '';
+    if (!profileCodes.has(profileId)) profileCodes.set(profileId, crypto.randomBytes(16).toString('hex'));
+    return profileCodes.get(profileId);
+  }
+  function dashboard(profileId) {
+    return {port:PORT, running:!!server && server.listening, error, pairingCode:codeFor(profileId), maxConnections:MAX_EXTENSIONS,
+      connections:state.connections.map(safeConnection), jobs:state.jobs.map(summary)};
+  }
+  function rotateCode(profileId) {
+    if (!profileId) throw fail('Choose a profile.');
+    profileCodes.set(profileId, crypto.randomBytes(16).toString('hex'));
+    return dashboard(profileId);
+  }
+  function assign(profileId, url, connectionId, style = {}) {
+    if (!server || !server.listening) throw fail('The local extension service is offline.');
+    const profile = getProfiles().find(p => p.id === profileId);
+    if (!profile || profile.applicationMode !== 'extension') throw fail('Choose an extension-mode profile.');
+    const links = parseJobLinks(url);
+    if (links.length !== 1 || !(profile.extensionJobLinks || []).includes(links[0])) throw fail('Save this job link on the profile first.');
+    const client = state.connections.find(c => c.id === connectionId);
+    if (!client) throw fail('Select a linked extension.');
+    if (client.profileId !== profileId) throw fail(`${client.name} runs ${profileName(client.profileId) || 'another profile'}'s jobs. Pair a separate browser for this profile.`, 409);
+    if (state.jobs.some(j => j.profileId === profileId && j.url === links[0] && !['completed','unlinked'].includes(j.status))) throw fail('This job is already assigned.');
+    if (!style || typeof style !== 'object' || Array.isArray(style)) style = {};
+    const job = {id:crypto.randomUUID(), profileId, connectionId, url:links[0], status:'assigned', createdAt:now(), style};
+    logEvent(job, `Sent to ${client.name}`);
+    state.jobs.push(job);persist();
+    for (const finish of [...(eventWaiters.get(connectionId) || [])]) finish();
+    return summary(job);
+  }
+  // confirmResume may carry the resume JSON as you edited it in the review.
+  function command(profileId, jobId, action, options = {}) {
+    if (!server || !server.listening) throw fail('The local extension service is offline.');
+    if (!COMMANDS.includes(action)) throw fail('Unknown command.');
+    const job = state.jobs.find(j => j.id === jobId && j.profileId === profileId);
+    if (!job) throw fail('Job not found.', 404);
+    if (['completed','unlinked'].includes(job.status)) throw fail('This application has ended.', 409);
+    const client = state.connections.find(c => c.id === job.connectionId);
+    if (!client) throw fail('This job\'s browser is no longer linked.', 409);
+    if (pendingCommands(job).some(c => c.action === action)) throw fail('That step is already waiting for the browser.', 409);
+    const entry = {id:crypto.randomUUID(), action, at:now()};
+    if (action === 'confirmResume' && typeof options.response === 'string' && options.response.trim()) entry.response = text(options.response.trim(), 200000);
+    if (COMMAND_NAMES[action]) logEvent(job, `You started: ${COMMAND_NAMES[action]}`);
+    job.commands = [...pendingCommands(job), entry];persist();
+    for (const finish of [...(eventWaiters.get(client.id) || [])]) finish();
+    return summary(job);
+  }
+  // Start over: the job is removed, so its link is back to "Not sent". The job's browser is
+  // told to close its tabs and forget it, now or the next time it connects.
+  function reset(profileId, jobId) {
+    const job = state.jobs.find(j => j.id === jobId && j.profileId === profileId);
+    if (!job) throw fail('Job not found.', 404);
+    if (busy.has(job.id)) throw fail('This job is exporting its resume. Try again in a moment.', 409);
+    state.jobs = state.jobs.filter(j => j !== job);
+    if (state.connections.some(c => c.id === job.connectionId)) {
+      state.cleanup = [...(state.cleanup || []).filter(item => item.jobId !== job.id), {jobId:job.id, connectionId:job.connectionId, at:now()}];
+    }
+    persist();
+    for (const finish of [...(eventWaiters.get(job.connectionId) || [])]) finish();
+    // The folder its resume and JD were exported to, for the app to delete.
+    return {ok:true, url:job.url, ...(job.files && job.files.folder ? {folder:job.files.folder} : {})};
+  }
+  // The hiring company, typed in the app when the job description does not name it. The
+  // resume and its folder use it.
+  function setCompany(profileId, jobId, company) {
+    const job = state.jobs.find(j => j.id === jobId && j.profileId === profileId);
+    if (!job) throw fail('Job not found.', 404);
+    const name = text(company, 250).trim();
+    if (!name) throw fail('Enter the hiring company.');
+    // Nothing exported yet: the company names the folder this job's files will live in, so a
+    // name another application already took is refused here, while you can still type another.
+    if (!job.files) {
+      const taken = companyTaken(profileFor(job), name);
+      if (taken) throw fail(taken, 409, 'DUPLICATE_FOLDER');
+    }
+    if (name !== job.company) {job.company = name;logEvent(job, `Company set to ${name}`);}
+    // It stopped because nothing named the company: now that it has one, it carries on by
+    // itself - the same step it was stopped at, with the resume ChatGPT already wrote.
+    const waiting = job.needsCompany;
+    if (waiting) {
+      job.needsCompany = false;job.error = '';
+      try {command(profileId, jobId, 'fullAuto');}
+      catch (error) {logEvent(job, `Company set, but the job could not be started again: ${error.message}`, 'attention');}
+    }
+    persist();
+    return summary(job);
+  }
+  // A password for job-site accounts was just saved: every job of that profile that stopped for
+  // want of one carries on by itself, from the page it stopped on.
+  function passwordSaved(profileId) {
+    for (const job of state.jobs.filter(j => j.profileId === profileId && j.needsPassword)) {
+      job.needsPassword = false;
+      try {command(profileId, job.id, 'auto');}
+      catch (error) {logEvent(job, `Password saved, but auto-fill could not be started again: ${error.message}`, 'attention');}
+    }
+    persist();
+  }
+  function unlink(id) {
+    state.connections = state.connections.filter(c => c.id !== id);
+    for (const job of state.jobs) if (job.connectionId === id && job.status !== 'completed') job.status = 'unlinked';
+    persist();
+    for (const finish of [...(eventWaiters.get(id) || [])]) finish();
+    return true;
+  }
+  function pair(body, origin) {
+    const owner = typeof body.code === 'string' && body.code ? [...profileCodes].find(([, code]) => code === body.code)?.[0] : undefined;
+    if (!owner) throw fail('Pairing code is invalid. Copy the current code from the profile in Resume Manager.', 403);
+    if (state.connections.length >= MAX_EXTENSIONS) throw fail('All 8 extension slots are linked. Unlink one in the app first.', 409);
+    const token = crypto.randomBytes(32).toString('hex');
+    const client = {id:crypto.randomUUID(), name:text(body.name, 80).trim() || 'Chrome extension', origin, tokenHash:digest(token), lastSeen:now(), pairedAt:now(), profileId:owner};
+    state.connections.push(client);persist();return {id:client.id, token};
+  }
+  function authenticate(req, origin) {
+    const token = (req.headers.authorization || '').replace(/^Bearer /, '');
+    const hash = digest(token);
+    // Chrome omits Origin on some extension GET requests. Those still require the paired bearer token.
+    const client = state.connections.find(c => (c.origin === origin || !origin && req.method === 'GET') && c.tokenHash === hash);
+    if (!client) throw fail('Extension is not linked. Pair with the app again.', 401);
+    client.lastSeen = now();return client;
+  }
+  function questionProfile(profile) {
+    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','workHistory','education','certifications','customAnswers'].map(key => [key,profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
+  }
+  function detail(job) {
+    const profile = profileFor(job);
+    let prompt = '';
+    if (job.jd) {
+      const base = buildPrompt(profile);
+      prompt = base.includes('[PASTE THE JOB DESCRIPTION HERE]') ? base.replace('[PASTE THE JOB DESCRIPTION HERE]', () => job.jd) : base + '\n\nJOB DESCRIPTION:\n' + job.jd;
+      // Read last, so it holds over any research step: a company the JD does not name stays
+      // blank, and Resume Manager asks for it when the resume is reviewed.
+      prompt += '\n\nHIRING COMPANY RULE: Set the top-level "company" to the hiring company only when the job description above names it explicitly. If it does not, or the name is ambiguous, return exactly "company": "". Do not guess it, and do not take it from research, the job link, a recruiting agency, a job board, or the candidate\'s employers.';
+    }
+    // Automatic mode (the board sends and runs applications by itself, several at a time) runs
+    // hands-off by definition: it never stops to review a resume, and it submits. Those two
+    // switches are therefore forced while it is on, whatever the profile has saved, so turning
+    // it off brings the saved settings back.
+    const hands = autoPilot(profile) > 0;
+    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), resume:job.resume || null,
+      // Automatic mode opens a job's window minimized; otherwise it opens medium-sized.
+      automatic:hands,
+      fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,
+      autoSubmit:hands || profile?.autoSubmit === true,
+      // Whether a job waiting for a code the site emailed may read it from this browser's own
+      // Gmail. Off unless the profile turned it on: it opens the mailbox this Chrome is signed
+      // in to, and nothing is read until a page actually asks for a code.
+      emailCodes:profile?.emailCodes === true,
+      // Whether a job that has ended deletes its own ChatGPT conversation from the account.
+      // On unless this profile turned it off, automatic mode included: it is about tidiness,
+      // not about how the application is run.
+      deleteChat:profile?.deleteChat !== false,
+      files:job.files ? {pdf:job.files.path, docx:job.files.docxPath, jd:job.files.jdPath} : null};
+  }
+  async function action(client, id, kind, body) {
+    const job = state.jobs.find(j => j.id === id && j.connectionId === client.id);
+    if (!job) throw fail('Assigned job not found.', 404);
+    if (kind === 'detail') return detail(job);
+    if (kind === 'docx') {
+      const file=job.files && job.files.docxPath;
+      if(!file)throw fail('Generate and export the resume DOCX first.',409);
+      const absolute=path.resolve(file);
+      if(path.extname(absolute).toLowerCase()!=='.docx')throw fail('This job has no generated DOCX.',409);
+      if(job.files.folder && path.dirname(absolute)!==path.resolve(job.files.folder))throw fail('Invalid generated-file location.',403);
+      let stat;try{stat=fs.lstatSync(absolute);}catch(_){throw fail('Generated DOCX no longer exists. Export it again.',404);}
+      if(!stat.isFile() || stat.isSymbolicLink() || stat.size>10*1024*1024)throw fail('Generated DOCX is not available for upload.',409);
+      const bytes=fs.readFileSync(absolute);
+      // A browser is only ever handed the very file this job exported. One that no longer
+      // matches what was written (overwritten, rebuilt elsewhere, or edited) is refused rather
+      // than uploaded to a job site under this job's name.
+      const stamp=job.docxStamp;
+      if(stamp && stamp.sha256 && (bytes.length!==stamp.bytes || digest(bytes)!==stamp.sha256))
+        throw fail('The DOCX exported for this job is not the file on disk any more. Export the resume again before uploading it.',409);
+      // Whether it was written from the job description this job holds now: a description read
+      // again after the resume was exported means the resume is for the older one.
+      const fromCurrentJd=!stamp || !stamp.jd || stamp.jd===jdStamp(job.jd);
+      const named=[job.resume && job.resume.title, job.resume && job.resume.company].filter(Boolean).join(' at ');
+      // Kept in the job's own history, so which resume went to the job site can be checked.
+      logEvent(job, `resume.docx handed to ${client.name || 'the browser'} for upload${named ? ': ' + named : ''}${fromCurrentJd ? '' : ' - written from an earlier job description; write the resume again to match the page'}`, fromCurrentJd ? 'info' : 'attention');
+      persist();
+      return {name:'resume.docx',type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',base64:bytes.toString('base64'),
+        resume:{company:(job.resume && job.resume.company) || '', title:(job.resume && job.resume.title) || ''},
+        exportedAt:(stamp && stamp.at) || null, fromCurrentJd, source:(stamp && stamp.source) || ''};
+    }
+    // The account this profile uses on job sites, asked for only when a job is standing at a
+    // sign-in or sign-up page. It is never part of the job's details, so nothing that carries a
+    // job around carries the password: the browser asks for it at the moment it is needed, and
+    // the job's history records that it was used, never what it is.
+    if (kind === 'credentials') {
+      const profile = profileFor(job);
+      const password = String(sitePassword(job.profileId) || '');
+      if (!password) {
+        // The card asks for it there and then; saving it starts this job's auto-fill again.
+        if (!job.needsPassword) {job.needsPassword = true;logEvent(job, 'This site wants an account: enter the password for job-site accounts', 'attention');persist();}
+        throw fail('No sign-in password is saved for this profile. Add one in Resume Manager, or sign in yourself.', 409);
+      }
+      if (job.needsPassword) job.needsPassword = false;
+      logEvent(job, `Sign-in details given to ${client.name || 'the browser'} for ${(() => {try {return new URL(job.url).hostname;} catch (_) {return 'the job site';}})()}`);
+      persist();
+      return {email:String(profile.email || '').trim(), password, firstName:String(profile.firstName || '').trim(), lastName:String(profile.lastName || '').trim(), phone:String(profile.phone || '').trim()};
+    }
+    // What the job is doing right now, for the app's status view. Allowed during other work.
+    if (kind === 'progress') {
+      const level = ['attention','busy','idle'].includes(body.level) ? body.level : 'idle';
+      const key = /^[a-z-]{1,40}$/.test(body.key || '') ? body.key : '';
+      const changed = !job.progress || job.progress.text !== text(body.text, 400).trim();
+      job.progress = {text:text(body.text, 400).trim(), level, key, at:now()};
+      if (changed) logEvent(job, job.progress.text, level === 'attention' ? 'attention' : 'info');
+      // The resume step failed (ChatGPT refused or its reply could not be read): kept as the
+      // job's failure until a resume is exported, so the job shows Failed rather than Ended.
+      if (!job.files && (key === 'chatgpt-error' || key === 'full-auto-blocked' && body.stage === 'resume' && body.failed === true)) job.failure = {message:job.progress.text.replace(/^Needs you:\s*/, ''), at:now()};
+      // The resume waiting for review, while it waits; gone once it is confirmed or replaced.
+      if (key === 'confirm-resume' && typeof body.pendingResume === 'string') job.pendingResume = text(body.pendingResume, 200000);
+      else delete job.pendingResume;
+      // The job page's own title and icon, so the app can show the job before its JD is read.
+      // Only a small inline image is kept; anything else keeps the icon it had.
+      if (typeof body.pageTitle === 'string' || typeof body.icon === 'string') {
+        const icon = typeof body.icon === 'string' && body.icon.length <= 60000 && /^data:image\/(png|x-icon|vnd\.microsoft\.icon|svg\+xml|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(body.icon) ? body.icon : (job.page && job.page.icon || '');
+        job.page = {title:typeof body.pageTitle === 'string' ? text(body.pageTitle, 200).trim() : (job.page && job.page.title || ''), icon};
+      }
+      persist();return {ok:true};
+    }
+    // The extension finished (or could not run) a command the app sent.
+    if (kind === 'command-result') {
+      const command = (job.commands || []).find(c => c.id === body.commandId);
+      if (!command) throw fail('Unknown command.', 404);
+      command.done = true;
+      // Bringing the window forward is not a step of the application: only a failure is kept.
+      if (!['focus','details'].includes(command.action) || body.ok !== true) {
+        job.lastCommand = {action:command.action, ok:body.ok === true, message:text(body.message, 600).trim(), at:now()};
+        logEvent(job, `${COMMAND_NAMES[command.action] || command.action}: ${job.lastCommand.message || (job.lastCommand.ok ? 'done' : 'failed')}`, job.lastCommand.ok ? 'info' : 'error');
+      }
+      job.commands = (job.commands || []).filter(c => !c.done).concat([]);persist();return {ok:true};
+    }
+    if (job.status === 'completed') throw fail('Application already marked ended.', 409);
+    if (busy.has(id)) throw fail('Another operation for this job is in progress.', 409);
+    if (kind === 'jd') {
+      if (job.files) throw fail('Files already exported. Start a new assignment to change its JD.', 409);
+      if (!text(body.description).trim()) throw fail('Job description is empty.');
+      job.jd = text(body.description).trim();job.company = text(body.company, 250).trim() || job.company || '';job.title = text(body.title, 250).trim();
+      job.status = 'jd-received';job.error = '';logEvent(job, `Job description read${job.title ? ': ' + job.title : ''}`);persist();return detail(job);
+    }
+    if (kind === 'resume') {
+      if (!job.jd) throw fail('Send the job description first.');
+      // A revised resume (you asked ChatGPT for changes) replaces the exported files, only
+      // when asked to.
+      const replacing = !!job.files;
+      if (replacing && body.replace !== true) throw fail('Files are already exported for this job.', 409);
+      // The company you entered when exporting (neither the job nor the resume named one).
+      if (text(body.company, 250).trim() && !String(job.company || '').trim()) job.company = text(body.company, 250).trim();
+      busy.add(id);
+      try {
+        const result = await exportResume(profileFor(job), text(body.response), job, {replace:replacing});
+        // A save folder that already holds a folder for this company means another application
+        // to the same company: there is nowhere to write this resume, and no step here can
+        // resolve it. The code travels to the browser, which ends the job as Failed.
+        if (!result || result.error) throw fail(result && result.error || 'Resume export failed.', result && result.code === 'DUPLICATE_FOLDER' ? 409 : 400, (result && result.code) || '');
+        // The hiring company ChatGPT named in the resume JSON is the job's company.
+        if (String(result.resume && result.resume.company || '').trim()) job.company = text(result.resume.company, 250).trim();
+        job.files = result.files;job.resume = result.resume;job.status = replacing && job.status !== 'jd-received' ? job.status : 'resume-exported';job.error = '';delete job.failure;
+        // What was exported, to check the DOCX against when a browser asks for it later: the
+        // file's own digest, a fingerprint of the job description it was written from, and
+        // where the resume came from.
+        const sources = {confirmed:'you reviewed and confirmed it', matched:"ChatGPT's reply to this job's own resume request", unmatched:"the newest reply in this job's ChatGPT conversation, which could not be matched to this job's request"};
+        const source = Object.keys(sources).includes(body.source) ? body.source : '';
+        job.docxStamp = {at:now(), jd:jdStamp(job.jd), source, ...(fileStamp(job.files && job.files.docxPath) || {})};
+        if (source) logEvent(job, `Resume written from ${sources[source]}`, source === 'unmatched' ? 'attention' : 'info');
+        logEvent(job, replacing ? 'Resume replaced with the revised one (PDF and DOCX)' : 'Resume exported (PDF and DOCX)');persist();return detail(job);
+      } catch (e) {
+        // A duplicate company folder is named as what it is, on the card and in the history,
+        // and its code is kept on the way out so the browser can end the job on it.
+        const duplicate = e.code === 'DUPLICATE_FOLDER';
+        const said = duplicate ? `Duplicate company folder: ${e.message}` : `Resume export failed: ${e.message}`;
+        // No hiring company is not a failure: nothing was written, and typing one on the job
+        // is all it needs. It waits for you, and carries on by itself once you have (setCompany).
+        if (e.code === 'COMPANY_NEEDED') {
+          job.needsCompany = true;job.error = 'name the hiring company for this job';delete job.failure;
+          logEvent(job, 'Needs you: ChatGPT\'s resume names no hiring company. Type it on this job and it carries on by itself.', 'attention');
+          persist();throw fail(e.message, 409, e.code);
+        }
+        job.error = e.message;job.failure = {message:said, at:now()};logEvent(job, said, 'error');persist();
+        throw fail(e.message, e.status || 400, e.code || '');
+      } finally {busy.delete(id);}
+    }
+    if (kind === 'status') {
+      if (!['tabs-opened','tabs-ready','questions-scanned','answers-reviewed','filled'].includes(body.status)) throw fail('Invalid job status.');
+      if (job.status !== body.status) logEvent(job, STATUS_EVENTS[body.status]);
+      job.status = body.status;persist();return summary(job);
+    }
+    if (kind === 'complete') {
+      if (body.confirmed !== true) throw fail('Confirm manually that the application ended.');
+      // Ended means it went through; a job ended without a resume, or marked failed, is Failed.
+      const outcome = ['submitted','failed'].includes(body.outcome) ? body.outcome : job.files && !job.failure ? 'submitted' : 'failed';
+      // Why it ended, as the browser knows it: the site's confirmation, or what stopped the
+      // application (ChatGPT refusing to write a resume for a job that demands a clearance,
+      // onsite or hybrid attendance). A failure's reason becomes its message, so the Failed
+      // card says what happened instead of "No resume was exported".
+      const reason = text(body.reason, 300).trim();
+      job.status = 'completed';job.completedAt = now();job.outcome = outcome;
+      if (outcome === 'failed') job.failure = {message:reason || job.failure?.message || job.error || (job.files ? 'Marked failed' : 'No resume was exported'), at:now()};
+      logEvent(job, outcome === 'failed' ? `Marked failed: ${job.failure.message}` : reason ? `Submitted: ${reason}` : 'Marked ended');persist();return summary(job);
+    }
+    throw fail('Unknown operation.', 404);
+  }
+  // The screen the app is on, for the browser to open each job's window there. Only plain
+  // numbers travel: anything else is treated as "not known".
+  function screenArea(profileId) {
+    let area;try {area = appArea(profileId);} catch (_) {return null;}
+    if (!area) return null;
+    const value = key => Number.isFinite(Number(area[key])) ? Math.round(Number(area[key])) : null;
+    const [left, top, width, height] = ['left','top','width','height'].map(value);
+    return width > 0 && height > 0 && left !== null && top !== null ? {left, top, width, height} : null;
+  }
+  function clientState(client) {
+    const jobs = state.jobs.filter(j => j.connectionId === client.id);
+    // The extension shows which profile this browser runs.
+    // The cursor changes when a job is assigned or a command is queued, so a waiting extension wakes.
+    const queued = jobs.flatMap(j => pendingCommands(j).map(c => c.id)).join(',');
+    const cleanup = (state.cleanup || []).filter(item => item.connectionId === client.id).map(item => item.jobId);
+    return {client:{...safeConnection(client),profileName:profileName(client.profileId)},jobs:jobs.map(summary),cleanup,appArea:screenArea(client.profileId),...(closing ? {closing:true} : {}),
+      cursor:(jobs.at(-1)?.id || '') + (queued ? '|' + queued : '') + (cleanup.length ? '|x' + cleanup.join(',') : '')};
+  }
+  function waitForAssignment(client, res) {
+    return new Promise(resolve => {
+      const waiting = eventWaiters.get(client.id) || new Set();
+      eventWaiters.set(client.id,waiting);
+      let timer;
+      const finish = () => {
+        clearTimeout(timer);waiting.delete(finish);res.removeListener('close',finish);
+        if (!waiting.size) eventWaiters.delete(client.id);
+        resolve();
+      };
+      waiting.add(finish);res.once('close',finish);timer = setTimeout(finish,20000);
+    });
+  }
+  async function handle(req, res) {
+    const origin = req.headers.origin || '';
+    const reply = (status, data) => {res.writeHead(status, {'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
+    try {
+      if (!originPattern.test(origin) && !(req.method === 'GET' && !origin)) throw fail('Only paired Chrome extensions may use this service.', 403);
+      if (!/^127\.0\.0\.1:\d+$/.test(req.headers.host || '')) throw fail('Invalid host.', 403);
+      if (origin) res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      if (req.method === 'OPTIONS') {res.writeHead(204);res.end();return;}
+      let body = {};
+      if (req.method === 'POST') {
+        let size = 0; const chunks = [];
+        for await (const chunk of req) {size += chunk.length;if (size > 1024 * 1024) throw fail('Request too large.', 413);chunks.push(chunk);}
+        try {body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');} catch (_) {throw fail('Invalid JSON.');}
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw fail('Invalid request body.');
+      }
+      if (req.url === '/v1/pair' && req.method === 'POST') return reply(200, pair(body, origin));
+      const client = authenticate(req, origin);
+      if (req.url === '/v1/state' && req.method === 'GET') return reply(200, clientState(client));
+      // The browser has closed the windows this app had it open, and is done.
+      if (req.url === '/v1/closed' && req.method === 'POST') {
+        if (closedWaiters) {
+          closedWaiters.waiting.delete(client.id);
+          if (!closedWaiters.waiting.size) closedWaiters.done();
+        }
+        return reply(200, {ok:true});
+      }
+      // The browser closed a started-over job's tabs and forgot it.
+      if (req.url === '/v1/cleanup-done' && req.method === 'POST') {
+        state.cleanup = (state.cleanup || []).filter(item => !(item.connectionId === client.id && item.jobId === body.jobId));
+        persist();return reply(200, {ok:true});
+      }
+      const eventUrl = new URL(req.url,'http://127.0.0.1');
+      if (eventUrl.pathname === '/v1/events' && req.method === 'GET') {
+        const cursor = eventUrl.searchParams.get('after') || '';
+        if (clientState(client).cursor === cursor) await waitForAssignment(client,res);
+        if (res.destroyed) return;
+        if (!state.connections.some(c => c.id === client.id)) throw fail('Extension was unlinked.',401);
+        client.lastSeen = now();
+        return reply(200,clientState(client));
+      }
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result))?$/.exec(req.url);
+      if (!match || req.method !== (!match[2] || ['docx','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
+      return reply(200, await action(client, match[1], match[2] || 'detail', body));
+    } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
+  }
+  async function start(port = PORT) {
+    if (server) return;
+    server = http.createServer(handle);
+    server.requestTimeout = 120000;
+    await new Promise(resolve => {
+      server.once('error', e => {error = e.code === 'EADDRINUSE' ? 'Port 17373 is in use. Close the other Resume Manager instance.' : e.message;server = null;resolve();});
+      server.listen(port, '127.0.0.1', resolve);
+    });
+    return server && server.address();
+  }
+  async function stop() {if (server) {const current = server;server = null;current.closeAllConnections();await new Promise(resolve => current.close(resolve));}}
+  // Tells every browser still connected that the app is closing, so the windows it opened for
+  // this app's jobs close with it, and waits only a moment for them: a browser that does not
+  // answer leaves its windows open, which is better than holding the app from closing.
+  async function closeBrowserWindows({within = 4000} = {}) {
+    if (!server || !server.listening) return;
+    closing = true;
+    const live = state.connections.filter(client => now() - client.lastSeen < 90000).map(client => client.id);
+    if (!live.length) return;
+    const told = new Promise(resolve => {closedWaiters = {waiting:new Set(live), done:resolve};});
+    // Every browser waiting on the long poll hears it now.
+    for (const [, waiting] of eventWaiters) for (const finish of [...waiting]) finish();
+    await Promise.race([told, new Promise(resolve => setTimeout(resolve, within))]);
+    closedWaiters = null;
+  }
+  // Each exported job's resume folder and job link, so the Manage process table can show the
+  // link of resumes exported before links were saved in the folder.
+  const exportedLinks = () => state.jobs.filter(job => job.files && job.files.folder && job.url).map(job => ({folder:job.files.folder, url:job.url}));
+  return {start, stop, closeBrowserWindows, passwordSaved, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks};
+}
+module.exports = { createExtensionBridge, PORT };
