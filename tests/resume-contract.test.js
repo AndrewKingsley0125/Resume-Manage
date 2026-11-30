@@ -40,9 +40,9 @@ test('seed schema matches the selected profile', () => {
 });
 test('full prompt preserves revised instructions and injects profile only', () => {
   const prompt=buildPrompt(profile,new Date(2026,9,28));
-  for(const required of ['## 1. TASK AND CANDIDATE PROFILE','based on the candidate profile and complete job description (JD)','## 9. REQUIRED JSON OUTPUT','## 8. MANDATORY THREE-PASS REVIEW','**Professional Experience**','- Example $& Employer — Chicago, Contract, Remote, 2020 - 2026','- BS Computer Science, Example University, 2013 - 2017','[PASTE THE JOB DESCRIPTION HERE]']) assert.ok(prompt.includes(required),required);
+  for(const required of ['## 1. TASK AND CANDIDATE PROFILE','# MASTER JD-DRIVEN RESUME GENERATION ENGINE — V3','## 3. DYNAMIC ROLE CLASSIFICATION AND JD ANALYSIS','## 8. REQUIRED JSON OUTPUT','## 7. MANDATORY THREE-PASS REVIEW','**Professional Experience**','- Example $& Employer — Chicago, Contract, Remote, 2020 - 2026','- BS Computer Science, Example University, 2013 - 2017','[PASTE THE JOB DESCRIPTION HERE]']) assert.ok(prompt.includes(required),required);
   // No sample candidate's facts leak into another profile's prompt.
-  for(const forbidden of ['{{CANDIDATE_PROFILE}}','Tony Zhao','Snowflake','TruEra','Ejenta','Berkeley']) assert.ok(!prompt.includes(forbidden),forbidden);
+  for(const forbidden of ['{{CANDIDATE_PROFILE}}','Tony Zhao','Snowflake','TruEra','Ejenta','Berkeley','Derek Yu','DoorDash','First Data Corporation']) assert.ok(!prompt.includes(forbidden),forbidden);
 });
 test('optional employer roles appear in the candidate info only when supplied', () => {
   const withRole={...profile,workHistory:[{...profile.workHistory[0],role:'Staff Platform Engineer'},{company:'No Role Co',period:'2018 - 2020'}]};
