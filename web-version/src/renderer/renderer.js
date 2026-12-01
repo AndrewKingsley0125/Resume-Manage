@@ -270,6 +270,9 @@
       // Automatic mode sends nothing new while this many jobs are in Waiting on You. 0 (the
       // default) is no limit.
       autoWaitLimit: Math.min(50, Math.max(0, Math.trunc(Number(p.autoWaitLimit) || 0))),
+      // The job sites automatic mode applies to ("Workday", "Greenhouse", "Other", ...). Empty
+      // (the default): every site.
+      autoSites: Array.isArray(p.autoSites) ? [...new Set(p.autoSites.filter((s) => typeof s === 'string' && s))] : [],
       // Resume prompt source: built from the profile, or the profile's own custom prompt.
       resumePromptMode: ['custom', 'jd-driven'].includes(p.resumePromptMode) ? p.resumePromptMode : 'profile',
       customResumePrompt: typeof p.customResumePrompt === 'string' ? p.customResumePrompt : '',

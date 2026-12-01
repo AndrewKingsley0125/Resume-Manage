@@ -1478,8 +1478,11 @@
       let waiting = 0;
       for (const link of links) {
         const job = sentJob(link);
+        // Waiting on You counts every site: each waiting job holds a Chrome window open.
+        if (job && column(job) === 'waiting') waiting++;
+        // Jobs on sites not chosen in Sites are left to you, wherever they are on the board.
+        if (!siteChosen(link)) continue;
         if (!job) {unsent.push(link);continue;}
-        if (column(job) === 'waiting') waiting++;
         const spent = (autoTries.get(job.id) || 0) >= AUTO_TRIES;
         // A job automatic mode has given up on is yours now: it no longer holds a slot, so the
         // queue keeps moving.
@@ -1509,6 +1512,52 @@
       const next = sortMode() === 'site' ? unsent.slice().sort((a, b) => siteOf(a).rank - siteOf(b).rank)[0] : unsent[0];
       await sendJob(next);
     } catch (_) { /* the next round tries again */ } finally {autoBusy = false;}
+  }
+  // ---------- Sites automatic mode applies to ----------
+  // A profile can limit automatic mode to some job sites (by the system the link uses, as in
+  // Site priority; "Other" for the rest). None chosen: every site. Jobs on the other sites stay
+  // where they are for you; Send and Full auto still work on them by hand.
+  const OTHER_SITE = 'Other';
+  const siteKey = link => siteOf(link).name || OTHER_SITE;
+  const autoSites = () => (currentProfile && Array.isArray(currentProfile.autoSites) ? currentProfile.autoSites : []);
+  const siteChosen = link => !autoSites().length || autoSites().includes(siteKey(link));
+  // Every site type, easiest first as in Site priority, then Other.
+  const SITE_NAMES = [...new Set(SITES.slice().sort((a, b) => a[2] - b[2]).map(site => site[1])), OTHER_SITE];
+  let sitesPrint = '';
+  function syncSiteChoices() {
+    const list = $('extension-auto-sites-list'), shown = $('extension-auto-sites-label');
+    if (!list || !currentProfile) return;
+    const chosen = autoSites();
+    const todo = new Map();
+    for (const link of workflow.normalizeJobLinks(currentProfile.extensionJobLinks)) if (!sentJob(link)) todo.set(siteKey(link), (todo.get(siteKey(link)) || 0) + 1);
+    if (shown) shown.textContent = !chosen.length ? 'All' : chosen.length <= 2 ? chosen.join(', ') : `${chosen.length} sites`;
+    const disabled = !saveSetting || !driving;
+    // Drawn again only when something it shows changed, so a click is never lost to a redraw.
+    const print = JSON.stringify([chosen, [...todo], disabled]);
+    if (print === sitesPrint) return;
+    sitesPrint = print;
+    list.replaceChildren(...SITE_NAMES.map(name => {
+      const row = document.createElement('label');
+      row.className = 'm-0 flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-[13px] text-ink hover:bg-hover';
+      const box = document.createElement('input');
+      box.type = 'checkbox';box.value = name;box.checked = chosen.includes(name);box.disabled = disabled;box.className = 'accent-accent';
+      const title = document.createElement('span');title.className = 'flex-1';title.textContent = name === OTHER_SITE ? 'Other sites' : name;
+      const count = document.createElement('span');count.className = 'text-[12px] tabular-nums text-muted';count.textContent = todo.get(name) ? String(todo.get(name)) : '';
+      row.append(box, title, count);
+      return row;
+    }));
+  }
+  async function setAutoSites(names) {
+    const sites = SITE_NAMES.filter(name => names.includes(name));
+    try {
+      await saveSetting({autoSites:sites});
+      if (currentProfile) currentProfile.autoSites = sites;
+      syncSiteChoices();
+      $('extension-dispatch-status').textContent = sites.length
+        ? `Automatic mode applies only on ${sites.map(name => name === OTHER_SITE ? 'other sites' : name).join(', ')}. Other jobs stay in To do for you.`
+        : 'Automatic mode applies on every site.';
+      driveAutomatic();
+    } catch (error) {sitesPrint = '';syncSiteChoices();$('extension-dispatch-status').textContent = error.message;}
   }
   // The switches automatic mode decides for you: it never stops to review a resume and it
   // submits (the app enforces both, see extension-bridge.js). Yours are kept, and come back
@@ -1546,6 +1595,7 @@
     // Reading an emailed code is yours to allow, automatic mode included: it reads your mailbox.
     const codes = $('extension-email-codes');
     if (codes) {codes.checked = profile.emailCodes === true;codes.disabled = !saveSetting;}
+    syncSiteChoices();
   }
   // Whether a password is saved for this profile's job-site accounts. The password itself is
   // never read back: the screen only ever learns that one is there.
@@ -1704,6 +1754,16 @@
         driveAutomatic();
       } catch (error) {syncAutoControls();$('extension-dispatch-status').textContent = error.message;}
     });
+    // Sites: a tick or untick is saved straight away; "All sites" clears the choice.
+    $('extension-auto-sites-list')?.addEventListener('change', () => {
+      setAutoSites([...document.querySelectorAll('#extension-auto-sites-list input:checked')].map(box => box.value));
+    });
+    $('extension-auto-sites-all')?.addEventListener('click', () => setAutoSites([]));
+    const sitesMenu = $('extension-auto-sites');
+    if (sitesMenu && document.addEventListener) {
+      document.addEventListener('click', event => {if (sitesMenu.open && !sitesMenu.contains(event.target)) sitesMenu.open = false;});
+      document.addEventListener('keydown', event => {if (event.key === 'Escape' && sitesMenu.open) {sitesMenu.open = false;sitesMenu.querySelector('summary')?.focus();}});
+    }
     // The Options menu closes on a click outside it, or Escape.
     const options = $('extension-options');
     if (options && document.addEventListener) {
@@ -1832,7 +1892,7 @@
     editProfile = onEdit;
     saveSetting = onSetting || null;
     autoTries.clear();
-    waitingSeen = null;waitPaused = false;
+    waitingSeen = null;waitPaused = false;sitesPrint = '';
     driving = true;
     claimProfile().then(syncAutoControls);
     syncAutoControls();

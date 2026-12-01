@@ -444,6 +444,19 @@
                   <input id="extension-wait-limit" type="number" min="1" max="50" step="1" placeholder="-" class="w-12 rounded-md border border-line bg-elev px-1.5 py-0.5 text-center text-[13px] tabular-nums text-ink outline-none focus:border-accent disabled:opacity-50" />
                   <span>waiting</span>
                 </label>
+                <span class="h-5 w-px bg-line" aria-hidden="true"></span>
+                <!-- Which job sites automatic mode applies to. None ticked: every site. -->
+                <details id="extension-auto-sites" class="relative">
+                  <summary class="flex cursor-pointer list-none items-center gap-1 rounded-md px-1.5 py-0.5 text-[13px] text-muted hover:bg-hover hover:text-ink [&::-webkit-details-marker]:hidden" title="Which job sites automatic mode applies to. Jobs on other sites stay in To do for you. None ticked: every site.">Sites: <span id="extension-auto-sites-label" class="font-semibold text-ink">All</span> <span aria-hidden="true" class="text-[10px]">&#9662;</span></summary>
+                  <div class="absolute right-0 top-full z-30 mt-1.5 flex w-[240px] flex-col rounded-card border border-line bg-elev p-1.5 shadow-soft">
+                    <div class="flex items-center justify-between px-2 pb-1 pt-0.5">
+                      <span class="text-[12px] text-muted">Apply automatically on</span>
+                      <button type="button" id="extension-auto-sites-all" class="cursor-pointer border-0 bg-transparent p-0 text-[12px] font-semibold text-accent hover:underline">All sites</button>
+                    </div>
+                    <div id="extension-auto-sites-list" class="flex max-h-[320px] flex-col overflow-y-auto"></div>
+                    <p class="m-0 px-2 pb-0.5 pt-1.5 text-[12px] leading-snug text-muted">The number is how many To do jobs use that site. Jobs on sites left unticked stay in To do for you.</p>
+                  </div>
+                </details>
               </div>
               <span id="extension-driving-note" class="ext-driving-note rounded-full bg-lz-warning-bg px-2.5 py-0.5 text-[12px] font-semibold text-lz-warning" hidden></span>
               <!-- The on/off settings, folded into one menu. -->
