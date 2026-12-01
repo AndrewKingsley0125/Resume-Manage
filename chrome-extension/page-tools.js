@@ -1,5 +1,5 @@
 (() => {
-  const version=55;
+  const version=58;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -276,6 +276,127 @@
     const zoho = !direct && zohoLabel(el);
     if(zoho){const starred=zoho.required,result=cleanLabel(zoho.name);labelStarred=starred || labelStarred;return result;}
     return cleanLabel(direct || blockLabel || precedingText(el) || el.placeholder || el.name || el.id || 'Unlabelled field');
+  }
+  // ---------- Workday's work experience and education ----------
+  // Workday's My Experience step repeats one block per job (Job Title, Company, Location, I
+  // currently work here, From, To, Role Description) and per school (School or University,
+  // Degree, Field of Study, From, To), and its resume parser fills them in, often with the title,
+  // company and location in the wrong boxes. Each of these fields is tagged with its section
+  // ('work' or 'education'), its entry (in page order) and its part, so background.js can set
+  // them from the resume and the profile.
+  const onWorkday = () => /myworkdayjobs\.com$|myworkdaysite\.com$/.test(location.hostname);
+  const HISTORY = {
+    work: {anchor: 'title', other: 'company', heading: /^work experience\b/i, avoid: /school|university|degree|field ?of ?study|fieldofstudy/i,
+      parts: [['title',/job ?title|jobtitle/i],['company',/company|employer/i],['current',/currently ?work|currentlywork/i],
+        ['start',/\bfrom\b|start ?date|startdate/i],['end',/\bto\b|end ?date|enddate/i],['location',/location/i],['description',/description|responsibilit/i]]},
+    education: {anchor: 'school', other: 'degree', heading: /^education\b/i, avoid: /job ?title|jobtitle|company/i,
+      parts: [['school',/school|universit|institution/i],['field',/field ?of ?study|fieldofstudy|major|discipline/i],['degree',/degree/i],
+        ['start',/\bfrom\b|first ?year|firstyear|start/i],['end',/\bto\b|last ?year|lastyear|end ?date|enddate|graduat/i],['gpa',/\bgpa\b|grade ?average|overall ?result/i]]},
+  };
+  const automationHint = el => {
+    const block = el.closest('[data-automation-id^="formField-"]');
+    return [block?.getAttribute('data-automation-id') || '', el.getAttribute('data-automation-id') || '', el.id || '', el.name || ''].join(' ');
+  };
+  // Which part of a job or school entry a control is: by Workday's own ids first, then by label.
+  function historyPart(section, el, name) {
+    const parts = HISTORY[section].parts, hint = automationHint(el);
+    return parts.find(([, pattern]) => pattern.test(hint))?.[0] || parts.find(([, pattern]) => pattern.test(name || ''))?.[0] || null;
+  }
+  const experiencePart = (el, name) => historyPart('work', el, name);
+  const anchorBoxes = section => [...document.querySelectorAll('input')].filter(input => visible(input) && historyPart(section, input, label(input)) === HISTORY[section].anchor);
+  // The block of one job (or school): the nearest container holding exactly one Job Title (or
+  // School) and its Company (or Degree), and nothing of the other section.
+  function historyEntry(section, el, anchors = anchorBoxes(section)) {
+    const {other, avoid} = HISTORY[section];
+    for (let node = el.parentElement, depth = 0; node && depth < 14 && node !== document.body; node = node.parentElement, depth++) {
+      const inside = anchors.filter(anchor => node.contains(anchor));
+      if (inside.length > 1) return null;
+      if (inside.length !== 1) continue;
+      const controls = [...node.querySelectorAll('input,textarea,select,button[aria-haspopup]')];
+      if (controls.some(control => avoid.test(`${automationHint(control)} ${label(control)}`))) return null;
+      if (controls.some(control => control !== inside[0] && historyPart(section, control, label(control)) === other)) return {node, index: anchors.indexOf(inside[0])};
+    }
+    return null;
+  }
+  function experienceSlot(el, name, anchorsBySection) {
+    if (!onWorkday()) return null;
+    for (const section of Object.keys(HISTORY)) {
+      const key = historyPart(section, el, name);
+      if (!key) continue;
+      const entry = historyEntry(section, el, anchorsBySection?.[section]);
+      if (!entry) continue;
+      const words = `${el.getAttribute('data-automation-id') || ''} ${el.getAttribute('aria-label') || ''} ${name}`;
+      const part = key === 'start' || key === 'end' ? (/month/i.test(words) ? 'month' : /\bday\b|dateSectionDay/i.test(words) ? 'day' : /year/i.test(words) ? 'year' : null) : null;
+      return {section, index: entry.index, key, part};
+    }
+    return null;
+  }
+  const historyEntries = (section, anchors = anchorBoxes(section)) => anchors.map(anchor => historyEntry(section, anchor, anchors)?.node).filter(Boolean);
+  // Makes the form list `count` jobs (or schools): Add / Add Another is pressed for a missing
+  // one, and an entry beyond the resume's (the parser invents some) is deleted from the end.
+  async function setHistoryCount(section, count) {
+    if (!onWorkday() || !HISTORY[section]) return {count: 0};
+    const named = button => (text(button) || button.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    for (let guard = 0; guard < 12 && historyEntries(section).length > count; guard++) {
+      const last = historyEntries(section).at(-1);
+      const remove = [...last.querySelectorAll('button')].find(button => visible(button) && (/^(?:delete|remove)\b/i.test(named(button)) || /delete|remove/i.test(button.getAttribute('data-automation-id') || '')));
+      if (!remove) break;
+      pressButton(remove);await pause(900);
+    }
+    const topic = section === 'work' ? /work experience/i : /education/i;
+    for (let guard = 0; guard < 12 && historyEntries(section).length < count; guard++) {
+      const heading = [...document.querySelectorAll('h2,h3,h4,legend,[role="heading"]')].find(node => visible(node) && HISTORY[section].heading.test(text(node)));
+      let add = [...document.querySelectorAll('button')].find(button => visible(button) && new RegExp(`add.{0,20}${topic.source}`, 'i').test(named(button)));
+      for (let node = heading?.parentElement, depth = 0; !add && node && depth < 6 && node !== document.body; node = node.parentElement, depth++) {
+        add = [...node.querySelectorAll('button')].find(button => visible(button) && /^add(?: another)?$/i.test(named(button)));
+      }
+      if (!add) break;
+      pressButton(add);await pause(1100);
+    }
+    return {count: historyEntries(section).length};
+  }
+  // ---------- Workday's dates ----------
+  // Workday keeps a date in parts (month, day, year boxes) and only counts it once a date is chosen
+  // in its calendar: typed parts alone leave the field incomplete. Once every part has a value, the
+  // calendar is opened, moved to that year (or month), and its month (or day) card clicked.
+  const MONTH_ABBR = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+  const dateHint = box => `${box.getAttribute('data-automation-id') || ''} ${box.getAttribute('aria-label') || ''} ${box.id || ''}`;
+  async function commitWorkdayDate(el) {
+    if (!onWorkday()) return;
+    const wrap = el.closest('[data-automation-id="dateInputWrapper"]') || el.closest('[data-automation-id^="formField-"]');
+    if (!wrap) return;
+    const boxes = [...wrap.querySelectorAll('[role="spinbutton"]')];
+    const kind = box => /month/i.test(dateHint(box)) ? 'month' : /\bday\b|dateSectionDay/i.test(dateHint(box)) ? 'day' : /year/i.test(dateHint(box)) ? 'year' : '';
+    const want = {};
+    for (const box of boxes) if (kind(box)) want[kind(box)] = parseInt(box.value || box.getAttribute('aria-valuenow') || box.getAttribute('aria-valuetext') || '', 10);
+    // Not until every part is in: the year is filled last.
+    if (!Number.isFinite(want.year) || boxes.some(box => kind(box) && !Number.isFinite(want[kind(box)]))) return;
+    const button = wrap.querySelector('[data-automation-id="dateIcon"],[data-automation-id*="datePicker" i] button,button[aria-label*="calendar" i],[role="button"][aria-label*="calendar" i]');
+    if (!button || !visible(button)) return;
+    pressButton(button);await pause(600);
+    // The calendar itself, not a part of it whose name also says datePicker (its header).
+    const found = [...document.querySelectorAll('[data-automation-id*="datePicker" i],[data-automation-id*="calendar" i],[role="dialog"],[class*="calendar" i]')].filter(node => visible(node) && !node.contains(wrap));
+    const popup = found.filter(node => !found.some(other => other !== node && other.contains(node))).at(-1);
+    if (!popup) return;
+    const header = () => text(popup.querySelector('[data-automation-id*="header" i],[data-automation-id*="Label" i],[aria-live],h2,h3') || popup);
+    const yearShown = () => +((header().match(/\b(?:19|20)\d{2}\b/) || [])[0] || 0);
+    const monthShown = () => {const found = header().toLowerCase().match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/);return found ? MONTH_ABBR.indexOf(found[1]) + 1 : 0;};
+    const arrow = way => [...popup.querySelectorAll('button,[role="button"]')].find(node => visible(node) && (way === 'back' ? /previous|prev\b|back/i : /next|forward/i).test(`${node.getAttribute('aria-label') || ''} ${node.getAttribute('data-automation-id') || ''} ${node.title || ''}`));
+    const byDay = Number.isFinite(want.day);
+    for (let guard = 0; guard < 240; guard++) {
+      const year = yearShown(), month = monthShown();
+      if (!year || byDay && !month) break;
+      const shown = byDay ? year * 12 + month : year, target = byDay ? want.year * 12 + want.month : want.year;
+      if (shown === target) break;
+      const step = arrow(shown > target ? 'back' : 'forward');
+      if (!step) break;
+      pressButton(step);await pause(120);
+    }
+    const cards = [...popup.querySelectorAll('button,[role="button"],[role="gridcell"],td')].filter(card => visible(card) && !card.disabled && card.getAttribute('aria-disabled') !== 'true');
+    const card = byDay
+      ? cards.find(card => text(card) === String(want.day) && !/outside|other.?month|adjacent|disabled/i.test(`${card.className} ${card.getAttribute('data-automation-id') || ''}`))
+      : cards.find(card => {const name = text(card).toLowerCase();return name.slice(0, 3) === MONTH_ABBR[want.month - 1] || name === String(want.month);});
+    if (card) {pressButton(card);await pause(300);}
   }
   // Zoho Recruit links no label to its inputs: each field sits in a component that names it
   // (<crux-email-component cx-prop-label="Email">), and the star of a required one is in the
@@ -557,6 +678,8 @@
   }
   function scan() {
     scanned = new Map();scanUrl = location.href;scanId = crypto.randomUUID();
+    // Workday's Job Title boxes, read once: each job entry is found from them (experienceSlot).
+    const historyAnchors = onWorkday() ? {work: anchorBoxes('work'), education: anchorBoxes('education')} : null;
     const countable = el => !el.disabled && !['hidden','button','submit','reset','image'].includes(el.type) && (el.type === 'file' || visible(el)) && !el.closest(popupSelector);
     // Search and newsletter boxes are site furniture, not application questions.
     const utilityForms = new Set([...document.querySelectorAll('form')].filter(form => {
@@ -581,6 +704,9 @@
       if ((type === 'radio' || type === 'checkbox') && members.length > 1) {field.label = groupLabel(members) || el.name || field.label;if(labelStarred)field.required=true;}
       field.answered=['radio','checkbox'].includes(type)?members.some(member=>member.checked===true || member.getAttribute('aria-checked')==='true' || member.getAttribute('aria-pressed')==='true'):type==='file'?el.files?.length>0:type==='combobox'?!!(comboInput(el)?.value || singleValue(el) || multiValues(el).length):!!String(fieldText(el) || '').trim();
       field.preset=field.answered && preset(el,members,type);
+      // Workday's work-experience and education entries: which job or school, and which part.
+      const slot=experienceSlot(el,field.label,historyAnchors);
+      if(slot)field.experience=slot;
       const scannedLabel=field.label;
       if(type==='file') {
         // The label on the input is often just "Attach"; the question is on its group.
@@ -641,7 +767,13 @@
       // Choices drawn as role="checkbox" / role="radio" elements outside a radiogroup.
       if (!native && ['radio','checkbox'].includes(type) && role!=='radiogroup') {
         if (type==='radio' && el.closest('[role="radiogroup"]')) continue;
-        const same=m=>!m.matches('input') && (type==='radio'?m.getAttribute('role')==='radio':['checkbox','switch'].includes(m.getAttribute('role'))) && !handled.has(m) && visible(m) && !m.closest(popupSelector);
+        // An icon drawn for a real radio or checkbox in the same label (Jobvite: <label><i
+        // role="radio"></i><input type="radio"> Male</label>) is not a choice of its own: the real
+        // input is the question. Read as one, every such question came out twice, once with
+        // blank options nothing could answer, and auto-fill stopped on it.
+        const decoration=m=>!!m.closest('label')?.querySelector('input[type="radio"],input[type="checkbox"]');
+        if (decoration(el)) continue;
+        const same=m=>!m.matches('input') && (type==='radio'?m.getAttribute('role')==='radio':['checkbox','switch'].includes(m.getAttribute('role'))) && !handled.has(m) && !decoration(m) && visible(m) && !m.closest(popupSelector);
         const box=el.closest('fieldset,[role="group"],[data-automation-id^="formField-"],.application-question');
         let members=box?[...box.querySelectorAll(ariaChoices)].filter(same):[];
         for (let node=el.parentElement,depth=0;members.length<2 && node && depth<3 && node!==root;node=node.parentElement,depth++)members=[...node.querySelectorAll(ariaChoices)].filter(same);
@@ -659,6 +791,8 @@
       if (['checkbox','radio'].includes(type)) {
         const container = el.closest('fieldset,[role="group"],.application-question,.ashby-application-form-field-entry') || el.form || root;
         let members = el.name ? [...container.querySelectorAll('input')].filter(m => m.type === type && m.name === el.name) : namelessGroup(el, type);
+        // Each Workday job's "I currently work here" box belongs to that job alone.
+        if (type === 'checkbox' && onWorkday() && experiencePart(el, label(el)) === 'current') members = [el];
         // "Select all that apply" whose every box has its own name (Greenhouse): the fieldset holding
         // only these boxes is the question, and each box is one of its options.
         if (type === 'checkbox' && members.length === 1 && container.matches('fieldset,[role="group"]')) {
@@ -1275,7 +1409,9 @@
           entry.uploadArea=entry.uploadBox || box.closest('.file-upload,[role="group"],fieldset,.form-group') || box.parentElement;
           const transfer=new DataTransfer();transfer.items.add(new File([bytes],'resume.docx',{type:mime}));
           box.files=transfer.files;box.dispatchEvent(new Event('input',{bubbles:true}));box.dispatchEvent(new Event('change',{bubbles:true}));
-          if(box.files[0]?.name!=='resume.docx')throw new Error('The site did not keep the selected file. Upload it manually.');
+          // A site may take the file and empty its box at once (Workday does): whether it kept
+          // the file is judged by uploadFinished, from the file name the page shows.
+          if(box.files[0]?.name!=='resume.docx' && !onWorkday())throw new Error('The site did not keep the selected file. Upload it manually.');
           entry.uploadInput=box;
         } else if (field.type === 'select' || field.type === 'multiselect') {
           if(field.fillMode==='local') {
@@ -1308,6 +1444,7 @@
           if(normalized(text(el))!==normalized(item.answer))throw new Error('Site reformatted or rejected the value. Check manually.');
         } else {
           focusControl(el);setValue(el,String(item.answer));blurControl(el);
+          if(el.getAttribute('role')==='spinbutton')await commitWorkdayDate(el);
           // Input masks restyle values such as phone numbers; losing the content is the failure.
           const compact=value=>String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g,'');
           const wanted=compact(item.answer);
@@ -1396,7 +1533,8 @@
     while(busy() && Date.now()<until)await pause(200);
     if(busy())return {status:'stuck',message:'The site started uploading resume.docx but did not finish.'};
     await pause(300);
-    const nameShown=normalized(text(area())).includes('resume docx');
+    // Workday lists the uploaded file apart from its drop zone (file-upload-item).
+    const nameShown=normalized(text(area())).includes('resume docx') || [...document.querySelectorAll('[data-automation-id*="file-upload" i],[data-automation-id*="fileUpload" i]')].some(node=>visible(node) && /\bresume\.docx\b/i.test(node.textContent || ''));
     // The field itself, or the box a button revealed when the resume went in.
     const filled=entry.uploadInput?.isConnected?entry.uploadInput:entry.el;
     if(nameShown || filled.isConnected && filled.files?.[0]?.name==='resume.docx')return {status:'done'};
@@ -1823,5 +1961,5 @@
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,alive,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,alive,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
 })();

@@ -151,10 +151,10 @@ test('prompt questions carry only values that change the answer',async()=>{
   ]);
   const payload=JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n')+2));
   assert.deepEqual(payload.questions,[
-    {id:'q1',label:'First Name',answerFormat:'text',inputHints:{maxLength:255}},
+    {id:'q1',label:'First Name',answerFormat:'text',length:'short',inputHints:{maxLength:255}},
     {id:'q2',label:'Country',answerFormat:'single',options:[{id:'o1',text:'Canada'}]},
-    {id:'q3',label:'Why us?',answerFormat:'text',type:'textarea'},
-    {id:'q4',label:'School',answerFormat:'text',allowsCustomValue:true}
+    {id:'q3',label:'Why us?',answerFormat:'text',type:'textarea',length:'detailed'},
+    {id:'q4',label:'School',answerFormat:'text',length:'short',allowsCustomValue:true}
   ]);
   assert.equal(optionAnswer({label:'School',type:'combobox',answerFormat:'text',fillMode:'search',optionsStatus:'not-applicable',options:[]},'MIT'),'MIT');
 });
@@ -242,7 +242,7 @@ test('long dropdowns reach ChatGPT as plain text without their options',async()=
   const fields=[{id:'n',label:'Citizenship',type:'select',options:[],answerFormat:'text',fillMode:'local',optionsStatus:'not-applicable'}];
   const prompt=answersPrompt({profile:{applicationDetails:{}}},fields);
   const payload=JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n')+2));
-  assert.deepEqual(payload.questions,[{id:'q1',label:'Citizenship',answerFormat:'text',allowsCustomValue:true}]);
+  assert.deepEqual(payload.questions,[{id:'q1',label:'Citizenship',answerFormat:'text',length:'short',allowsCustomValue:true}]);
   assert.deepEqual(decodeReply('{"answers":[{"id":"q1","answer":"Canada"}]}',fields).answers,[{id:'n',answer:'Canada'}]);
 });
 
@@ -292,7 +292,8 @@ test('rules for situations the form does not have are left out of the prompt',as
   const build=fields=>answersPrompt({jd:'',profile:{applicationDetails:{}}},fields);
   const plain=build([{id:'n',label:'First Name',type:'text'}]);
   for(const rule of [/salaryExpectation is my/,/separatePhoneCountryCode is true/,/long dropdown/,/relatives question/,/tax-credit question/,/options array/])assert.doesNotMatch(plain,rule);
-  assert.ok(plain.slice(0,plain.lastIndexOf('\n\n')).length<1600,'instructions stay short');
+  // The answer-length rule (short / sentence / detailed) is part of every prompt with a text question.
+  assert.ok(plain.slice(0,plain.lastIndexOf('\n\n')).length<1800,'instructions stay short');
   assert.match(build([{id:'s',label:'Desired salary',type:'text'}]),/salaryExpectation is my/);
   assert.match(build([{id:'r',label:'Do you have relatives at this company?',type:'text'}]),/relatives question/);
   assert.match(build([{id:'t',label:'WOTC tax credit eligibility',type:'text'}]),/tax-credit question/);
@@ -314,7 +315,7 @@ test('grid-backed fields request text without requiring a full choice list',asyn
   const grid={id:'country',label:'Country',type:'combobox',fillMode:'text',answerFormat:'text',allowFreeText:true,options:[],optionsStatus:'not-applicable'};
   const prompt=answersPrompt({profile:{applicationDetails:{country:'United States'}}},[grid]);
   const payload=JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n')+2));
-  assert.deepEqual(payload.questions[0],{id:'q1',label:'Country',answerFormat:'text',allowsCustomValue:true});
+  assert.deepEqual(payload.questions[0],{id:'q1',label:'Country',answerFormat:'text',length:'short',allowsCustomValue:true});
   assert.equal(optionAnswer(grid,'United States'),'United States');
 });
 
@@ -729,4 +730,64 @@ test('the extension reloads itself for a new build only when no job is part-way 
   assert.ok(!jobInFlight({}));
   assert.ok(!jobInFlight({responseMonitor: {status: 'ready'}, autopilot: null, fullAuto: null, submitWatch: null, pickFields: null}));
   assert.ok(!jobInFlight({autopilot: {active: true, waiting: 'captcha'}}));
+});
+
+test('Workday: the phone goes in without +1, and work history and education come from the resume and profile', async () => {
+  const {nationalPhone, parsePeriod, splitDegree, experienceAnswers, profileAnswers, fillOnlyRequired} = await import('../chrome-extension/core.mjs');
+  for (const phone of ['+1 (415) 555-0100', '1-415-555-0100', '(415) 555-0100', '4155550100']) assert.equal(nationalPhone(phone), '4155550100');
+  assert.equal(nationalPhone('+44 20 7946 0958'), '+44 20 7946 0958');
+  // Workday's Phone Number beside its "Country Phone Code": a fact from the profile, never ChatGPT's.
+  const phoneFields = [{id: 'p', type: 'text', label: 'Phone Number', site: 'workday'}, {id: 'c', type: 'combobox', label: 'Country Phone Code', site: 'workday', options: ['United States of America (+1)']}];
+  assert.deepEqual(profileAnswers(phoneFields, {phone: '+1 (415) 555-0100'}), {answers: [{id: 'p', answer: '4155550100'}], fixed: ['p']});
+  assert.deepEqual(profileAnswers([{id: 'p', type: 'tel', label: 'Phone', site: 'greenhouse'}], {phone: '+1 (415) 555-0100'}).answers, [{id: 'p', answer: '+1 (415) 555-0100'}]);
+
+  assert.deepEqual(parsePeriod('Aug 2022 - Oct 2026'), {start: {month: 8, year: 2022}, end: {month: 10, year: 2026}, current: false});
+  assert.deepEqual(parsePeriod('08/2022 – Present'), {start: {month: 8, year: 2022}, end: null, current: true});
+  assert.deepEqual(parsePeriod('2013 - 2017'), {start: {month: null, year: 2013}, end: {month: null, year: 2017}, current: false});
+  assert.deepEqual(splitDegree("Bachelor's Degree in Computer Science"), {degree: "Bachelor's Degree", field: 'Computer Science'});
+  assert.deepEqual(splitDegree('Master of Science in Data Science'), {degree: 'Master of Science', field: 'Data Science'});
+  assert.deepEqual(splitDegree('BS Computer Science'), {degree: 'BS', field: 'Computer Science'});
+  assert.deepEqual(splitDegree('MBA'), {degree: 'MBA', field: ''});
+
+  const slot = (id, section, index, key, part = null, extra = {}) => ({id, experience: {section, index, key, part}, ...extra});
+  const fields = [
+    slot('t0', 'work', 0, 'title'), slot('c0', 'work', 0, 'company'), slot('l0', 'work', 0, 'location'),
+    slot('cur0', 'work', 0, 'current', null, {type: 'checkbox', options: ['I currently work here']}),
+    slot('sm0', 'work', 0, 'start', 'month'), slot('sy0', 'work', 0, 'start', 'year'), slot('ey0', 'work', 0, 'end', 'year'),
+    slot('cur1', 'work', 1, 'current', null, {type: 'checkbox', options: ['I currently work here']}), slot('em1', 'work', 1, 'end', 'month'),
+    slot('d1', 'work', 1, 'description'), slot('x2', 'work', 2, 'title'),
+    slot('s0', 'education', 0, 'school'), slot('g0', 'education', 0, 'degree'), slot('f0', 'education', 0, 'field'), slot('ey', 'education', 0, 'end', 'year'),
+  ];
+  const roles = [
+    {title: 'Senior Engineer', company: 'DoorDash', location: 'San Francisco, CA', period: 'Aug 2022 - Present'},
+    {title: 'Engineer', company: 'Instagram', location: '', period: 'Jun 2020 - Jul 2022', overview: 'Built **feeds**.', sentences: ['Led **ranking**.']},
+  ];
+  const education = [{degree: "Bachelor's Degree in Computer Science", institution: 'New York University', period: '2013 - 2017'}];
+  assert.deepEqual(experienceAnswers(fields, roles, education), [
+    {id: 't0', answer: 'Senior Engineer'}, {id: 'c0', answer: 'DoorDash'}, {id: 'l0', answer: 'San Francisco, CA'},
+    {id: 'cur0', answer: ['I currently work here']}, {id: 'sm0', answer: '08'}, {id: 'sy0', answer: '2022'},
+    {id: 'cur1', answer: []}, {id: 'em1', answer: '07'}, {id: 'd1', answer: 'Built feeds.\n- Led ranking.'},
+    {id: 's0', answer: 'New York University'}, {id: 'g0', answer: "Bachelor's Degree"}, {id: 'f0', answer: 'Computer Science'}, {id: 'ey', answer: '2017'},
+  ]);
+  // On Workday only the required questions are filled.
+  assert.ok(fillOnlyRequired({site: 'workday', required: false}));
+  assert.ok(!fillOnlyRequired({site: 'workday', required: true}));
+  assert.ok(!fillOnlyRequired({site: 'greenhouse', required: false}));
+});
+
+test('each text question tells ChatGPT how long its answer is: salary and eligibility take the fact alone', async () => {
+  const {answerLength, answersPrompt} = await import('../chrome-extension/core.mjs');
+  const q = (label, type = 'text', extra = {}) => ({id: label, label, type, ...extra});
+  const short = ['What are your salary expectations?', 'Desired compensation', 'Are you legally authorized to work in the United States?',
+    'What is your citizenship status?', 'Will you now or in the future require sponsorship?', 'When can you start?', 'How did you hear about us?',
+    'Are you willing to travel 25% of the time?', 'What is your current location?', 'First Name', 'School'];
+  for (const label of short) assert.equal(answerLength(q(label, 'textarea')), 'short', label);
+  assert.equal(answerLength(q('Why are you interested in this role?', 'textarea')), 'detailed');
+  assert.equal(answerLength(q('Describe a project where you improved latency.', 'textarea')), 'detailed');
+  assert.equal(answerLength(q('Additional information', 'textarea')), 'sentence');
+  assert.equal(answerLength({label: 'Gender', type: 'radio', options: ['Male', 'Female']}), null);
+  // "Two or three sentences" is for the detailed questions only.
+  const prompt = answersPrompt({profile: {applicationDetails: {}}}, [q('Desired salary', 'textarea'), q('Why us?', 'textarea')]);
+  assert.match(prompt, /Questions with length "detailed"/);
+  assert.match(prompt, /eligibility answers are always short/);
 });

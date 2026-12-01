@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, mailCode, pickCodeMail, jobInFlight, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, mailCode, pickCodeMail, jobInFlight, experienceAnswers, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -1162,6 +1162,17 @@ async function autoFillPage(id) {
     }
     await scanQuestions(id,{auto:true});
     let current=await getRun(id);
+    // A page still being drawn (Workday after Apply, after signing in, or between steps) has no
+    // questions yet. It is given a few seconds before it is taken for the last page, and a sign-in
+    // or code screen that appears meanwhile is handled as on the way in.
+    for(let tries=0;tries<8 && !(current.fields || []).length;tries++) {
+      await new Promise(resolve=>setTimeout(resolve,1500));
+      await waitComplete(current.jobTabId).catch(()=>{});
+      await page(current.jobTabId,'settled').catch(()=>{});
+      if(await pageBlocker(current))return autoFillPage(id);
+      await scanQuestions(id,{auto:true});
+      current=await getRun(id);
+    }
     if(current.autopilot.previousPage && current.autopilot.previousPage===pageSignature(current.fields)) {
       await saveRun(id,{autopilot:{...current.autopilot,note:'Clicked Next, but the form did not move on. Check the errors it shows.'}});
       return finishAutoFill(id,{closing:'Fix those, then click Auto-fill again.'});
@@ -1195,8 +1206,58 @@ async function autoFillPage(id) {
       await saveRun(id,{autopilot:{...current.autopilot,note}});
       if(note)break;
     }
+    await correctExperience(id);
     return await autoFillStep(id);
   }catch(error){await saveRun(id,{autopilot:null});throw error;}
+}
+// Workday's My Experience: its resume parser's entries are replaced with the jobs the resume shows
+// (title, company, location, dates, current job, description) and the schools in the profile
+// (school, degree, field of study, years), one entry each, before anything else on the page is
+// filled. Only what Workday requires, or already filled in itself, is set: an optional box it
+// left empty stays empty, and "I currently work here" always matches the job (it decides whether
+// an end date is asked for). Once per page. What could not be set stops the page before Next, so
+// wrong history is never sent on.
+async function correctExperience(id) {
+  let run=await getRun(id);
+  const tagged=()=>(run.fields || []).filter(field=>field.experience);
+  if(!tagged().length || run.experienceSetOn===pageKeyOf(run))return;
+  const job=await request(jobPath(id)).catch(()=>null);
+  const lists={work:Array.isArray(job?.experience)?job.experience:[], education:(Array.isArray(job?.profile?.education)?job.profile.education:[]).filter(school=>school && (school.institution || school.degree))};
+  if(!lists.work.length && !lists.education.length)return;
+  const say=message=>chrome.runtime.sendMessage({event:'fill-progress',id,message}).catch(()=>{});
+  const frameId=tagged()[0].frameId;
+  let recount=false;
+  for(const section of ['work','education']) {
+    const shown=new Set(tagged().filter(field=>field.experience.section===section).map(field=>field.experience.index)).size;
+    if(!shown || !lists[section].length || shown===lists[section].length)continue;
+    const made=await page(run.jobTabId,'setHistoryCount',[section,lists[section].length],frameId).catch(()=>null);
+    recount=true;
+    if(made && made.count!==lists[section].length)say(`${section==='work'?'Work experience':'Education'}: the form has ${made.count} entr${made.count===1?'y':'ies'} and ${section==='work'?'the resume':'the profile'} ${lists[section].length}. Check them on the page.`);
+  }
+  if(recount) {
+    await page(run.jobTabId,'settled',[],frameId).catch(()=>{});
+    await scanQuestions(id,{auto:true});
+    run=await getRun(id);
+  }
+  const wanted=field=>field.required || field.answered || field.experience.key==='current';
+  const answers=experienceAnswers(run.fields.filter(field=>field.experience && wanted(field)),lists.work,lists.education);
+  const items=answers.map(item=>{const field=run.fields.find(f=>f.id===item.id);return {field,item:{...field,id:field.localId,answer:item.answer}};});
+  const failed=[];
+  for(const frame of [...new Set(items.map(({field})=>field.frameId))]) {
+    const group=items.filter(({field})=>field.frameId===frame);
+    const results=await page(run.jobTabId,'fill',[group.map(({item})=>item)],frame).catch(error=>group.map(()=>({error:error.message})));
+    results.forEach((result,index)=>{
+      const field=group[index].field;
+      if(result?.error)failed.push({label:`${field.label} (${field.experience.section==='work'?'job':'school'} ${field.experience.index+1})`,error:result.error});
+    });
+  }
+  await saveRun(id,{experienceSetOn:pageKeyOf(run)});
+  const current=await getRun(id);
+  if(failed.length && current.autopilot?.active)await saveRun(id,{autopilot:{...current.autopilot,failed:[...current.autopilot.failed,...failed]}});
+  const counted=[lists.work.length && `${lists.work.length} job${lists.work.length===1?'':'s'}`,lists.education.length && `${lists.education.length} school${lists.education.length===1?'':'s'}`].filter(Boolean).join(' and ');
+  say(`Work history set from the resume and profile: ${counted}${failed.length?`; ${failed.length} field${failed.length===1?'':'s'} could not be set`:''}.`);
+  await page(run.jobTabId,'settled',[],frameId).catch(()=>{});
+  await scanQuestions(id,{auto:true});
 }
 async function autoFillStep(id) {
   const run=await getRun(id),autopilot=run.autopilot;
@@ -1207,12 +1268,12 @@ async function autoFillStep(id) {
   // a dropdown that starts on a real option, does not count. Read from the page now, so
   // what you typed while ChatGPT was answering counts too.
   const filled=await filledNow(run),hasValue=field=>filled.has(field.id)?filled.get(field.id):answeredByYou(field);
-  const unasked=recalled.unasked.filter(fieldId=>{const field=(run.fields || []).find(item=>item.id===fieldId);return !field || !hasValue(field);});
+  const unasked=recalled.unasked.filter(fieldId=>{const field=(run.fields || []).find(item=>item.id===fieldId);return !field || !hasValue(field) && !fillOnlyRequired(field);});
   // Answers already known (profile, saved site answers, earlier replies) are filled first,
   // without waiting for ChatGPT. Questions they reveal are then asked together with the rest,
   // in one ChatGPT round instead of two.
   const attempted=new Set(autopilot.attempted);
-  const due=field=>!attempted.has(`${field.pageUrl}|${outcomeKey(field)}`) && !hasValue(field);
+  const due=field=>!attempted.has(`${field.pageUrl}|${outcomeKey(field)}`) && !hasValue(field) && !fillOnlyRequired(field);
   const requested=answerableQuestions(run.fields).filter(field=>!field.manualOnly && field.type!=='file' && due(field)).map(field=>({id:field.id,answer:recalled.answers.find(item=>item.id===field.id)?.answer})).filter(item=>item.answer!=null && item.answer!=='');
   if(requested.length) {
     await request(jobPath(id)+'/status',{status:'answers-reviewed'});
@@ -1344,7 +1405,7 @@ async function lastPage(id,run,frameId) {
 async function finishAutoFill(id,{submitted=null,closing='This is the last page Auto-fill can reach. Check the form, then click Submit yourself.'}={}) {
   const run=await getRun(id),autopilot=run.autopilot || {filled:0,failed:[],note:''};
   const recalled=currentAnswers(run);
-  const blank=answerableQuestions(run.fields || []).filter(field=>!field.manualOnly && !answeredByYou(field) && (recalled.answers.find(item=>item.id===field.id)?.answer ?? '')==='').map(field=>field.label);
+  const blank=answerableQuestions(run.fields || []).filter(field=>!field.manualOnly && !fillOnlyRequired(field) && !answeredByYou(field) && (recalled.answers.find(item=>item.id===field.id)?.answer ?? '')==='').map(field=>field.label);
   const manual=(run.fields || []).filter(field=>field.manualOnly).map(field=>field.noQuestionText?`${field.label} (its question text could not be read)`:field.label);
   const parts=[`Auto-fill finished: ${autopilot.filled} field${autopilot.filled===1?'':'s'} filled.`];
   if(autopilot.note)parts.push(autopilot.note);

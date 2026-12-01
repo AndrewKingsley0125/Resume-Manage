@@ -206,14 +206,29 @@ const CONTACT=[
   ['linkedin',/\blinkedin\b/],
   ['github',/\bgithub\b/],
 ];
+// A separate box for the phone's country code: "Country Code", "Dial Code", or Workday's
+// "Country Phone Code".
+const PHONE_CODE=/country\s*(?:phone\s*)?code|dial(?:ing)?\s*code|phone\s*(?:country\s*)?code/i;
+// The phone number without its country code, for a form that asks for the code separately
+// (Workday rejects "+1 415 555 0100" in Phone Number; it wants 4155550100). The North American +1
+// is taken off; other numbers lose only a leading "+1 ", otherwise they are kept as written.
+export function nationalPhone(phone) {
+  const raw=String(phone || '').trim();
+  if(!raw)return null;
+  const digits=raw.replace(/\D/g,'');
+  if(digits.length===11 && digits.startsWith('1'))return digits.slice(1);
+  if(digits.length===10 && !raw.startsWith('+'))return digits;
+  return raw.startsWith('+')?raw.replace(/^\+\s*1[\s.-]+/,'').trim():raw;
+}
 const SCHOOL=/^(?:school|school name|university|college|institution|school or university|university or college|name of (?:school|university|institution))$/;
 const yearsOf=period=>String(period || '').match(/\b(?:19|20)\d{2}\b/g) || [];
 function contactKind(field,fields) {
   if(answerFormat(field)!=='text' || field.fillMode)return null;
   const label=norm(field.label);
   if(field.type==='email')return 'email';
-  // With a separate country-code box the number must lose its prefix: ChatGPT does that.
-  if(field.type==='tel' || CONTACT.find(([key])=>key==='phone')[1].test(label))return fields.some(other=>/country\s*code|dial(?:ing)?\s*code/i.test(other.label || ''))?null:'phone';
+  // With a separate country-code box, or on Workday (whose Phone Number never takes the code),
+  // the number goes in without its country code.
+  if(field.type==='tel' || CONTACT.find(([key])=>key==='phone')[1].test(label))return field.site==='workday' || fields.some(other=>PHONE_CODE.test(other.label || ''))?'phoneNational':'phone';
   return CONTACT.find(([,pattern])=>pattern.test(label))?.[0] || null;
 }
 // ---- Agreements, consents and signatures --------------------------------------
@@ -303,7 +318,7 @@ export function profileAnswers(fields,profile={}) {
     }
     const contact=contactKind(field,fields);
     if(contact) {
-      const answer=contact==='fullName'?[value('firstName'),value('lastName')].filter(Boolean).join(' ') || null:value(contact);
+      const answer=contact==='fullName'?[value('firstName'),value('lastName')].filter(Boolean).join(' ') || null:contact==='phoneNational'?nationalPhone(value('phone')):value(contact);
       fixed.push(field.id);answers.push({id:field.id,answer});continue;
     }
     const agreed=agreementAnswer(field,profile);
@@ -339,6 +354,8 @@ function siteKeys(fields) {
 }
 function savable(field,company) {
   const label=norm(field.label);
+  // A work-experience entry (Workday's Job Title, Company, ...) holds one job of this resume.
+  if(field.experience)return false;
   if(!label || field.type==='textarea' || SALARY_QUESTION.test(field.label) || SIGN_DATE.test(label))return false;
   return !(company.length>=3 && ` ${label} `.includes(` ${company} `));
 }
@@ -424,7 +441,7 @@ export function recallSiteAnswers(fields,book,basis) {
   if(!book)return {fields,answers:[]};
   const keys=siteKeys(fields),answerable=new Set(answerableQuestions(fields).map(field=>field.id)),answers=[];
   const restored=fields.map(field=>{
-    const key=keys.get(field.id),entry=answerable.has(field.id) && book.answers?.[key];
+    const key=keys.get(field.id),entry=answerable.has(field.id) && !field.experience && book.answers?.[key];
     if(!entry || !entryCurrent(book,entry,basis) || entryJobs(book,key,entry)<SITE_DEFAULT_JOBS)return field;
     const props=Object.fromEntries(keptProps.filter(name=>entry[name]!==undefined && field[name]===undefined).map(name=>[name,entry[name]]));
     const next={...field,...props},answer=optionAnswer(next,entry.answer);
@@ -558,14 +575,36 @@ function salaryContext(job,questions) {
   const annual=expectedPay(job.jd,job.profile,'year'),hourly=expectedPay(job.jd,job.profile,'hour');
   return {annual:annual.text,annualAmount:annual.amount,hourly:hourly.text,hourlyAmount:hourly.amount,...(annual.postedMaximum?{annualPostedMaximum:annual.postedMaximum}:{}),...(hourly.postedMaximum?{hourlyPostedMaximum:hourly.postedMaximum}:{})};
 }
+// How long a text answer should be, so a salary or work-authorization box gets the fact alone and
+// only a real narrative question gets sentences:
+//   'short'    a few words, the fact alone ("U.S. Citizen", "$150,000", "Immediately", "Yes")
+//   'sentence' one brief sentence
+//   'detailed' two or three sentences (experience, motivation and other narrative questions)
+// A big text box alone does not make a question an essay: what it asks decides.
+const SHORT_ANSWER=/salary|compensation|\bpay\b|hourly rate|rate expectation|desired (?:pay|rate)|authori[sz]ed to work|work authori[sz]ation|legally (?:authori[sz]ed|eligible|permitted|able)|eligib(?:le|ility)|citizen|\bvisa\b|sponsor|immigration|clearance|notice period|start date|when can you start|availab(?:le|ility) to (?:start|begin)|earliest|how did you (?:hear|learn|find)|referr|\bsource\b|years of (?:\w+ )?experience|how many years|\blocation\b|\bcity\b|\bstate\b|zip|postal|\bcountry\b|address|relocat|time ?zone|linkedin|github|portfolio|website|\burl\b|pronoun|preferred name|current (?:job )?(?:title|employer|company)|\bgpa\b|language|\bname\b|e-?mail|phone|school|universit|college|degree|major|discipline|field of study|\btitle\b|employer|\bcompany\b/i;
+const DETAILED_ANSWER=/describe|tell (?:us|me)|explain|walk (?:us|me) through|\bexample\b|a time (?:when|you)|\bwhy\b|what (?:excites|interests|motivates|draws|attracts)|cover letter|accomplish|achievement|\bproject\b|your approach|challeng|how (?:would|do|did) you|motivat|interest(?:ed)? in (?:this|the|our)|\bsummar/i;
+const ASKS_DETAILS=/\b(?:describe|explain|details?|tell us|walk us through|elaborate|list)\b/i;
+export function answerLength(field) {
+  if(answerFormat(field)!=='text')return null;
+  const label=questionPart(field.label || '');
+  if(['number','date','month','email','tel','url'].includes(field.type))return 'short';
+  if(SHORT_ANSWER.test(label) && !ASKS_DETAILS.test(label))return 'short';
+  if(DETAILED_ANSWER.test(label))return 'detailed';
+  const max=Number(field.inputHints?.maxLength);
+  if(max>0 && max<=100)return 'short';
+  // A plain yes/no question asked in a text box ("Are you willing to travel?").
+  if(/^(?:are|do|does|will|have|has|can|is|did|would|were|was)\b/i.test(label.trim()) && !ASKS_DETAILS.test(label))return 'short';
+  return 'sentence';
+}
 export function answersPrompt(job, fields, allFields = fields) {
   const asked=answerableQuestions(fields),labels=asked.map(field=>field.label || '').join('\n');
   const salary=salaryContext(job,asked);
-  const separatePhoneCode=allFields.some(field=>/country\s*code|dial(?:ing)?\s*code/i.test(field.label || ''));
+  const separatePhoneCode=allFields.some(field=>PHONE_CODE.test(field.label || ''));
   const hasChoices=asked.some(field=>answerFormat(field)!=='text');
   const hasLongDropdowns=asked.some(field=>field.allowFreeText || ['search','local'].includes(field.fillMode));
   // Essay boxes, or text questions that ask for a story about past work.
-  const narrative=asked.some(field=>field.type==='textarea' || answerFormat(field)==='text' && /\b(?:describe|tell us|explain|walk us through|share|example|a time when|why (?:do|are|would)|what (?:excites|interests|motivates))\b/i.test(field.label || ''));
+  const narrative=asked.some(field=>answerLength(field)==='detailed');
+  const textAnswers=asked.some(field=>answerLength(field));
   const preferences=(job.profile.applicationDetails?.answerPrompt || '').trim();
   // Rules for situations this form doesn't have only make the message longer.
   return [
@@ -574,7 +613,8 @@ export function answersPrompt(job, fields, allFields = fields) {
     'Every other question: give the answer most favorable to my application. Questions about willingness, ability, availability or comfort (relocation, travel, schedule, overtime, on-site work, background check, drug screen) and about skills or experience the resume or JD supports: answer yes. Consents, acknowledgements, agreements, terms, privacy notices and certifications that my answers are true: agree, consent or acknowledge, never "do not consent" or "decline". A fact personalInfo supplies always wins over this rule.',
     /\b(?:age|sexual orientation|orientation|lgbt\w*|communit(?:y|ies)|neurodiver\w*|parent|caregiver|refugee|immigrant|religio\w*|identify)\b/i.test(labels)?`Voluntary self-identification questions about facts personalInfo does not supply (${personalContext(job.profile,asked).age?'':'age, '}sexual orientation, communities you belong to, religion and similar): choose the option that declines to answer ("I prefer not to answer", "Decline to self-identify") when the question has one; otherwise return null. Never pick an identity for me.`:'',
     personalContext(job.profile,asked).age?'personalInfo.dateOfBirth and personalInfo.age are my real date of birth and the age it works out to today: answer date-of-birth, birth-year, age and age-range questions from them, never null and never "prefer not to answer". For an age range choose the option whose range contains personalInfo.age; for a date box follow its inputHints format, and give only the year when the question asks for a birth year.':'',
-    narrative?'Experience, project and other narrative questions: always answer, never null. Write as a senior engineer describing one specific, high-impact, uncommon piece of work that shows judgment and ownership, not a routine task; for motivation questions, tie a concrete piece of that work to this role. Base it on the resume and JD, and include every detail the question asks for (tools, scale, the exact metric and how it moved). Sound like a person talking to a peer: plain words, varied rhythm, no buzzwords, lists, em dashes, restating the question or closing summary. Two or three sentences.':'',
+    textAnswers?'Text answers keep to their length. short: the fact alone, a few words, never explained ("U.S. Citizen", "Yes", "$150,000"); eligibility answers are always short. sentence: one brief sentence. detailed: see below.':'',
+    narrative?'Questions with length "detailed" (experience, project, motivation and other narrative questions): always answer, never null. Write as a senior engineer describing one specific, high-impact, uncommon piece of work that shows judgment and ownership, not a routine task; for motivation questions, tie a concrete piece of that work to this role. Base it on the resume and JD, and include every detail the question asks for (tools, scale, the exact metric and how it moved). Sound like a person talking to a peer: plain words, varied rhythm, no buzzwords, lists, em dashes, restating the question or closing summary. Two or three sentences.':'',
     preferences?`My writing preferences, for narrative questions only:\n${preferences}`:'',
     salary?'formContext.salaryExpectation is my expected pay. Use it for every pay question: annual for yearly, hourly for hourly. The answer is the figure alone, such as "$150,000" or "$75/hour", even in a long text box: no other words, never "negotiable", "flexible", "open to discussion", "depending on experience", bonus, equity, benefits or total package. Number fields: digits only, from annualAmount or hourlyAmount. Choices: the range containing the amount, or the closest. Separate minimum and maximum boxes: the amount and the posted maximum, or the same amount if none is posted.':'',
     personalContext(job.profile,asked).education?"personalInfo.education is in form order: the first School, Degree and Discipline questions are the first entry, the next ones the second. Match each to the closest choice for its level and field, such as Master's Degree for Master of Science.":'',
@@ -591,6 +631,8 @@ export function answersPrompt(job, fields, allFields = fields) {
       const question={id:`q${index+1}`,label:field.label,answerFormat:format};
       // Only send what changes the answer; defaults and empty values are noise.
       if(['textarea','number','date','month','tel','email','url'].includes(field.type))question.type=field.type;
+      const length=answerLength(field);
+      if(length)question.length=length;
       if(options.length)question.options=options;
       const optionsStatus=format==='text'?'':field.optionsStatus || (options.length?'complete':'unavailable');
       if(optionsStatus && optionsStatus!=='complete')question.optionsStatus=optionsStatus;
@@ -1012,3 +1054,70 @@ export function jobInFlight(run = {}) {
   return !!(run && (run.responseMonitor?.status === 'waiting' || (run.autopilot?.active && !run.autopilot.waiting)
     || run.fullAuto?.active || run.submitWatch || run.pickFields?.length));
 }
+
+// ---------- Work history on the form (Workday's My Experience) ----------
+// Workday's resume parser fills its work-experience entries itself and often puts the title,
+// company and location in the wrong boxes. Each field of an entry is tagged by page-tools.js
+// with {index, key, part}; these give the values the resume shows instead.
+const MONTH_NAMES=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+// "Aug 2022 - Oct 2026", "08/2022 - Present", "2020 - 2022": {start, end, current}, each date
+// {month (1-12, or null when only a year is given), year}.
+export function parsePeriod(period) {
+  const found=[...String(period || '').matchAll(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s*((?:19|20)\d{2})\b|\b(\d{1,2})\s*\/\s*((?:19|20)\d{2})\b|\b((?:19|20)\d{2})\b|\b(present|current|now|today|ongoing)\b/gi)];
+  const dates=found.map(m=>m[6]?{current:true}:m[1]?{month:MONTH_NAMES.indexOf(m[1].toLowerCase())+1,year:+m[2]}:m[3]?{month:+m[3],year:+m[4]}:{month:null,year:+m[5]});
+  const start=dates[0] && !dates[0].current?dates[0]:null;
+  const current=!!dates[1]?.current;
+  const end=dates[1] && !dates[1].current?dates[1]:null;
+  return {start,end,current};
+}
+const plainText=value=>String(value || '').replace(/\*\*/g,'').replace(/[ \t]+/g,' ').trim();
+// A profile degree split into the degree itself and its field of study, as Workday asks for
+// them: "Bachelor's Degree in Computer Science" -> {degree: "Bachelor's Degree", field: "Computer
+// Science"}; "Master of Science in Data Science" -> "Master of Science" / "Data Science";
+// "BS Computer Science" -> "BS" / "Computer Science"; "MBA" -> "MBA" / "".
+export function splitDegree(value) {
+  const text=plainText(value).replace(/\s*,\s*$/,'');
+  const inField=/^(.*?\b(?:degree|bachelor'?s?|master'?s?|associate'?s?|doctor(?:ate)?|ph\.?\s?d\.?|diploma|certificate|of (?:science|arts|engineering|business administration|fine arts|technology|applied science)))\s+in\s+(.+)$/i.exec(text);
+  if(inField)return {degree:inField[1].trim(),field:inField[2].trim()};
+  const short=/^((?:b|m)\.?\s?(?:s|a|sc|eng|tech|e)\.?|ph\.?\s?d\.?|mba|mfa|bfa|bba|ms|ma|bs|ba|beng|meng|btech|mtech|associate|bachelor'?s?|master'?s?)\s+(?:in\s+|of\s+)?(.+)$/i.exec(text);
+  if(short)return {degree:short[1].trim(),field:short[2].trim()};
+  return {degree:text,field:''};
+}
+// The answers for the form's work-experience and education fields: [{id, answer}]. `roles` are
+// the jobs the resume shows and `education` the profile's schools, each in the order the form
+// lists its entries. A part with no value is left as it is; "I currently work here" is ticked or
+// cleared to match the job.
+export function experienceAnswers(fields, roles, education=[]) {
+  const out=[];
+  const dateAnswer=(date,part)=>!date?null:part==='month'?(date.month?pad(date.month):null):part==='year'?String(date.year):part==='day'?null:date.month?`${pad(date.month)}/${date.year}`:String(date.year);
+  for(const field of fields || []) {
+    const slot=field.experience;
+    if(!slot)continue;
+    let answer=null;
+    if(slot.section==='education') {
+      const school=(education || [])[slot.index];
+      if(!school)continue;
+      const {degree,field:study}=splitDegree(school.degree);
+      const dates=parsePeriod(school.period);
+      if(slot.key==='school')answer=plainText(school.institution) || null;
+      else if(slot.key==='degree')answer=degree || null;
+      else if(slot.key==='field')answer=study || null;
+      else if(slot.key==='start' || slot.key==='end')answer=dateAnswer(slot.key==='start'?dates.start:dates.end,slot.part || 'year');
+    } else {
+      const role=(roles || [])[slot.index];
+      if(!role)continue;
+      const dates=parsePeriod(role.period);
+      if(slot.key==='title')answer=plainText(role.title) || null;
+      else if(slot.key==='company')answer=plainText(role.company) || null;
+      else if(slot.key==='location')answer=plainText(role.location) || null;
+      else if(slot.key==='description')answer=[plainText(role.overview),...(role.sentences || []).map(line=>`- ${plainText(line)}`)].filter(line=>line && line!=='- ').join('\n') || null;
+      else if(slot.key==='current') {
+        if(field.type==='checkbox' && (field.options || []).length===1)answer=dates.current?[field.options[0]]:[];
+      } else if(slot.key==='start' || slot.key==='end')answer=dateAnswer(slot.key==='start'?dates.start:dates.current?null:dates.end,slot.part);
+    }
+    if(answer!=null)out.push({id:field.id,answer});
+  }
+  return out;
+}
+// On Workday only the questions it requires are answered: an optional one is left empty.
+export const fillOnlyRequired=field=>field?.site==='workday' && !field.required;

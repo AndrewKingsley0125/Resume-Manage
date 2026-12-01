@@ -23,8 +23,11 @@ test('contact details come only from the profile, and missing ones stay blank in
   const byId=Object.fromEntries(answers.map(item=>[item.id,item.answer]));
   assert.deepEqual(fixed,['f','e','p','l']);
   assert.equal(byId.f,'Tony');assert.equal(byId.e,null);assert.equal(byId.l,null);assert.equal(byId.p,'+1 (856) 219-0503');
-  // A separate country-code box needs the number without its prefix, which ChatGPT handles.
-  assert.ok(!profileAnswers([{id:'p',label:'Phone',type:'tel'},{id:'c',label:'Country code',type:'select',options:['+1']}],tonyProfile).fixed.includes('p'));
+  // A separate country-code box (or Workday's "Country Phone Code") takes the number without its
+  // prefix, straight from the profile.
+  const coded=profileAnswers([{id:'p',label:'Phone',type:'tel'},{id:'c',label:'Country code',type:'select',options:['+1']}],{...tonyProfile,phone:'+1 (415) 555-0100'});
+  assert.ok(coded.fixed.includes('p'));
+  assert.equal(coded.answers.find(a=>a.id==='p').answer,'4155550100');
   assert.equal(profileAnswers([{id:'x',label:'Phone extension',type:'text'}],tonyProfile).fixed.length,0);
 });
 

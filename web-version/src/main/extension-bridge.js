@@ -208,6 +208,18 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       return Resume.experience(profile, job.resume).map(role => ({company:role.company, role:role.title, period:role.period, location:role.location, workType:role.workType, workArrangement:role.workArrangement}));
     } catch (_) {return profile.jdWorkHistory || '';}
   }
+  // The jobs the resume shows, newest first: title, company, location, period, overview and
+  // bullets. A form that asks for work history entry by entry (Workday's My Experience) is set
+  // from these, so it matches the resume sent with the application. Before a resume exists, the
+  // profile's own work history.
+  function experienceFor(profile, job) {
+    if (!profile) return [];
+    try {
+      const roles = job && job.resume ? Resume.experience(profile, job.resume)
+        : Resume.workOf(profile).map(w => ({company:w.company || '', title:w.role || w.title || '', location:w.location || '', period:w.period || '', overview:'', sentences:[]}));
+      return roles.map(role => ({company:role.company || '', title:role.title || '', location:role.location || '', period:role.period || '', overview:role.overview || '', sentences:role.sentences || []}));
+    } catch (_) {return [];}
+  }
   function questionProfile(profile, job) {
     return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','workHistory','education','certifications','customAnswers'].map(key => [key,key === 'workHistory' ? workHistoryFor(profile, job) : profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
   }
@@ -226,7 +238,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // switches are therefore forced while it is on, whatever the profile has saved, so turning
     // it off brings the saved settings back.
     const hands = autoPilot(profile) > 0;
-    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile, job), resume:job.resume || null,
+    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile, job), experience:experienceFor(profile, job), resume:job.resume || null,
       // Automatic mode opens a job's window behind yours without the focus; otherwise in front.
       automatic:hands,
       fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,
