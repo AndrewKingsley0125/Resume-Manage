@@ -1,5 +1,5 @@
 (() => {
-  const version=58;
+  const version=59;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -730,7 +730,11 @@
       // so a resume you (or the site) already attached is seen by its file name next to the field.
       if(field.resumeUpload && !field.answered) {
         const area=el.closest('.file-upload,[role="group"],fieldset,.form-group') || el.parentElement;
-        field.answered=/(?:^|[\s"'(])\w[\w\-()]*\.(?:pdf|docx?|rtf|odt)\b/i.test(area?.innerText || '');
+        const fileName=/(?:^|[\s"'(])\w[\w\-()]*\.(?:pdf|docx?|rtf|odt)\b/i;
+        field.answered=fileName.test(area?.innerText || '');
+        // Workday lists an uploaded file outside the upload box, under its own automation id.
+        if(!field.answered && onWorkday())field.answered=[...document.querySelectorAll('[data-automation-id*="file-upload" i],[data-automation-id*="fileUpload" i]')]
+          .some(node=>!node.contains(el) && visible(node) && fileName.test(node.innerText || '') && !/\buploading\b/i.test(node.innerText || ''));
       }
       // Only the question itself counts: "Are you employed by X? By answering Yes, I consent to
       // texts..." asks about employment, while "Do you consent to ...?" is yours to answer.
@@ -1527,14 +1531,24 @@
     if(!entry)return {status:'failed',message:'The upload field changed. Check it on the form.'};
     const area=()=>entry.uploadArea?.isConnected?entry.uploadArea:document.body;
     const progress='[role="progressbar"],progress,[class*="progress" i]';
+    // A page-wide search also finds bars that have nothing to do with the upload, such as
+    // Workday's step tracker, so a file the site lists as uploaded settles it.
     const busy=()=>[...area().querySelectorAll(progress)].some(visible);
+    // Workday lists the uploaded file apart from its drop zone (file-upload-item): first as
+    // uploading, then as "Successfully Uploaded!".
+    const listed=()=>[...document.querySelectorAll('[data-automation-id*="file-upload" i],[data-automation-id*="fileUpload" i]')]
+      .filter(node=>visible(node) && /\bresume\.docx\b/i.test(node.textContent || ''));
+    const listedDone=()=>{
+      const nodes=listed();
+      return nodes.some(node=>/successfully uploaded|upload(?:ed)? (?:complete|successful)/i.test(node.textContent || '')) ||
+        nodes.length>0 && !nodes.some(node=>/\buploading\b/i.test(node.textContent || ''));
+    };
     await pause(300);
     const until=Date.now()+ms;
-    while(busy() && Date.now()<until)await pause(200);
-    if(busy())return {status:'stuck',message:'The site started uploading resume.docx but did not finish.'};
+    while(busy() && !listedDone() && Date.now()<until)await pause(200);
+    if(busy() && !listedDone())return {status:'stuck',message:'The site started uploading resume.docx but did not finish.'};
     await pause(300);
-    // Workday lists the uploaded file apart from its drop zone (file-upload-item).
-    const nameShown=normalized(text(area())).includes('resume docx') || [...document.querySelectorAll('[data-automation-id*="file-upload" i],[data-automation-id*="fileUpload" i]')].some(node=>visible(node) && /\bresume\.docx\b/i.test(node.textContent || ''));
+    const nameShown=normalized(text(area())).includes('resume docx') || listedDone();
     // The field itself, or the box a button revealed when the resume went in.
     const filled=entry.uploadInput?.isConnected?entry.uploadInput:entry.el;
     if(nameShown || filled.isConnected && filled.files?.[0]?.name==='resume.docx')return {status:'done'};

@@ -220,6 +220,16 @@ export function nationalPhone(phone) {
   if(digits.length===10 && !raw.startsWith('+'))return digits;
   return raw.startsWith('+')?raw.replace(/^\+\s*1[\s.-]+/,'').trim():raw;
 }
+// Workday's resume reader fills Phone Number itself, with the country code ("+1 (516) 654-7416"),
+// and then rejects it ("Enter a valid format for Phone Number"). Auto-fill leaves a filled box
+// alone, so such a number is corrected here instead: the same number, without its country code.
+export function phoneCorrections(fields) {
+  return fields.filter(field=>field.site==='workday' && contactKind(field,fields)==='phoneNational')
+    .map(field=>({id:field.id,value:String(field.value || '').trim()}))
+    .filter(({value})=>value && (value.startsWith('+') || /^1\D*\d{3}\D*\d{3}\D*\d{4}$/.test(value)))
+    .map(({id,value})=>({id,answer:nationalPhone(value.startsWith('+')?value:'+'+value)}))
+    .filter(({answer})=>answer && !answer.startsWith('+'));
+}
 const SCHOOL=/^(?:school|school name|university|college|institution|school or university|university or college|name of (?:school|university|institution))$/;
 const yearsOf=period=>String(period || '').match(/\b(?:19|20)\d{2}\b/g) || [];
 function contactKind(field,fields) {

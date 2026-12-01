@@ -791,3 +791,14 @@ test('each text question tells ChatGPT how long its answer is: salary and eligib
   assert.match(prompt, /Questions with length "detailed"/);
   assert.match(prompt, /eligibility answers are always short/);
 });
+
+test('a Workday phone its resume reader filled with +1 is corrected to the number without its country code', async () => {
+  const {phoneCorrections} = await import('../chrome-extension/core.mjs');
+  const phone = (value, extra = {}) => ({id: 'p', label: 'Phone Number', type: 'text', site: 'workday', value, ...extra});
+  assert.deepEqual(phoneCorrections([phone('+1 (516) 654-7416')]), [{id: 'p', answer: '5166547416'}]);
+  assert.deepEqual(phoneCorrections([phone('1 516 654 7416')]), [{id: 'p', answer: '5166547416'}]);
+  assert.deepEqual(phoneCorrections([phone('(516) 654-7416')]), []);
+  assert.deepEqual(phoneCorrections([phone('')]), []);
+  assert.deepEqual(phoneCorrections([phone('+1 (516) 654-7416', {site: 'greenhouse'})]), []);
+  assert.deepEqual(phoneCorrections([{id: 'c', label: 'Country Phone Code', type: 'text', site: 'workday', value: '+1'}]), []);
+});

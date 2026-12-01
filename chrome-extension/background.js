@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, mailCode, pickCodeMail, jobInFlight, experienceAnswers, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, mailCode, pickCodeMail, jobInFlight, experienceAnswers, phoneCorrections, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -1207,6 +1207,7 @@ async function autoFillPage(id) {
       if(note)break;
     }
     await correctExperience(id);
+    await correctPhone(id);
     return await autoFillStep(id);
   }catch(error){await saveRun(id,{autopilot:null});throw error;}
 }
@@ -1258,6 +1259,18 @@ async function correctExperience(id) {
   say(`Work history set from the resume and profile: ${counted}${failed.length?`; ${failed.length} field${failed.length===1?'':'s'} could not be set`:''}.`);
   await page(run.jobTabId,'settled',[],frameId).catch(()=>{});
   await scanQuestions(id,{auto:true});
+}
+// Workday's Phone Number, filled by its own resume reader with "+1": the country code is taken
+// off (core.mjs phoneCorrections), since Workday asks for it in its own box and rejects it here.
+async function correctPhone(id) {
+  const run=await getRun(id);
+  const fixes=phoneCorrections(run.fields || []);
+  for(const fix of fixes) {
+    const field=run.fields.find(item=>item.id===fix.id);
+    const results=await page(run.jobTabId,'fill',[[{...field,id:field.localId,answer:fix.answer}]],field.frameId).catch(error=>[{error:error.message}]);
+    chrome.runtime.sendMessage({event:'fill-progress',id,message:results[0]?.error?`Phone Number still has its country code: ${results[0].error}`:`Phone Number: country code taken off (${fix.answer}).`}).catch(()=>{});
+  }
+  if(fixes.length)await scanQuestions(id,{auto:true});
 }
 async function autoFillStep(id) {
   const run=await getRun(id),autopilot=run.autopilot;
@@ -1346,7 +1359,10 @@ async function advanceOrFinish(id) {
   // A required text/choice/manual field left empty, or a required resume not uploaded, is a hard
   // stop: the form is not ready to send. Optional gaps and notes are soft.
   const requiredGap=fields.some(field=>field.required && !field.answered && (field.type!=='file' || field.manualOnly));
-  const resumeMissing=fields.some(field=>field.required && field.type==='file' && field.resumeUpload && !field.answered);
+  // A resume this run uploaded and saw the site accept counts as there, even where the site
+  // empties the file box afterwards and shows the file elsewhere (Workday).
+  const uploadedHere=new Set(run.resumeUploadedFields || []);
+  const resumeMissing=fields.some(field=>field.required && field.type==='file' && field.resumeUpload && !field.answered && !uploadedHere.has(uploadKey(field)));
   const hardStop=requiredGap || resumeMissing;
   const needsYou=hardStop || !!autopilot.note || autopilot.failed.length>autopilot.pageFailures;
   const blocked=await pageBlocker(run);
