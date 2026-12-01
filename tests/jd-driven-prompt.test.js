@@ -5,6 +5,9 @@ const path = require('node:path');
 const Resume = require('../src/shared/resume');
 const { buildPrompt, insertJd } = require('../src/main/prompt');
 
+// The JD-driven prompt ships hidden (features.jdDriven is false); these tests cover it turned on.
+Resume.features.jdDriven = true;
+
 // A JD-driven profile: its three employment periods are kept apart from the four-employer
 // Standard work history, which must neither reach the JD-driven prompt nor be changed by it.
 const profile = {
@@ -95,4 +98,23 @@ test('the JSON is still checked strictly', () => {
   assert.deepEqual(Resume.experience(standard, four).map(r => [r.company, r.location]),
     [['Old Employer', 'San Francisco, CA'], ['Instagram', 'Menlo Park, CA'], ['First Data', 'Ottawa, ON'], ['JPMorgan Chase', '']]);
   assert.match(buildPrompt(standard), /- JPMorgan Chase — Full-Time, Onsite, Jun 2016 - Jan 2018/);
+});
+
+test('while the JD-driven prompt is hidden, a profile saved on it builds the Standard prompt', () => {
+  Resume.features.jdDriven = false;
+  try {
+    assert.equal(Resume.isJdDriven(profile), false);
+    assert.deepEqual(Resume.workOf(profile), profile.workHistory);
+    assert.doesNotMatch(buildPrompt(profile), /Employment Period 1/);
+  } finally { Resume.features.jdDriven = true; }
+});
+
+test('the JD-driven prompt is allowed only on a listed computer, stored as a hash of its Machine ID', () => {
+  const { machineHash, JD_DRIVEN_MACHINES } = require('../src/main/machine');
+  const id = 'CFCE9450-0000-4c03-967f-51ddb9960d43';
+  assert.match(machineHash(id), /^[0-9a-f]{64}$/);
+  assert.equal(machineHash(id), machineHash(id.toLowerCase()));
+  assert.ok(!JD_DRIVEN_MACHINES.includes(machineHash(id)));
+  assert.equal(machineHash(''), '');
+  assert.ok(JD_DRIVEN_MACHINES.every(h => /^[0-9a-f]{64}$/.test(h)), 'only hashes are stored, never an ID');
 });

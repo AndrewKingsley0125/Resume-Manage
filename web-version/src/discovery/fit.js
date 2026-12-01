@@ -7,6 +7,7 @@
 // remote only in other states, or refusing sponsorship the applicant needs, is
 // not a fit however well it scores.
 const { parsePlace, stateCode } = require('./locations');
+const { workOf } = require('../shared/resume');
 const { normalizeTitle, seniorityOf } = require('./normalize');
 
 const SENIORITY_WORDS = new Set(['senior', 'junior', 'staff', 'principal', 'lead', 'ii', 'iii', 'iv', 'i', 'sr', 'jr', 'mid', 'level', 'entry', 'associate', 'head']);
@@ -87,7 +88,7 @@ function profileTargets(profile = {}, resume = null, { now = new Date() } = {}) 
     name: [profile.firstName, profile.lastName].filter(Boolean).join(' '),
     titles: [...new Set(titles)],
     skills: [...new Map(skills.map(skill => [skill.toLowerCase(), skill])).values()],
-    years: yearsOfExperience(profile.resumePromptMode === 'jd-driven' ? profile.jdWorkHistory : profile.workHistory, now),
+    years: yearsOfExperience(workOf(profile), now),
     homeState: homeState(profile.location),
     needsSponsorship: /^yes$/i.test(details.sponsorshipNow || '') || /^yes$/i.test(details.sponsorshipFuture || ''),
     authorizedUS: !/^no$/i.test(details.authorizedToWork || ''),

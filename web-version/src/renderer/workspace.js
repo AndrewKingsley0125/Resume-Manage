@@ -954,7 +954,7 @@
     ta.dispatchEvent(new Event('input', { bubbles: true }));
     showToast(profile.resumePromptMode === 'custom' && (profile.customResumePrompt || '').trim()
       ? 'Resume prompt created from your custom prompt'
-      : profile.resumePromptMode === 'jd-driven'
+      : window.App.Resume.isJdDriven(profile)
         ? 'JD-driven resume prompt created: ChatGPT will select the employers for your three employment periods'
         : 'Resume prompt created using the latest default rules and profile');
   }

@@ -775,8 +775,14 @@
   const customPromptField = document.getElementById('custom-resume-prompt-field');
   const customPromptInput = document.getElementById('custom-resume-prompt');
   const selectedPromptMode = () => (promptCustomRadio.checked ? 'custom' : promptJdRadio.checked ? 'jd-driven' : 'profile');
+  // The JD-driven choice is shown only while it is turned on (shared/resume.js features.jdDriven).
+  const jdDrivenOn = window.App.Resume.features.jdDriven;
+  document.getElementById('resume-prompt-jd-driven-option').classList.toggle('hidden', !jdDrivenOn);
+  document.getElementById('resume-prompt-jd-driven-help').classList.toggle('hidden', !jdDrivenOn);
 
   function writePromptMode(mode, text) {
+    // A profile saved on the hidden JD-driven prompt shows (and saves) as Standard.
+    if (mode === 'jd-driven' && !jdDrivenOn) mode = 'profile';
     promptCustomRadio.checked = mode === 'custom';
     promptJdRadio.checked = mode === 'jd-driven';
     promptProfileRadio.checked = mode !== 'custom' && mode !== 'jd-driven';

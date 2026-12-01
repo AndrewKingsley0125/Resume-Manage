@@ -16,7 +16,8 @@ const PLACEHOLDER = '{{CANDIDATE_PROFILE}}';
 // The JD-driven prompt uses exactly three employment periods (its section 2).
 const JD_DRIVEN_PERIODS = 3;
 
-const isJdDriven = profile => !!profile && profile.resumePromptMode === 'jd-driven';
+// Whether the JD-driven prompt is on (and offered) lives in shared/resume.js.
+const { isJdDriven } = require('../shared/resume');
 
 // Optional per-employer role. Profiles saved before the Role field existed may carry a legacy `title`.
 function workRole(w) {

@@ -1,6 +1,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
+  // True only on the computers allowed the JD-driven prompt (main/machine.js).
+  jdDriven: process.argv.includes('--rm-jd-driven'),
   extensionState: profileId => ipcRenderer.invoke('extension:state', profileId),
   extensionRotateCode: profileId => ipcRenderer.invoke('extension:rotateCode', profileId),
   extensionUnlink: id => ipcRenderer.invoke('extension:unlink', id),

@@ -8,8 +8,13 @@
   // The JD-driven prompt adds each employer's city and state as `location`.
   const optionalRoleKeys = ['location'];
   const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  // The JD-driven prompt is offered only on the computers listed in main/machine.js: the app's
+  // main process sets jdDriven from there, and the page reads it from window.api.jdDriven. Off
+  // (everywhere else, and in the web version), a profile saved on it is treated as Standard
+  // (prompt, resume, profile editor), and its three employment periods stay saved, untouched.
+  const features = { jdDriven: typeof window !== 'undefined' && !!window.api && window.api.jdDriven === true };
   // A profile on the JD-driven prompt gives employment periods only; ChatGPT picks the employers.
-  const isJdDriven = profile => !!profile && profile.resumePromptMode === 'jd-driven';
+  const isJdDriven = profile => features.jdDriven && !!profile && profile.resumePromptMode === 'jd-driven';
   // The work list behind the profile's prompt. A JD-driven profile keeps its three employment
   // periods apart from the Standard work history, so switching prompts never changes either.
   const workOf = profile => (profile ? (isJdDriven(profile) ? profile.jdWorkHistory : profile.workHistory) : null) || [];
@@ -154,5 +159,5 @@
     delete slots.hidden;
     return slots;
   }
-  return { validate, parse, seed, migrate, experience, entryFields, entrySlotKey, entryLayout, isJdDriven, workOf };
+  return { validate, parse, seed, migrate, experience, entryFields, entrySlotKey, entryLayout, isJdDriven, workOf, features };
 });

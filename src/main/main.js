@@ -6,6 +6,9 @@ const AdmZip = require('adm-zip');
 const { buildDocx } = require('./docx');
 const Resume = require('../shared/resume');
 const { buildPrompt } = require('./prompt');
+const { jdDrivenAllowed } = require('./machine');
+// The JD-driven prompt is on only for the computers listed in machine.js.
+Resume.features.jdDriven = jdDrivenAllowed();
 const { createExtensionBridge } = require('./extension-bridge');
 const { renderExtensionResume } = require('./extension-render');
 const { createDiscovery, registerDiscoveryIpc } = require('./discovery');
@@ -1394,6 +1397,8 @@ function createWindow() {
     icon: path.join(__dirname, '../icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
+      // Tells the page whether this computer may use the JD-driven prompt (see machine.js).
+      additionalArguments: Resume.features.jdDriven ? ['--rm-jd-driven'] : [],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
