@@ -1,5 +1,5 @@
 (() => {
-  const version=59;
+  const version=60;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -1543,12 +1543,27 @@
       return nodes.some(node=>/successfully uploaded|upload(?:ed)? (?:complete|successful)/i.test(node.textContent || '')) ||
         nodes.length>0 && !nodes.some(node=>/\buploading\b/i.test(node.textContent || ''));
     };
+    // An autofill upload is read by the site in a pop-up of its own ("Processing your resume ...
+    // 100% completed", Workable), outside the upload box. Until it closes the site is still
+    // filling the form and attaching the file itself: going on early filled the form under it
+    // and uploaded the resume a second time into the field it was about to fill.
+    const READING=/\b(?:processing|parsing|reading|analy[sz]ing|importing|scanning|extracting)\b[^.]{0,40}\b(?:resume|r[eé]sum[eé]|cv)\b|\b\d{1,3}\s?% complete/i;
+    const reading=()=>[...document.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"],[class*="modal" i],[class*="overlay" i]')]
+      .some(node=>visible(node) && READING.test((node.innerText || '').slice(0,600)));
     await pause(300);
     const until=Date.now()+ms;
-    while(busy() && !listedDone() && Date.now()<until)await pause(200);
+    while((busy() && !listedDone() || reading()) && Date.now()<until)await pause(200);
+    if(reading())return {status:'stuck',message:'The site is still reading resume.docx.'};
     if(busy() && !listedDone())return {status:'stuck',message:'The site started uploading resume.docx but did not finish.'};
     await pause(300);
-    const nameShown=normalized(text(area())).includes('resume docx') || listedDone();
+    // An autofill box hands the file on: the site then shows it beside its own resume field
+    // ("resume.docx  Replace file", Workable) rather than in the box it went into.
+    const besideUpload=()=>[...document.querySelectorAll('input[type="file"]')].some(input=>{
+      let node=input.parentElement;
+      for(let depth=0;node && depth<4;depth++,node=node.parentElement)if(/\bresume\.docx\b/i.test(node.innerText || ''))return true;
+      return false;
+    });
+    const nameShown=normalized(text(area())).includes('resume docx') || listedDone() || besideUpload();
     // The field itself, or the box a button revealed when the resume went in.
     const filled=entry.uploadInput?.isConnected?entry.uploadInput:entry.el;
     if(nameShown || filled.isConnected && filled.files?.[0]?.name==='resume.docx')return {status:'done'};
