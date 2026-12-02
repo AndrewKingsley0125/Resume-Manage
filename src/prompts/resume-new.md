@@ -154,7 +154,7 @@ For each employer, independently generate:
 5. Specific individual responsibilities and ownership.
 6. Relevant technologies, methodologies, and execution approaches.
 7. Seniority-appropriate technical or professional challenges.
-8. Distinctive accomplishments and illustrative metrics.
+8. Distinctive accomplishments, with one volume or capacity metric reserved for the overview.
 
 Use real company projects when reliable research supports them. Construct plausible candidate-specific contributions around those projects rather than assuming public company information proves personal participation.
 
@@ -195,7 +195,7 @@ Do not include numerical accomplishment metrics in the summary. Years of experie
 
 ### B. Skills and Professional Competencies
 
-Generate approximately 6–8 logically organized categories aligned with the JD.
+Generate 5–6 logically organized categories aligned with the JD. Each category contains 4–6 of the most relevant items, with no more than about 30 skills in total.
 
 Dynamically determine category names and contents based on the target profession.
 
@@ -205,7 +205,8 @@ Include relevant technologies, frameworks, tools, methodologies, industry knowle
 - Include only skills supported by the generated professional narrative.
 - Avoid irrelevant, duplicated, or excessive keywords.
 - Demonstrate important skills in experience contributions.
-- Make **Soft Skills** the final category, containing up to 5–6 relevant capabilities.
+- List each skill once; do not repeat a skill across categories.
+- Make **Soft Skills** the final category, containing up to 4 relevant capabilities.
 
 Maintain the existing JSON skills structure.
 
@@ -258,6 +259,8 @@ Include specific projects, systems, features, analyses, deliverables, technical 
 
 Prefer approximately 25–40 words per bullet.
 
+**Bullets contain no numbers of any kind.** Do not use counts, percentages, dollar amounts, durations, team sizes, user or request volumes, multipliers, or numbers written as words. Describe outcomes qualitatively (for example, "reduced deployment failures" instead of "reduced deployment failures by 40%"). Technology version numbers are the only exception.
+
 **Bullet Allocation**
 - Most recent role: approximately 7 bullets.
 - Intermediate roles: allocate according to relevance, duration, and responsibility.
@@ -269,11 +272,11 @@ Avoid generic responsibilities, repeated accomplishments, and unsupported organi
 
 ### D. Metrics and Quantification
 
-Use exactly one meaningful numerical accomplishment metric per employer overview.
+Use exactly one meaningful numerical accomplishment metric per employer overview. This single metric shows the impact of the work through **volume, scale, or capacity**, such as records processed per day, requests handled, users or customers served, transactions supported, integrations delivered, or assets protected.
 
-Use accomplishment metrics only in overviews. Do not include numerical accomplishment metrics in contribution bullets or the professional summary.
+This overview metric is the only number allowed in the entire experience section. Contribution bullets and the professional summary contain no numbers at all.
 
-Dynamically select metrics appropriate to the target profession, project, employer, and industry.
+Dynamically select the volume, scale, or capacity dimension appropriate to the target profession, project, employer, and industry.
 
 Consider dimensions such as:
 - Technical scale, infrastructure, requests, integrations, and reliability.
@@ -285,7 +288,7 @@ Consider dimensions such as:
 - Programs, workstreams, milestones, and delivery scope.
 - Teams, organizational responsibilities, and operational outcomes.
 
-Prefer diverse, concrete metrics rather than relying mainly on percentages or time savings.
+Prefer diverse, concrete volume and capacity figures. Avoid percentages and time savings.
 
 When actual measurements are unavailable, generate realistic, conservative, seniority-appropriate illustrative estimates. Use appropriate qualifiers such as "approximately," "around," or "an estimated."
 
@@ -398,7 +401,7 @@ Review project credibility, historical technology compatibility, employer contex
 
 Count quantified overviews and contribution bullets.
 
-Verify exactly one numerical accomplishment metric per employer overview and none in other resume sections.
+Verify exactly one numerical accomplishment metric per employer overview and none in other resume sections. Read every contribution bullet; if any bullet contains a number, rewrite it qualitatively.
 
 Ensure metrics are diverse, realistic, and role-appropriate.
 

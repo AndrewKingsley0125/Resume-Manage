@@ -10,6 +10,7 @@ const { execFileSync } = require('node:child_process');
 
 const JD_DRIVEN_MACHINES = [
   '2ebcdeb058c971c2878c58544a9e7b31045adc5c07671db86df9fd8c1d7565e2',
+  '67c624ce26a14fb0c9c2aab4c3e5462acf2390be8510ef0eef75d6d0877b19cc',
 ];
 
 function machineId() {
