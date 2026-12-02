@@ -802,3 +802,18 @@ test('a Workday phone its resume reader filled with +1 is corrected to the numbe
   assert.deepEqual(phoneCorrections([phone('+1 (516) 654-7416', {site: 'greenhouse'})]), []);
   assert.deepEqual(phoneCorrections([{id: 'c', label: 'Country Phone Code', type: 'text', site: 'workday', value: '+1'}]), []);
 });
+
+test('code emails are recognised in more wordings, and the job company is matched by its main word', async () => {
+  const {looksLikeCodeMail, pickCodeMail, mailCode} = await import('../chrome-extension/core.mjs');
+  for (const text of ['Use this code to verify your email: 482913', 'Your PIN is 4821', 'Confirm your account - enter the following code 902211', 'Your login code', 'Email verification code'])
+    assert.ok(looksLikeCodeMail(text), text);
+  assert.ok(!looksLikeCodeMail('Thanks for applying to Acme'));
+  const rows = [
+    {index: 0, sender: 'no-reply@greenhouse.io', subject: 'Security code for your application to Globex', preview: 'Copy and paste this code into the security code field on your application: Qz8LmP2k'},
+    {index: 1, sender: 'no-reply@greenhouse.io', subject: 'Security code for your application to Acme', preview: 'Copy and paste this code into the security code field on your application: X7kQ2mPa'},
+  ];
+  // The resume says "Acme Technologies, Inc."; the email says only "Acme": still this job's code.
+  assert.deepEqual(pickCodeMail(rows, 'Acme Technologies, Inc.'), {index: 1, sender: 'no-reply@greenhouse.io', code: 'X7kQ2mPa'});
+  assert.equal(pickCodeMail(rows, 'Initech').index, 0, 'no named one: the newest');
+  assert.equal(mailCode('Use this code to verify your email: 482913'), '482913');
+});

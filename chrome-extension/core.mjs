@@ -1016,7 +1016,7 @@ export function declinedResume(reply) {
 // A site that emails a code (Greenhouse sends one after Submit: "Security code for your
 // application to Acme" - "Copy and paste this code into the security code field on your
 // application: X7kQ2mPa") waits for it to be typed back. These read Gmail's search results.
-const CODE_MAIL = /(?:verification|security|confirmation|one[- ]?time|access|login|sign[- ]?in|authentication)\s*(?:code|pin|passcode)|\bpasscode\b|\bOTP\b|\byour code\b|\bcode (?:is|:)/i;
+const CODE_MAIL = /(?:verification|verify|security|confirmation|confirm|one[- ]?time|access|login|log[- ]?in|sign[- ]?in|authentication|email|account)\s*(?:code|pin|passcode)|\bpasscode\b|\bOTP\b|\byour (?:code|pin)\b|\b(?:code|pin) (?:is|:)|\b(?:enter|use) (?:this|the following|the) (?:code|pin)\b|\bcode to (?:verify|confirm|complete|continue|sign|log)/i;
 export function looksLikeCodeMail(text) {return CODE_MAIL.test(String(text || ''));}
 // Whether a word right after "code:" is the code and not the next word of a sentence. A code has
 // a digit, or is a random mix of cases; a capitalised or lower-case word is prose ("Please").
@@ -1050,8 +1050,13 @@ const companyWords = name => String(name || '').toLowerCase()
 export function pickCodeMail(rows, company = '') {
   const mails = (rows || []).filter(row => row && looksLikeCodeMail(`${row.subject || ''} ${row.preview || ''}`));
   if (!mails.length) return null;
+  // The company as the email names it often differs from the resume's ("Acme" / "Acme
+  // Technologies", or only in the sender's address): the whole name, or else its first main
+  // word (four letters or more), in the subject, preview or sender.
   const name = companyWords(company);
-  const named = name && mails.find(row => ` ${companyWords(`${row.subject} ${row.preview} ${row.sender}`)} `.includes(` ${name} `));
+  const first = name.split(' ').find(word => word.length >= 4);
+  const names = row => {const said = ` ${companyWords(`${row.subject} ${row.preview} ${row.sender}`)} `;return said.includes(` ${name} `) || !!first && said.includes(first);};
+  const named = name && mails.find(names);
   const row = named || mails[0];
   return {index: row.index, sender: row.sender || '', code: mailCode(`${row.subject || ''} ${row.preview || ''}`)};
 }

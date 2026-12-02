@@ -962,7 +962,8 @@ async function pageBlocker(run) {
 // way, takes the code email naming this job's company (or else the newest), opens it if its
 // preview does not show the code, and types the code into the page. Nothing is stored, and the
 // tab is closed again. Off unless the profile turns it on (emailCodes).
-const CODE_MAIL_WAIT_MS = 90000, CODE_MAIL_POLL_MS = 5000;
+// Some sites take a few minutes to send their code.
+const CODE_MAIL_WAIT_MS = 180000, CODE_MAIL_POLL_MS = 5000;
 // Runs inside the Gmail tab: the search results, newest first, or {} while Gmail is still drawing.
 function listMail() {
   const text = node => (node?.innerText || '').replace(/\s+/g, ' ').trim();
@@ -985,20 +986,50 @@ async function openMail(index) {
   }
   return {};
 }
-// What Gmail is asked for: mail since the code was asked for, that says it carries a code.
-const mailSearch = since => '#search/' + encodeURIComponent(`after:${Math.floor(since / 1000)} (code OR verification OR passcode OR "one-time" OR OTP)`);
+// What Gmail is asked for: mail since the code was asked for (two minutes early, for clocks that
+// differ), in every folder - Spam included, where code emails often land - that says it carries a
+// code. Which mail is the code is decided from the results (pickCodeMail), so the words here only
+// narrow the list.
+const mailSearch = since => '#search/' + encodeURIComponent(`in:anywhere after:${Math.floor((since - 120000) / 1000)} (code OR verification OR verify OR passcode OR pin OR "one-time" OR OTP OR confirm OR security)`);
+// The mailbox of the profile's own address: a browser signed in to several Google accounts opens
+// the first one (/u/0) otherwise, where the code never arrives.
+const mailUrl = (since, email) => `https://mail.google.com/mail/u/0/${/^[^\s@]+@[^\s@]+$/.test(email || '') ? `?authuser=${encodeURIComponent(email)}` : ''}${mailSearch(since)}`;
+// Code emails already used (a short hash of sender, subject and preview, never the code), so two
+// jobs running at once never both take the same email. Kept for this browser session only.
+async function usedCodeMails() {return new Set((await chrome.storage.session.get('usedCodeMails')).usedCodeMails || []);}
+async function markCodeMailUsed(key) {
+  const used = [...await usedCodeMails(), key].slice(-50);
+  await chrome.storage.session.set({usedCodeMails: used});
+}
+async function codeMailKey(row) {
+  const bytes = new TextEncoder().encode(`${row.sender}|${row.subject}|${row.preview}`);
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].slice(0, 12).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+// Runs inside the Gmail tab: which address this mailbox belongs to (Gmail's title reads
+// "Search results - name@example.com - Gmail"), or ''.
+function mailAccount() {
+  return {email: (document.title.match(/[^\s@]+@[^\s@]+\.[a-z]{2,}/i) || [''])[0].toLowerCase()};
+}
 async function inMail(tabId, func, args = []) {
   const results = await chrome.scripting.executeScript({target: {tabId}, func, args}).catch(() => null);
   return results?.[0]?.result || {};
 }
-async function codeFromMail(run, {since, company = '', waitMs = CODE_MAIL_WAIT_MS}) {
+async function codeFromMail(run, {since, company = '', email = '', waitMs = CODE_MAIL_WAIT_MS}) {
   let tab, last = 'no code email has arrived';
   const deadline = Date.now() + waitMs;
+  const url = mailUrl(since, email);
   try {
-    tab = await chrome.tabs.create({url: 'https://mail.google.com/mail/u/0/' + mailSearch(since), windowId: run.jobTabId ? (await chrome.tabs.get(run.jobTabId)).windowId : undefined, active: false});
+    tab = await chrome.tabs.create({url, windowId: run.jobTabId ? (await chrome.tabs.get(run.jobTabId)).windowId : undefined, active: false});
     for (let round = 0; ; round++) {
-      if (round) await chrome.tabs.reload(tab.id).catch(() => {});
+      // Back to the search each time: an email opened on the last round would otherwise be
+      // reloaded instead of the list.
+      if (round) await chrome.tabs.update(tab.id, {url}).catch(() => {});
       await waitComplete(tab.id).catch(() => {});
+      if (!round && email) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const shown = (await inMail(tab.id, mailAccount)).email;
+        if (shown && shown !== email.toLowerCase()) return {reason: `Gmail here is signed in as ${shown}, not ${email}, where the site sends its code`};
+      }
       // Gmail draws its list after the page loads.
       let rows = null;
       for (let tries = 0; tries < 16 && !rows; tries++) {
@@ -1007,10 +1038,12 @@ async function codeFromMail(run, {since, company = '', waitMs = CODE_MAIL_WAIT_M
       }
       if (!rows) last = 'Gmail could not be read in this browser (is it signed in to Gmail?)';
       else {
-        const pick = pickCodeMail(rows, company);
+        const used = await usedCodeMails(), keys = new Map();
+        for (const row of rows) keys.set(row.index, await codeMailKey(row));
+        const pick = pickCodeMail(rows.filter(row => !used.has(keys.get(row.index))), company);
         if (pick) {
           const code = pick.code || mailCode((await inMail(tab.id, openMail, [pick.index])).text);
-          if (code) return {code, sender: pick.sender};
+          if (code) {await markCodeMailUsed(keys.get(pick.index));return {code, sender: pick.sender};}
           last = 'the code email holds no code that could be read';
         }
       }
@@ -1042,7 +1075,7 @@ async function fillEmailedCode(id, run, {since = Date.now() - 10 * 60000} = {}) 
   if (!job?.emailCodes) return {filled: false};
   const say = message => chrome.runtime.sendMessage({event: 'fill-progress', id, message}).catch(() => {});
   say('The site emailed a code. Looking for it in Gmail.');
-  const found = await codeFromMail(run, {since, company: job.company || job.resume?.company || ''});
+  const found = await codeFromMail(run, {since, company: job.company || job.resume?.company || '', email: job.profile?.email || ''});
   if (!found.code) {
     say(`No emailed code to use: ${found.reason}. Enter it yourself, and auto-fill carries on.`);
     return {filled: false};
