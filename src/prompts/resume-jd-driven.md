@@ -74,7 +74,7 @@ Reject the position and return only an error JSON if:
 Accept fully remote roles, unspecified arrangements, occasional travel, and preferred (non-mandatory) clearance.
 
 ### 2.2 Target Company & JD Analysis
-- Identify the hiring company if explicitly named.
+- Extract the target hiring company name exclusively from the current JD and assign it to the top-level `company` field in the final JSON. If the company cannot be reliably identified from the JD, use `""`. Never substitute a previous employer, selected employer, or company from an earlier JD.
 - Research business model, products, customers, relevant product lines, engineering environment, technologies, and challenges.
 - If the company is not named, analyze the JD independently.
 - Create an internal competency map linking JD requirements to products, features, technologies, and responsibilities.
@@ -256,6 +256,10 @@ Aim for >95/100 when genuinely supported.
 “The selected employers and candidate-specific experience below form a constructed career scenario; public research supports the company and product context, not the candidate’s personal employment history.”
 
 **D. Final Resume** (valid JSON only)
+
+**Strict JSON Schema Rule:**
+- Follow the provided JSON structure exactly. Preserve all existing keys, key order, nesting, and data types. Do not add, remove, rename, or restructure any keys, except for dynamic skill category names within the existing `skills` structure.
+- The top-level `company` and `title` fields represent the target hiring company and target job title from the current JD, not the candidate's employment history.
 
 ```json
 {
