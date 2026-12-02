@@ -13,7 +13,7 @@ function promptPath(file) {
 }
 
 const PLACEHOLDER = '{{CANDIDATE_PROFILE}}';
-// The JD-driven prompt uses exactly three employment periods (its section 2).
+// The JD-driven prompt uses exactly three employment periods (its section 1).
 const JD_DRIVEN_PERIODS = 3;
 
 // Whether the JD-driven prompt is on (and offered) lives in shared/resume.js.
@@ -50,34 +50,32 @@ function candidateProfile(profile, newline) {
   ].join(newline);
 }
 
-// The JD-driven prompt's own input layout (its section 2): name and location, three employment
-// periods with no employer names, and education as degree, institution and period. Each period
-// carries only its employment type and work arrangement (the editor's three fields). Employer,
-// role and location saved on the profile are left out: ChatGPT selects the employers and
-// researches their locations (its section 7.6).
+// The JD-driven prompt's candidate block (its section 1, "CANDIDATE PROFILE (FIXED)"), in the
+// prompt's own layout, filled from the profile:
+//   **Name:** ...  /  **Location:** ...
+//   **Employment Periods (must be preserved exactly):**
+//   - Period 1 (Most Recent): Apr 2021 – Nov 2026 | Full-time | Remote
+//   **Education (must be preserved exactly):**
+//   - Master of Science (MS) in Computer Engineering, Lehigh University, 2016–2017
+// The three periods come from the profile's JD-driven employment periods (period, work type and
+// work model only). Employers, roles and their locations are left out: ChatGPT selects the
+// employers and researches their locations.
 function jdDrivenProfile(profile, newline) {
+  const clean = value => String(value || '').trim();
   const periods = (profile.jdWorkHistory || []).slice(0, JD_DRIVEN_PERIODS);
-  const stage = i => (i === 0 ? ' (most recent)' : i === periods.length - 1 && i > 0 ? ' (earliest)' : '');
-  const work = periods.flatMap((w, i) => [
-    `-   Employment Period ${i + 1}${stage(i)}: ${String(w.period || '').trim()}`,
-    ...[['Employment type', w.workType], ['Work arrangement', w.workArrangement]]
-      .filter(([, value]) => String(value || '').trim())
-      .map(([label, value]) => `    -   ${label}: ${String(value).trim()}`),
-  ]);
-  const education = (profile.education || []).flatMap((e, i, all) => [
-    ...(all.length > 1 && i > 0 ? [''] : []),
-    ...[['Degree', e.degree], ['Institution', e.institution], ['Education Period', e.period]]
-      .filter(([, value]) => String(value || '').trim())
-      .map(([label, value]) => `-   ${label}: ${String(value).trim()}`),
-  ]);
+  const work = periods.map((w, i) =>
+    `- Period ${i + 1}${i === 0 ? ' (Most Recent)' : ''}: ${[w.period, w.workType, w.workArrangement].map(clean).filter(Boolean).join(' | ')}  `);
+  const education = (profile.education || []).map(e =>
+    `- ${[e.degree, e.institution, e.period].map(clean).filter(Boolean).join(', ')}  `);
   return [
-    '### Candidate Profile', '',
-    `Name: ${fullName(profile)}`, '',
-    `Location: ${profile.location || ''}`, '',
-    '### Employment Periods', '',
-    'The user provides exactly three employment periods without employer names, listed most recent first.', '',
-    ...work, '',
-    '### Education', '',
+    // Two trailing spaces keep Name and Location on separate lines in Markdown.
+    `**Name:** ${fullName(profile)}  `,
+    `**Location:** ${clean(profile.location)}  `,
+    '',
+    '**Employment Periods (must be preserved exactly):**',
+    ...work,
+    '',
+    '**Education (must be preserved exactly):**',
     ...education,
   ].join(newline);
 }

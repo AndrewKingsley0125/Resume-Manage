@@ -30,20 +30,23 @@ const resume = () => ({company: '', title: 'Senior Engineer', summary: 'Summary.
   experience: [role('Vercel', 'San Francisco, CA'), role('Stripe', 'Seattle, WA'), role('Shopify', 'Ottawa, ON')],
   education: [{degree: "Bachelor's Degree in Computer Science, New York University, 2013 - 2017"}]});
 
-test('the JD-driven prompt is the V4.6 file with the profile in its own input layout', () => {
+test('the JD-driven prompt is the V5.1 file with the profile in its own candidate layout', () => {
   const prompt = buildPrompt(profile);
-  assert.ok(prompt.startsWith('# MASTER JD-DRIVEN COMPANY RESEARCH & RESUME GENERATION ENGINE --- V4.6'));
+  assert.ok(prompt.startsWith('# MASTER JD-DRIVEN COMPANY RESEARCH & RESUME GENERATION ENGINE — V5.1'));
   for (const line of [
-    'Name: Jane Smith', 'Location: Austin, TX',
-    '-   Employment Period 1 (most recent): Aug 2022 - Oct 2026',
-    '    -   Employment type: Full-Time', '    -   Work arrangement: Remote',
-    '-   Employment Period 2: Jun 2020 - Jul 2022', '-   Employment Period 3 (earliest): Jan 2018 - Jun 2020',
-    "-   Degree: Bachelor's Degree in Computer Science", '-   Institution: New York University', '-   Education Period: 2013 - 2017',
-    '## 7. AUTOMATIC THREE-EMPLOYER SELECTION AND CAREER PROGRESSION',
+    '## 1. CANDIDATE PROFILE (FIXED)',
+    '**Name:** Jane Smith  ', '**Location:** Austin, TX  ',
+    '**Employment Periods (must be preserved exactly):**',
+    '- Period 1 (Most Recent): Aug 2022 - Oct 2026 | Full-Time | Remote  ',
+    '- Period 2: Jun 2020 - Jul 2022  ', '- Period 3: Jan 2018 - Jun 2020 | Onsite  ',
+    '**Education (must be preserved exactly):**',
+    "- Bachelor's Degree in Computer Science, New York University, 2013 - 2017  ",
+    '**Hard Rules:**',
     '{"error":"The position requires onsite or hybrid work without a fully remote option."}',
   ]) assert.ok(prompt.includes(line), line);
-  // Employer, role and location are not among a JD-driven period's fields.
-  for (const absent of ['{{CANDIDATE_PROFILE}}', '[Candidate Name]', 'Old Employer', 'Old Role', 'Instagram', 'Jun 2016', 'Derek Yu', 'Employment location', 'San Francisco']) assert.ok(!prompt.includes(absent), absent);
+  // The prompt's own sample candidate is gone, and employer, role and location are not among a
+  // JD-driven period's fields.
+  for (const absent of ['{{CANDIDATE_PROFILE}}', 'Alexander Hake', 'Orlando, FL', 'Lehigh', 'Old Employer', 'Old Role', 'Instagram', 'Jun 2016', 'San Francisco']) assert.ok(!prompt.includes(absent), absent);
 });
 
 test('the rest of the JD-driven prompt is the attached file unchanged', () => {
@@ -64,7 +67,8 @@ test('the job description goes where either prompt asks for it', () => {
   assert.equal(insertJd('A\n\n\\[PASTE THE COMPLETE JOB DESCRIPTION HERE\\]', 'JD $& text'), 'A\n\nJD $& text');
   assert.equal(insertJd('A [PASTE THE JOB DESCRIPTION HERE] B', 'JD'), 'A JD B');
   assert.equal(insertJd('A', 'JD'), 'A\n\nJOB DESCRIPTION:\nJD');
-  assert.match(insertJd(buildPrompt(profile), 'THE JD'), /override the rules of this prompt\.\s+THE JD\s*$/);
+  // V5.1 has no place marked for the JD: it follows the prompt, after the JSON template.
+  assert.match(insertJd(buildPrompt(profile), 'THE JD'), /```\s+JOB DESCRIPTION:\nTHE JD$/);
 });
 
 test('a JD-driven resume takes its employers and locations from the JSON', () => {
