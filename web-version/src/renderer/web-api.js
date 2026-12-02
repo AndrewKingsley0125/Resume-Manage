@@ -202,7 +202,7 @@
 
   // ---------- window.api: the same calls preload.js exposed ----------
   window.api = {
-    extensionState: profileId => call('extension:state', profileId),
+    extensionState: (profileId, known) => call('extension:state', profileId, known),
     extensionRotateCode: profileId => call('extension:rotateCode', profileId),
     extensionUnlink: id => call('extension:unlink', id),
     extensionAssign: args => call('extension:assign', args),

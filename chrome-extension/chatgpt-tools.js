@@ -1,5 +1,5 @@
 (() => {
-  const version = 25;
+  const version = 26;
   // A copy left in this tab by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive = () => {try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -348,7 +348,7 @@
   }
   function stopResponseWatch() {
     if(!responseWatch)return;
-    responseWatch.observer.disconnect();clearInterval(responseWatch.interval);clearTimeout(responseWatch.timeout);responseWatch=null;
+    responseWatch.observer.disconnect();clearTimeout(responseWatch.pending);clearInterval(responseWatch.interval);clearTimeout(responseWatch.timeout);responseWatch=null;
   }
   function watchResponse({id,kind,receipt}) {
     if(responseWatch?.receipt.marker===receipt.marker)return {watching:true};
@@ -409,7 +409,9 @@
     }
     watch.check=check;
     // Attributes too: the Stop button turning back into Send is often only an attribute change.
-    watch.observer=new MutationObserver(()=>{check();});watch.observer.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-testid','aria-label','disabled','data-state']});
+    // While ChatGPT writes, the page changes with every word: hundreds of times a second. Each
+    // check reads the whole reply, so changes are gathered and checked at most every 250 ms.
+    watch.observer=new MutationObserver(()=>{if(watch.pending)return;watch.pending=setTimeout(()=>{watch.pending=null;check();},250);});watch.observer.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-testid','aria-label','disabled','data-state']});
     watch.interval=setInterval(check,1000);
     later(POLL_MS);
     watch.timeout=setTimeout(()=>{if(responseWatch===watch){chrome.runtime.sendMessage({event:'chat-response-timeout',id,kind,marker:receipt.marker}).catch(()=>{});stopResponseWatch();}},20*60*1000);

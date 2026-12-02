@@ -48,12 +48,27 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     });
     if (state.connections.length !== before) for (const job of state.jobs) if (!state.connections.some(c => c.id === job.connectionId) && job.status !== 'completed') job.status = 'unlinked';
   }
-  function persist() {
-    if (!statePath) return;
+  // The state file holds every job ever run (tens of MB), and a running job changes it many times
+  // a second. It is written at most once every SAVE_GAP_MS: a change after a quiet spell is saved
+  // at once, and changes close together are saved together a moment later. stop() saves what is
+  // still waiting. Written compact: indenting made the file a good deal bigger and slower to write.
+  const SAVE_GAP_MS = 2000;
+  let saveTimer = null, savedAt = 0;
+  function writeState() {
+    if (saveTimer) {clearTimeout(saveTimer);saveTimer = null;}
+    savedAt = Date.now();
     const tmp = statePath + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), {encoding:'utf8', mode:0o600});
+    fs.writeFileSync(tmp, JSON.stringify(state), {encoding:'utf8', mode:0o600});
     fs.renameSync(tmp, statePath);
   }
+  function persist() {
+    if (!statePath || saveTimer) return;
+    const wait = savedAt + SAVE_GAP_MS - Date.now();
+    if (wait <= 0) return writeState();
+    saveTimer = setTimeout(() => {try {writeState();} catch (_) { /* tried again on the next change */ }}, wait);
+    if (saveTimer.unref) saveTimer.unref();
+  }
+  function flush() {if (statePath && saveTimer) writeState();}
   function profileFor(job) {
     const profile = getProfiles().find(p => p.id === job.profileId);
     if (!profile) throw fail('Profile no longer exists.', 404);
@@ -83,9 +98,28 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (!profileCodes.has(profileId)) profileCodes.set(profileId, crypto.randomBytes(16).toString('hex'));
     return profileCodes.get(profileId);
   }
-  function dashboard(profileId) {
+  // A short fingerprint of everything summary() shows for a job, from small parts only (counts and
+  // the newest entries rather than whole histories, icons and resumes), so it is cheap to take for
+  // every job on every refresh.
+  function fingerprint(job) {
+    const events = job.events || [], icon = job.page && job.page.icon || '', pending = job.pendingResume || '';
+    return crypto.createHash('sha1').update(JSON.stringify([job.profileId, job.connectionId, job.url, job.company, job.title, job.status,
+      job.needsCompany, job.needsPassword, job.completedAt, job.outcome, job.failure, !!job.files, job.error, job.progress,
+      events.length, events.at(-1), job.page && job.page.title, icon.length, icon.slice(-32), pending.length, pending.slice(-64),
+      pendingCommands(job).map(c => [c.id, c.action, c.at, c.response ? c.response.length : 0]), job.lastCommand])).digest('base64').slice(0, 16);
+  }
+  // The board asks every second or so. It says which jobs it already has (id: fingerprint), and
+  // those come back as {id, fp, same:true} instead of in full: a profile with a thousand finished
+  // jobs no longer has all their histories and icons copied across on every refresh. Only the
+  // given profile's jobs are returned when one is named.
+  function dashboard(profileId, known) {
+    const jobs = profileId ? state.jobs.filter(job => job.profileId === profileId) : state.jobs;
+    const have = known && typeof known === 'object' && !Array.isArray(known) ? known : null;
     return {port:PORT, running:!!server && server.listening, error, pairingCode:codeFor(profileId), maxConnections:MAX_EXTENSIONS,
-      connections:state.connections.map(safeConnection), jobs:state.jobs.map(summary)};
+      connections:state.connections.map(safeConnection), jobs:jobs.map(job => {
+        const fp = fingerprint(job);
+        return have && have[job.id] === fp ? {id:job.id, fp, same:true} : {...summary(job), fp};
+      })};
   }
   function rotateCode(profileId) {
     if (!profileId) throw fail('Choose a profile.');
@@ -492,7 +526,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     });
     return server && server.address();
   }
-  async function stop() {if (server) {const current = server;server = null;current.closeAllConnections();await new Promise(resolve => current.close(resolve));}}
+  // Saves any change still waiting (see persist), then closes the service.
+  async function stop() {try {flush();} catch (_) { /* the last save stands */ }if (server) {const current = server;server = null;current.closeAllConnections();await new Promise(resolve => current.close(resolve));}}
   // Tells every browser still connected that the app is closing, so the windows it opened for
   // this app's jobs close with it, and waits only a moment for them: a browser that does not
   // answer leaves its windows open, which is better than holding the app from closing.

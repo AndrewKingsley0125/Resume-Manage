@@ -609,3 +609,33 @@ test('Stop is a step the app can send to a running job', async t => {
   assert.ok(s.bridge.dashboard('p1').jobs.find(j => j.id === job.id).events.some(event => event.text === 'You started: Stop'));
   assert.throws(() => s.bridge.command('p1',job.id,'halt'),/Unknown command/);
 });
+
+test('the board is sent only the jobs that changed since its last refresh, and only its own profile', async t => {
+  const s = await service(t);
+  const one = await s.pair('Chrome One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.client?.id || one.id);
+  const first = s.bridge.dashboard('p1');
+  assert.ok(first.jobs.every(item => item.profileId === 'p1'));
+  const mine = first.jobs.find(item => item.id === job.id);
+  assert.ok(mine.fp && mine.url, 'sent in full the first time, with its fingerprint');
+  // Asked again with what it has: nothing changed, so the job comes back marked the same.
+  const again = s.bridge.dashboard('p1', {[job.id]: mine.fp});
+  assert.deepEqual(again.jobs.find(item => item.id === job.id), {id: job.id, fp: mine.fp, same: true});
+  // A change (a step started) sends it in full again.
+  s.bridge.command('p1', job.id, 'fullAuto');
+  const changed = s.bridge.dashboard('p1', {[job.id]: mine.fp}).jobs.find(item => item.id === job.id);
+  assert.ok(!changed.same && changed.fp !== mine.fp && changed.commands.length === 1);
+});
+
+test('the job state is saved compact, changes close together are saved together, and stop saves what is waiting', async t => {
+  const s = await service(t);
+  const one = await s.pair('Chrome One');
+  const file = path.join(s.dir, 'state.json');
+  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('\n  '), 'written without indenting');
+  // Within the save gap of the pairing just saved: held back for a moment.
+  const job = s.bridge.assign('p1','https://example.com/job',one.client?.id || one.id);
+  assert.ok(!saved().jobs.some(item => item.id === job.id));
+  await s.bridge.stop();
+  assert.ok(saved().jobs.some(item => item.id === job.id), 'stop saves it');
+});

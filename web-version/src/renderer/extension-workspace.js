@@ -13,6 +13,8 @@
   let token = 0;
   let pollTimer = null;
   let liveState = null;
+  // What the board last drew from (see refreshConnections), so an unchanged refresh draws nothing.
+  let lastConnectionsPrint = '', lastLinksPrint = null, lastBoardAt = 0;
   let pollBusy = false;
 
   let lastLinked = null;
@@ -1066,7 +1068,18 @@
   // the job behind it may have moved on (its resume written, its company named) while the card
   // still says the same thing.
   const latest = job => (job && liveState && liveState.jobs.find(item => item.id === job.id)) || job;
-  const sentJob = link => liveState && currentProfile ? liveState.jobs.filter(job => job.profileId === currentProfile.id && job.url === link).at(-1) : undefined;
+  // The newest job sent for each link, looked up from an index made once per refresh rather
+  // than by searching every job for every card.
+  let sentIndex = null, sentIndexFor = null, sentIndexProfile = null;
+  const sentJob = link => {
+    if (!liveState || !currentProfile) return undefined;
+    if (sentIndexFor !== liveState.jobs || sentIndexProfile !== currentProfile.id) {
+      sentIndex = new Map();
+      for (const job of liveState.jobs) if (job.profileId === currentProfile.id) sentIndex.set(job.url, job);
+      sentIndexFor = liveState.jobs;sentIndexProfile = currentProfile.id;
+    }
+    return sentIndex.get(link);
+  };
   // ---------- Job links: added or edited in a panel that opens on request ----------
   let editingLinks = false;
   function setLinksMode(edit) {
@@ -1627,8 +1640,24 @@
     const active = token;
     pollBusy = true;
     try {
-      const state = await window.api.extensionState(currentProfile.id);
+      // The jobs already here are named with their fingerprints; the app sends back only the
+      // ones that changed (the rest come as {id, same:true} and are kept as they are).
+      const kept = new Map(liveState ? liveState.jobs.map(job => [job.id, job]) : []);
+      const known = {};
+      for (const job of kept.values()) if (job.fp) known[job.id] = job.fp;
+      const state = await window.api.extensionState(currentProfile.id, known);
       if (active !== token) return;
+      let changed = !liveState || state.jobs.length !== liveState.jobs.length;
+      state.jobs = state.jobs.map((job, index) => {
+        if (job.same && kept.has(job.id)) {
+          if (!changed && liveState.jobs[index] !== kept.get(job.id)) changed = true;
+          return kept.get(job.id);
+        }
+        changed = true;
+        return job;
+      });
+      const connectionsPrint = JSON.stringify(state.connections);
+      if (connectionsPrint !== lastConnectionsPrint) {changed = true;lastConnectionsPrint = connectionsPrint;}
       liveState = state;
       // Only this profile's browsers and jobs; other profiles' browsers are not shown here.
       const own = state.connections.filter(c => c.profileId === currentProfile.id);
@@ -1664,7 +1693,17 @@
       // Pairing stays open until a browser is linked, then folds away (it opens again if all are unlinked).
       if ((linked > 0) !== (lastLinked > 0) || lastLinked === null) $('extension-pairing').open = linked === 0;
       lastLinked = linked;
-      renderJobs(workflow.normalizeJobLinks(currentProfile.extensionJobLinks));
+      // Redrawn only when a job or a browser changed, or the links did, and at least every
+      // 15 seconds for the times the cards show. A board of a thousand cards is not rebuilt
+      // every second for nothing.
+      const links = workflow.normalizeJobLinks(currentProfile.extensionJobLinks);
+      const linksPrint = links.join(' ');
+      if (changed || linksPrint !== lastLinksPrint || Date.now() - lastBoardAt > 15000) {
+        // A board held back by a card in your hand is not counted as drawn.
+        if (!(drag && drag.started)) {lastLinksPrint = linksPrint;lastBoardAt = Date.now();}
+        else lastBoardAt = 0;
+        renderJobs(links);
+      }
       await claimProfile();
       notifyWaiting(jobs);
       syncAutoControls();
@@ -1887,7 +1926,7 @@
     token++;
     selectedJobId = null;openMenuJobId = null;animateNext = false;closeReview({force:true});closeDetails();
     currentProfile = profile;
-    liveState = null;
+    liveState = null;lastConnectionsPrint = '';lastLinksPrint = null;lastBoardAt = 0;
     saveLinks = onSave;
     editProfile = onEdit;
     saveSetting = onSetting || null;

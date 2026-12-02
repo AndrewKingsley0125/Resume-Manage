@@ -1572,7 +1572,8 @@ app.whenReady().then(async () => {
     onEvent: event => {for (const win of BrowserWindow.getAllWindows()) win.webContents.send('discovery:event', event);},
   });
   registerDiscoveryIpc(ipcMain, {discovery, readProfiles, readResume, openExternal: url => shell.openExternal(url)});
-  ipcMain.handle('extension:state', (_event, profileId) => extensionBridge.dashboard(typeof profileId === 'string' ? profileId : undefined));
+  // known: the jobs the board already has ({id: fingerprint}); those come back marked same.
+  ipcMain.handle('extension:state', (_event, profileId, known) => extensionBridge.dashboard(typeof profileId === 'string' ? profileId : undefined, known && typeof known === 'object' ? known : undefined));
   ipcMain.handle('extension:rotateCode', (_event, profileId) => extensionBridge.rotateCode(typeof profileId === 'string' ? profileId : undefined));
   ipcMain.handle('extension:unlink', (_event, id) => extensionBridge.unlink(id));
   ipcMain.handle('extension:assign', (_event, args) => extensionBridge.assign(args.profileId, args.url, args.connectionId, args.style));

@@ -263,7 +263,7 @@ function createHandlers({ dataDir, cipher, version, broadcast }) {
   // ---------- Handlers ----------
   const bridge = () => extensionBridge;
   const str = v => (typeof v === 'string' ? v : undefined);
-  handle('extension:state', (_c, profileId) => bridge().dashboard(str(profileId)));
+  handle('extension:state', (_c, profileId, known) => bridge().dashboard(str(profileId), known && typeof known === 'object' ? known : undefined));
   handle('extension:rotateCode', (_c, profileId) => bridge().rotateCode(str(profileId)));
   handle('extension:unlink', (_c, id) => bridge().unlink(id));
   handle('extension:assign', (_c, args) => bridge().assign(args.profileId, args.url, args.connectionId, args.style));
