@@ -817,3 +817,49 @@ test('code emails are recognised in more wordings, and the job company is matche
   assert.equal(pickCodeMail(rows, 'Initech').index, 0, 'no named one: the newest');
   assert.equal(mailCode('Use this code to verify your email: 482913'), '482913');
 });
+
+test('a saved answer you added or edited is used on every job and never replaced by a learned one', async () => {
+  const {recallSiteAnswers, learnSiteAnswers, siteAnswerCount} = await import('../chrome-extension/core.mjs');
+  const fields = [{id: 'f1', type: 'text', label: 'How did you hear about us?'}, {id: 'f2', type: 'select', label: 'Pronouns', options: ['He/him', 'She/her', 'They/them']}];
+  // Added in the app: keyed by its wording ("*|"), no jobs, no profile fingerprint.
+  const book = {basis: 'old', answers: {
+    '*|how did you hear about us?#0': {label: 'How did you hear about us?', answer: 'LinkedIn', manual: true, editedAt: 1},
+    'select|pronouns#0': {label: 'Pronouns', answer: 'They/them', manual: true, editedAt: 1, basis: 'stale'},
+  }, seen: {}};
+  const recalled = recallSiteAnswers(fields, book, 'v2;other:x');
+  assert.deepEqual(recalled.answers, [{id: 'f1', answer: 'LinkedIn'}, {id: 'f2', answer: 'They/them'}]);
+  assert.equal(siteAnswerCount(book, 'v2;other:x'), 2);
+  // Two more jobs answer differently: yours stays.
+  let next = learnSiteAnswers(book, fields, [{id: 'f1', value: 'Indeed'}, {id: 'f2', value: 'He/him'}], {jobId: 'a', basis: 'v2;other:x'}).book;
+  next = learnSiteAnswers(next, fields, [{id: 'f1', value: 'Indeed'}, {id: 'f2', value: 'He/him'}], {jobId: 'b', basis: 'v2;other:x'}).book;
+  assert.deepEqual(recallSiteAnswers(fields, next, 'v2;other:x').answers, [{id: 'f1', answer: 'LinkedIn'}, {id: 'f2', answer: 'They/them'}]);
+  assert.ok(!next.answers['text|how did you hear about us?#0'], 'no learned copy beside yours');
+});
+
+test('answers are cut to what the question asks: a pay figure, a plain yes or no, a short fact', async () => {
+  const {mergeGeneratedAnswers} = await import('../chrome-extension/core.mjs');
+  const pay = {year: '$145,000', hour: '$70/hour'};
+  const cases = [
+    // Pay: the figure or range alone, in any wording of the question.
+    [{label: 'Desired annual compensation', type: 'text'}, '$150,000 base, negotiable depending on bonus and equity.', '$150,000'],
+    [{label: 'What compensation are you seeking?', type: 'textarea'}, 'I am seeking $140k - $160k base plus bonus.', '$140,000 - $160,000'],
+    [{label: 'Salary expectations', type: 'text'}, 'Negotiable and open to discussion based on the total package.', '$145,000'],
+    [{label: 'Expected hourly rate', type: 'text'}, 'Flexible, depending on scope.', '$70/hour'],
+    [{label: 'Can you share your salary expectations?', type: 'text'}, 'Sure, $150k base plus a standard bonus and equity.', '$150,000'],
+    // Yes/no in a text box: the word alone.
+    [{label: 'Are you willing to relocate?', type: 'text'}, 'Yes, I am willing to relocate for the right opportunity and can start soon.', 'Yes'],
+    [{label: 'Do you have experience with Kubernetes?', type: 'textarea'}, 'Yes - I ran production clusters for four years.', 'Yes'],
+    [{label: 'Will you require sponsorship?', type: 'text'}, 'No, I am a U.S. Citizen and will never require sponsorship.', 'No'],
+    // Asks for more: left as written.
+    [{label: 'Have you worked remotely before? If yes, please describe.', type: 'textarea'}, 'Yes, for five years at two companies.', 'Yes, for five years at two companies.'],
+    // A short fact that runs on: its first sentence ("U.S." is not a sentence end).
+    [{label: 'What is your work authorization status?', type: 'text'}, 'U.S. Citizen. I am authorized to work for any employer in the United States without restriction.', 'U.S. Citizen'],
+    [{label: 'How did you hear about us?', type: 'text'}, 'LinkedIn; I saw the post shared by a former colleague who works on your team.', 'LinkedIn'],
+    // Already short, or a narrative question: unchanged.
+    [{label: 'How did you hear about us?', type: 'text'}, 'LinkedIn', 'LinkedIn'],
+    [{label: 'Why do you want to work here?', type: 'textarea'}, 'Yes. Your team builds the routing work I did at DoorDash, and I want to own it.', 'Yes. Your team builds the routing work I did at DoorDash, and I want to own it.'],
+  ];
+  const fields = cases.map(([field], i) => ({id: `f${i}`, ...field}));
+  const merged = mergeGeneratedAnswers(fields, cases.map(([, answer], i) => ({id: `f${i}`, answer})), {pay});
+  merged.forEach((item, i) => assert.equal(item.answer, cases[i][2], cases[i][0].label));
+});

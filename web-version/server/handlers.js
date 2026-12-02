@@ -287,6 +287,9 @@ function createHandlers({ dataDir, cipher, version, broadcast }) {
     }
   });
   handle('extension:setCompany', (_c, args) => bridge().setCompany(args.profileId, args.jobId, args.company));
+  handle('extension:siteAnswers', (_c, profileId) => bridge().siteAnswers(str(profileId)));
+  handle('extension:saveSiteAnswer', (_c, args) => bridge().saveSiteAnswer(str(args && args.profileId), args || {}));
+  handle('extension:deleteSiteAnswer', (_c, args) => bridge().deleteSiteAnswer(str(args && args.profileId), args || {}));
   handle('extension:setSitePassword', (_c, args) => {
     const result = saveSitePassword(args && args.profileId, args && args.password);
     if (result.saved) bridge().passwordSaved(args.profileId);

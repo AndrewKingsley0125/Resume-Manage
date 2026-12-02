@@ -437,6 +437,96 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     }
     throw fail('Unknown operation.', 404);
   }
+  // ---------- Saved answers for each job site ----------
+  // The answers a profile gives the questions a job site asks on every job ("How did you hear
+  // about us?", "Are you authorized to work..."), one book per site (greenhouse, lever, workday,
+  // or a careers site's hostname):
+  //   {basis, answers:{key:{label, answer, savedAt, jobs, manual?, editedAt?, ...}}, seen:{key:{jobId:value}}}
+  // The extension learns them from filled forms and reads them back on new jobs (core.mjs).
+  // They used to live in each browser; they live here so you can see and change them in the app.
+  // An answer you add or edit is "manual": it is used on every job from then on, and learning
+  // never replaces it.
+  const SITE_NAME = /^[a-z0-9][a-z0-9.-]{0,120}$/;
+  const plainObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
+  const siteName = value => {const name = String(value || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '');return SITE_NAME.test(name) ? name : '';};
+  const answerValue = value => typeof value === 'string' ? text(value, 2000) : typeof value === 'boolean' || typeof value === 'number' ? value
+    : Array.isArray(value) ? value.filter(item => typeof item === 'string').slice(0, 50).map(item => text(item, 500)) : null;
+  function profileBooks(profileId) {return (state.siteAnswers || {})[profileId] || {};}
+  function booksFor(profileId) {
+    if (!state.siteAnswers) state.siteAnswers = {};
+    return state.siteAnswers[profileId] || (state.siteAnswers[profileId] = {});
+  }
+  // A book the extension wrote after learning from a form. It replaces the saved one, except that
+  // an answer you set here and the extension had not seen yet (or deleted) is kept as you left it.
+  function learnedBook(profileId, site, book) {
+    const name = siteName(site);
+    if (!profileId || !name) throw fail('Unknown site.');
+    const books = booksFor(profileId);
+    if (book === null) {delete books[name];persist();return {ok:true};}
+    if (!plainObject(book) || !plainObject(book.answers || {}) || !plainObject(book.seen || {})) throw fail('Invalid saved answers.');
+    const saved = books[name] || {answers:{}};
+    const answers = {...book.answers};
+    for (const [key, entry] of Object.entries(saved.answers || {})) {
+      if (entry && entry.manual && (!answers[key] || (answers[key].editedAt || 0) < (entry.editedAt || 0))) answers[key] = entry;
+    }
+    // Deleted here after the browser last read this book: stays deleted. Learned again later
+    // (the site kept asking it), it is saved again.
+    const deleted = plainObject(saved.deleted) ? saved.deleted : {};
+    for (const [key, at] of Object.entries(deleted)) if (answers[key] && !answers[key].manual && (answers[key].savedAt || 0) <= at) delete answers[key];
+    books[name] = {basis:String(book.basis || ''), answers, seen:book.seen || {}, ...(Object.keys(deleted).length ? {deleted} : {})};
+    persist();
+    return {ok:true};
+  }
+  // The answers a browser had saved before they moved here, sent once per profile. What the app
+  // already holds for a site wins; the browser's fills the gaps.
+  function importBook(profileId, body) {
+    if (!profileId) throw fail('This browser runs no profile.');
+    if (body.done) {state.siteAnswersImported = {...state.siteAnswersImported, [profileId]:true};persist();return {ok:true};}
+    const name = siteName(body.site);
+    if (!name || !plainObject(body.book)) throw fail('Invalid saved answers.');
+    const books = booksFor(profileId), saved = books[name];
+    books[name] = saved ? {...body.book, ...saved, answers:{...(body.book.answers || {}), ...(saved.answers || {})}, seen:{...(body.book.seen || {}), ...(saved.seen || {})}} : body.book;
+    persist();
+    return {ok:true};
+  }
+  // For the app's Saved answers window: every site with its answers, newest first.
+  function siteAnswers(profileId) {
+    return Object.entries(profileBooks(profileId)).map(([site, book]) => ({site,
+      answers:Object.entries((book && book.answers) || {}).map(([key, entry]) => ({key, label:String(entry.label || ''), answer:entry.answer,
+        manual:!!entry.manual, jobs:entry.jobs || Object.keys((book.seen || {})[key] || {}).length, savedAt:entry.editedAt || entry.savedAt || 0}))
+        .sort((a, b) => b.savedAt - a.savedAt)}))
+      .sort((a, b) => a.site.localeCompare(b.site));
+  }
+  // Adds or changes one answer. Without a key it is a new question, saved under "*|" and its
+  // wording (it matches that question on the site whatever box the site uses).
+  function saveSiteAnswer(profileId, {site, key, label, answer} = {}) {
+    const name = siteName(site), question = text(String(label || '').trim(), 500), value = answerValue(answer);
+    if (!profileId) throw fail('Choose a profile.');
+    if (!name) throw fail('Enter the job site: greenhouse, lever, workday, or the site\'s address (jobs.example.com).');
+    if (!question) throw fail('Enter the question.');
+    if (value === null || value === '' || Array.isArray(value) && !value.length) throw fail('Enter the answer.');
+    const books = booksFor(profileId);
+    const book = books[name] || (books[name] = {basis:'', answers:{}, seen:{}});
+    if (!book.answers) book.answers = {};
+    const same = Object.entries(book.answers).find(([k, entry]) => k.startsWith('*|') && String(entry.label || '').trim().toLowerCase() === question.toLowerCase());
+    const id = key && book.answers[key] ? key : same ? same[0] : `*|${question.toLowerCase()}#0`;
+    const at = now();
+    book.answers[id] = {...(book.answers[id] || {}), label:key && book.answers[key] ? book.answers[key].label : question, answer:value, manual:true, editedAt:at, savedAt:at};
+    if (plainObject(book.deleted)) delete book.deleted[id];
+    persist();
+    return siteAnswers(profileId);
+  }
+  // Forgets one answer, and how often the site asked it: the question must then be seen on two
+  // more jobs before an answer is saved for it again.
+  function deleteSiteAnswer(profileId, {site, key} = {}) {
+    const book = profileBooks(profileId)[siteName(site)];
+    if (!book || !book.answers || !book.answers[key]) throw fail('That answer is no longer saved.', 404);
+    delete book.answers[key];
+    if (book.seen) delete book.seen[key];
+    book.deleted = Object.fromEntries([...Object.entries(plainObject(book.deleted) ? book.deleted : {}), [key, now()]].slice(-200));
+    persist();
+    return siteAnswers(profileId);
+  }
   // The screen the app is on, for the browser to open each job's window there. Only plain
   // numbers travel: anything else is treated as "not known".
   function screenArea(profileId) {
@@ -502,6 +592,10 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         state.cleanup = (state.cleanup || []).filter(item => !(item.connectionId === client.id && item.jobId === body.jobId));
         persist();return reply(200, {ok:true});
       }
+      // Saved answers for the browser's own profile (see siteAnswers below).
+      if (req.url === '/v1/site-answers' && req.method === 'GET') return reply(200, {books:profileBooks(client.profileId), imported:!!(state.siteAnswersImported || {})[client.profileId]});
+      if (req.url === '/v1/site-answers' && req.method === 'POST') return reply(200, learnedBook(client.profileId, body.site, body.book));
+      if (req.url === '/v1/site-answers/import' && req.method === 'POST') return reply(200, importBook(client.profileId, body));
       const eventUrl = new URL(req.url,'http://127.0.0.1');
       if (eventUrl.pathname === '/v1/events' && req.method === 'GET') {
         const cursor = eventUrl.searchParams.get('after') || '';
@@ -545,6 +639,6 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   // Each exported job's resume folder and job link, so the Manage process table can show the
   // link of resumes exported before links were saved in the folder.
   const exportedLinks = () => state.jobs.filter(job => job.files && job.files.folder && job.url).map(job => ({folder:job.files.folder, url:job.url}));
-  return {start, stop, closeBrowserWindows, passwordSaved, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks};
+  return {start, stop, closeBrowserWindows, passwordSaved, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
 }
 module.exports = { createExtensionBridge, PORT };

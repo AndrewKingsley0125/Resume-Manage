@@ -1,5 +1,5 @@
 (() => {
-  const version=60;
+  const version=61;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -604,6 +604,8 @@
   }
   // Long lists are asked as plain text, then narrowed down on the page.
   const LONG_LIST=25;
+  // A dropdown with this many choices or fewer, all shown at once, is a fixed list (discoverOptions).
+  const SHORT_LIST=10;
   function closestOption(labels,answer,field) {
     const key=choiceKey(answer,field),words=key.split(' ').filter(Boolean);
     const named=labels.map(label=>({label,text:normalized(label)}));
@@ -673,7 +675,8 @@
   }
   async function waitFor(read,ms=1600) {
     const until=Date.now()+ms;
-    do {const result=read();if(result)return result;await pause(80);}while(Date.now()<until);
+    // Checked every 40 ms: each wait ends as soon as the page has done what it waits for.
+    do {const result=read();if(result)return result;await pause(40);}while(Date.now()<until);
     return null;
   }
   function scan() {
@@ -1064,7 +1067,19 @@
           const created=[...document.querySelectorAll(popupSelector)].filter(list=>visible(list) && !before.has(list));
           return created.length===1 && listOptions(created).length?created:null;
         };
-        lists=await waitFor(openLists,500) || (arrowDown(trigger),await waitFor(openLists,2500)) || lists;
+        // Open but empty, with nothing being fetched: a dropdown that lists choices only once
+        // something is typed (a city, a school). Waiting the full time for choices that never
+        // come cost three seconds on each.
+        const openedAt=Date.now();
+        const emptyOpen=()=>{
+          if(Date.now()-openedAt<600 || watch.seen.length)return null;
+          const shown=[...comboLists(el),...document.querySelectorAll(popupSelector)].filter(list=>visible(list) && !before.has(list));
+          return shown.length?shown:null;
+        };
+        // A dropdown you can type in is filled by typing and choosing from what the site finds,
+        // so it is not waited on as long: one whose choices are slow to appear is answered as text.
+        const patience=input && !input.readOnly?1200:2500;
+        lists=await waitFor(openLists,500) || (arrowDown(trigger),await waitFor(()=>openLists() || emptyOpen(),patience)) || lists;
         observedLists.set(el,lists);
         await pause(60);
         const loadedOnOpen=watch.seen.length>0;
@@ -1081,7 +1096,25 @@
         for(const list of lists.filter(visible)) {
           const scroller=optionScroller(list);
           if(!scroller)continue;
-          positions.set(scroller,scroller.scrollTop);scroller.scrollTop=0;scroller.dispatchEvent(new Event('scroll',{bubbles:true}));await pause(80);collect();
+          // A list short enough to show every choice at once has nothing below to load.
+          if(scroller.scrollTop===0 && scroller.scrollHeight-scroller.clientHeight<=1)continue;
+          positions.set(scroller,scroller.scrollTop);
+          // Every choice already drawn (a plain list, not one that draws only what is in view):
+          // scrolling can only make the site load more at the end, so it jumps there instead of
+          // stepping through a country list a screen at a time.
+          const drawn=listOptions([list]).reduce((sum,option)=>sum+option.getBoundingClientRect().height,0);
+          if(drawn>=scroller.scrollHeight*0.9) {
+            let end=false;
+            for(let step=0;step<40 && labels.size<2000;step++) {
+              ensure();
+              const height=scroller.scrollHeight;
+              scroller.scrollTop=height;scroller.dispatchEvent(new Event('scroll',{bubbles:true}));await pause(120);collect();
+              if(scroller.scrollHeight===height && !list.matches('[aria-busy="true"]')){end=true;break;}
+            }
+            if(!end)complete=false;
+            continue;
+          }
+          scroller.scrollTop=0;scroller.dispatchEvent(new Event('scroll',{bubbles:true}));await pause(80);collect();
           let bottom=false;
           for(let step=0;step<120 && labels.size<2000;step++) {
             ensure();
@@ -1101,7 +1134,11 @@
         // or too many to send: ChatGPT supplies plain text and the fill narrows to it.
         const editable=!!input && !input.readOnly,single=field.answerFormat!=='multiple';
         const tooLong=labels.size>LONG_LIST && single;
-        const fromServer=editable && single && !!labels.size && (loadedOnOpen || tooLong || await searchesServer(input,watch));
+        // Whether typing fetches the choices from the site's server is tested by typing (nearly a
+        // second each). A short list that came complete without a request (Yes/No, gender,
+        // veteran status) is the whole list: a search dropdown opens empty, or on a long list.
+        const shortAndWhole=complete && labels.size<=SHORT_LIST && !loadedOnOpen;
+        const fromServer=editable && single && !!labels.size && (loadedOnOpen || tooLong || !shortAndWhole && await searchesServer(input,watch));
         if((!labels.size || tooLong || fromServer) && editable){entry.fullOptions=[...labels];field.options=[];field.answerFormat='text';field.fillMode='search';field.optionsStatus='not-applicable';}
         delete field.optionsError;entry.discovered=true;
       }catch(error){
@@ -1472,7 +1509,8 @@
     const errors=new Map();
     const attempt=async item=>{try{await fillOne(item);errors.delete(item);}catch(error){errors.set(item,error);}};
     for(const item of items)await attempt(item);
-    await pause(400);
+    // A moment for the form to react (a site may clear or reformat what went in) before checking.
+    await pause(300);
     for(const item of items) {
       const failed=errors.get(item);
       // Search results that need a decision go back to ChatGPT rather than being retried.

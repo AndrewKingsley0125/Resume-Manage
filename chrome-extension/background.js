@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, mailCode, pickCodeMail, jobInFlight, experienceAnswers, phoneCorrections, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, mailCode, pickCodeMail, jobInFlight, experienceAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -173,18 +173,28 @@ const jobPath = id => '/v1/jobs/' + encodeURIComponent(id);
 // Saved answers for each profile and site, kept across jobs. Writes are queued
 // so a fill and a submit report arriving together cannot drop each other.
 let siteWrites = Promise.resolve();
-async function siteBooks() {return (await chrome.storage.local.get('siteAnswers')).siteAnswers || {};}
+// The books live in Resume Manager, where you can see, edit and add to them (its Saved answers
+// window), and every browser running the profile shares them. What this browser saved before
+// they moved there is sent once, then left as it was.
+async function siteBooksOf(profileId) {
+  const result=await request('/v1/site-answers');
+  if(!result.imported && profileId) {
+    const local=((await chrome.storage.local.get('siteAnswers')).siteAnswers || {})[profileId] || {};
+    for(const [site,book] of Object.entries(local))await request('/v1/site-answers/import',{site,book}).catch(()=>{});
+    await request('/v1/site-answers/import',{done:true}).catch(()=>{});
+    if(Object.keys(local).length)return (await request('/v1/site-answers')).books || {};
+  }
+  return result.books || {};
+}
 function rememberSite(job,fields,values) {
   const write=siteWrites.then(async()=>{
     if(!job?.profileId)return 0;
-    const all=await siteBooks(),books={...all[job.profileId]},basis=profileBasis(job.profile);
+    const books=await siteBooksOf(job.profileId),basis=profileBasis(job.profile);
     let saved=0;
     for(const site of new Set(fields.map(field=>field.site).filter(Boolean))) {
       const result=learnSiteAnswers(books[site],fields.filter(field=>field.site===site),values,{jobId:job.id,company:job.company,basis});
-      books[site]=result.book;saved+=result.saved;
+      await request('/v1/site-answers',{site,book:result.book});saved+=result.saved;
     }
-    all[job.profileId]=books;
-    await chrome.storage.local.set({siteAnswers:all});
     return saved;
   });
   siteWrites=write.catch(()=>{});
@@ -193,7 +203,7 @@ function rememberSite(job,fields,values) {
 // Answers that need no ChatGPT: saved site answers in the site's wording, then
 // profile facts. Contact fields are "fixed": they come from the profile or stay blank.
 async function knownAnswers(job,fields) {
-  const books=(await siteBooks())[job.profileId] || {},basis=profileBasis(job.profile),site=new Map();
+  const books=await siteBooksOf(job.profileId).catch(()=>({})),basis=profileBasis(job.profile),site=new Map();
   let restored=fields;
   for(const name of new Set(fields.map(field=>field.site).filter(Boolean))) {
     const result=recallSiteAnswers(restored.filter(field=>field.site===name),books[name],basis);
@@ -416,7 +426,7 @@ async function resumeSubmitWatches() {
   for(const [id,run] of Object.entries(await runs()))if(run.submitWatch)watchSubmission(id).catch(()=>{});
 }
 async function siteMemory(job,run) {
-  const books=(await siteBooks())[job.profileId] || {},basis=profileBasis(job.profile);
+  const books=await siteBooksOf(job.profileId).catch(()=>({})),basis=profileBasis(job.profile);
   return [...new Set((run.fields || []).map(field=>field.site).filter(Boolean))].map(site=>({site,count:siteAnswerCount(books[site],basis)}));
 }
 // ---------- Focus emulation ----------
@@ -606,7 +616,10 @@ async function collectAnswers(id,run,response) {
   const asked=askedFields(run),{retry=[]}=JSON.parse(response);
   // Contact facts come from the profile only, never from ChatGPT.
   const fixed=new Set(run.fixedIds || []);
-  const generated=mergeGeneratedAnswers(asked,parseAnswers(response,asked)).filter(item=>!fixed.has(item.id));
+  // This job's expected pay, for a pay question ChatGPT answered without a figure (core.mjs briefAnswer).
+  const job=await request(jobPath(id)).catch(()=>null);
+  const pay=job?{year:expectedPay(job.jd,job.profile,'year').text,hour:expectedPay(job.jd,job.profile,'hour').text}:null;
+  const generated=mergeGeneratedAnswers(asked,parseAnswers(response,asked),{pay}).filter(item=>!fixed.has(item.id));
   const answerBook=rememberAnswers(run.answerBook,run.fields || [],generated);
   // Answers just generated belong to these exact fields, including repeated labels the book cannot hold.
   const byId=new Map(generated.map(item=>[item.id,item.answer]));
@@ -2177,7 +2190,7 @@ async function command(message) {
   }
   if (action === 'clearSiteAnswers') {
     const job=await request(jobPath(id)),site=String(message.site || '');
-    await (siteWrites=siteWrites.then(async()=>{const all=await siteBooks();if(all[job.profileId])delete all[job.profileId][site];await chrome.storage.local.set({siteAnswers:all});}).catch(()=>{}));
+    await (siteWrites=siteWrites.then(()=>request('/v1/site-answers',{site,book:null})).catch(()=>{}));
     return {message:`Saved answers for ${site} cleared for this profile.`};
   }
   if (action === 'complete') {

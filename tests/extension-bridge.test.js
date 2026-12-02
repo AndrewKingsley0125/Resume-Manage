@@ -639,3 +639,35 @@ test('the job state is saved compact, changes close together are saved together,
   await s.bridge.stop();
   assert.ok(saved().jobs.some(item => item.id === job.id), 'stop saves it');
 });
+
+test('saved answers live in the app: the browser reads and writes its profile\'s, and you can add, edit and delete them', async t => {
+  const s = await service(t);
+  const one = await s.pair('Chrome One');
+  const token = one.token;
+  // What the browser had saved before is sent once.
+  assert.equal((await s.send('/v1/site-answers', undefined, token)).body.imported, false);
+  await s.send('/v1/site-answers/import', {site: 'greenhouse', book: {basis: 'b', answers: {'select|gender#0': {label: 'Gender', answer: 'Man', jobs: 2, savedAt: 5}}, seen: {}}}, token);
+  await s.send('/v1/site-answers/import', {done: true}, token);
+  let got = (await s.send('/v1/site-answers', undefined, token)).body;
+  assert.equal(got.imported, true);
+  assert.equal(got.books.greenhouse.answers['select|gender#0'].answer, 'Man');
+  // Added and edited in the app.
+  let list = s.bridge.saveSiteAnswer('p1', {site: 'Greenhouse', label: 'How did you hear about us?', answer: 'LinkedIn'});
+  assert.deepEqual(list[0].answers.map(item => [item.label, item.answer, item.manual]).sort(), [['Gender', 'Man', false], ['How did you hear about us?', 'LinkedIn', true]]);
+  list = s.bridge.saveSiteAnswer('p1', {site: 'greenhouse', key: 'select|gender#0', label: 'Gender', answer: 'Prefer not to say'});
+  assert.equal(list[0].answers.find(item => item.key === 'select|gender#0').manual, true);
+  // The browser learns from a form with an older copy: yours are kept.
+  await s.send('/v1/site-answers', {site: 'greenhouse', book: {basis: 'b', answers: {'select|gender#0': {label: 'Gender', answer: 'Man', jobs: 3, savedAt: 6}}, seen: {}}}, token);
+  got = (await s.send('/v1/site-answers', undefined, token)).body.books.greenhouse.answers;
+  assert.equal(got['select|gender#0'].answer, 'Prefer not to say');
+  assert.equal(got['*|how did you hear about us?#0'].answer, 'LinkedIn');
+  // Deleted: gone, and a stale copy from the browser does not bring it back.
+  s.bridge.deleteSiteAnswer('p1', {site: 'greenhouse', key: '*|how did you hear about us?#0'});
+  s.bridge.saveSiteAnswer('p1', {site: 'greenhouse', label: 'Veteran?', answer: 'No'});
+  list = s.bridge.deleteSiteAnswer('p1', {site: 'greenhouse', key: '*|veteran?#0'});
+  assert.ok(!list[0].answers.some(item => /hear|veteran/i.test(item.label)));
+  // Only the browser's own profile, and nothing for a bad site name.
+  assert.deepEqual(s.bridge.siteAnswers('p2'), []);
+  assert.throws(() => s.bridge.saveSiteAnswer('p1', {site: 'not a site!', label: 'Q', answer: 'A'}), /Enter the job site/);
+  assert.throws(() => s.bridge.saveSiteAnswer('p1', {site: 'lever', label: 'Q', answer: ''}), /Enter the answer/);
+});

@@ -10,6 +10,9 @@ contextBridge.exposeInMainWorld('api', {
   extensionCommand: args => ipcRenderer.invoke('extension:command', args),
   extensionReset: args => ipcRenderer.invoke('extension:reset', args),
   extensionSetCompany: args => ipcRenderer.invoke('extension:setCompany', args),
+  extensionSiteAnswers: profileId => ipcRenderer.invoke('extension:siteAnswers', profileId),
+  extensionSaveSiteAnswer: args => ipcRenderer.invoke('extension:saveSiteAnswer', args),
+  extensionDeleteSiteAnswer: args => ipcRenderer.invoke('extension:deleteSiteAnswer', args),
   // The password job sites are signed in with. It is written to the operating system's key
   // store and never read back, so the screen only ever knows whether one is saved.
   extensionSetSitePassword: args => ipcRenderer.invoke('extension:setSitePassword', args),

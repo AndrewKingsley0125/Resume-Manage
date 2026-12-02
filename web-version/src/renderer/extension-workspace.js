@@ -717,6 +717,22 @@
   const BUTTONS = '[&_.btn]:h-7 [&_.btn]:overflow-hidden [&_.btn]:rounded-md [&_.btn]:border-0 [&_.btn]:px-2.5 [&_.btn]:text-xs [&_.btn]:font-semibold [&_.btn-ghost]:bg-jr-neutral [&_.btn-ghost]:text-jr-subtle [&_.btn-ghost:hover]:bg-jr-neutral-hover [&_.btn-primary]:bg-jr-brand [&_.btn-primary]:text-jr-on-brand [&_.btn-primary:hover]:bg-jr-brand-hover';
   // One card per saved job. The board shows only what you need to scan it; the full story is
   // in the job's details panel, which a click on the card opens.
+  // The job link a card was made from, short (no https://, www. or trailing slash) with the whole
+  // address on hover. A click opens it in your default browser, never inside the app, and does
+  // not open the card's details.
+  function jobLinkButton(link) {
+    const shown = String(link).replace(/^https?:\/\/(?:www\.)?/i, '').replace(/\/$/, '');
+    const button = el('button', 'job-card-link block w-full min-w-0 cursor-pointer truncate border-0 bg-transparent p-0 text-left text-[11px] text-jr-subtlest hover:text-accent hover:underline', shown);
+    button.type = 'button';button.title = `${link}\nClick to open it in your browser.`;
+    button.setAttribute('aria-label', `Open the job link ${link}`);
+    button.addEventListener('pointerdown', event => event.stopPropagation());
+    button.addEventListener('click', async event => {
+      event.stopPropagation();
+      const opened = window.api && window.api.openProcessJobLink ? await window.api.openProcessJobLink(link).catch(error => ({error:error.message})) : {error:'Opening links is not available here.'};
+      if (opened && opened.error) $('extension-dispatch-status').textContent = `Could not open the link: ${opened.error}`;
+    });
+    return button;
+  }
   function jobCard(link, job) {
     const identity = jobIdentity(job, link);
     const open = job && isOpen(job);
@@ -738,7 +754,7 @@
       ? companyEditor(job, identity.company)
       : el('span', 'job-card-company min-w-0 truncate', identity.company || identity.host || '—'));
     if (system) who.append(el('span', 'job-card-site shrink-0 text-jr-subtlest', `· ${system}`));
-    names.append(title, who);
+    names.append(title, who, jobLinkButton(link));
     const tools = el('div', 'job-row-tools -mr-1 -mt-0.5 flex flex-none justify-end opacity-0 transition-opacity focus-within:opacity-100 group-hover/card:opacity-100 has-[[aria-expanded=true]]:opacity-100 [&_.btn]:h-7 [&_.btn]:min-w-7 [&_.btn]:rounded-md [&_.btn]:border-0 [&_.btn]:bg-transparent [&_.btn]:px-1.5 [&_.btn]:text-jr-subtle [&_.btn:hover]:bg-jr-neutral-hover');
     if (open && window.api && window.api.extensionCommand) tools.append(jobMenu(job));
     else if (saveLinks) {
@@ -1325,7 +1341,7 @@
     const who = el('div', 'flex min-w-0 items-center gap-2.5');
     const names = el('div', 'flex min-w-0 flex-col');
     names.append(el('strong', `job-card-title truncate text-[13px] font-semibold ${identity.title ? 'text-jr-text' : 'font-medium text-jr-subtlest'}`, identity.title || 'Untitled job'),
-      el('span', 'job-card-company truncate text-xs text-jr-subtle', identity.company || identity.host || '—'));
+      el('span', 'job-card-company truncate text-xs text-jr-subtle', identity.company || identity.host || '—'), jobLinkButton(link));
     who.append(avatar(identity), names);
     const first = cell(`border-l-[3px] border-solid ${STRIPE[lozengeKind(job)]} max-w-[360px]`, who);
     // Progress, site, when
@@ -1714,6 +1730,111 @@
     finally {pollBusy = false;}
   }
 
+  // ---------- Saved answers ----------
+  // The answers this profile gives the questions each job site asks on every job, kept in the app
+  // (extension-bridge.js siteAnswers) and used by the extension on new jobs. Shown by site; an
+  // answer is changed where it stands (saved when you leave the box or press Enter), deleted with
+  // its ×, or added with the form at the top.
+  const SITE_LABELS = {greenhouse:'Greenhouse', lever:'Lever', workday:'Workday', ashby:'Ashby', workable:'Workable', smartrecruiters:'SmartRecruiters', icims:'iCIMS', jobvite:'Jobvite', bamboohr:'BambooHR'};
+  let siteAnswerList = [];
+  // An answer as text, and back in the shape it had: a list of choices is separated by ";".
+  const answerText = value => Array.isArray(value) ? value.join('; ') : typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value ?? '');
+  const answerFrom = (textValue, before) => Array.isArray(before) ? textValue.split(/\s*;\s*/).filter(Boolean)
+    : typeof before === 'boolean' ? /^(?:yes|true|checked)$/i.test(textValue.trim()) : textValue.trim();
+  function siteAnswersStatus(message, error = false) {
+    const note = $('site-answers-status');
+    if (note) {note.textContent = message;note.classList.toggle('text-lz-danger', error);}
+  }
+  function renderSiteAnswers() {
+    const body = $('site-answers-body');
+    if (!body) return;
+    const query = ($('site-answers-search')?.value || '').trim().toLowerCase();
+    const sections = [];
+    for (const {site, answers} of siteAnswerList) {
+      const shown = answers.filter(item => !query || `${site} ${item.label} ${answerText(item.answer)}`.toLowerCase().includes(query));
+      if (!shown.length) continue;
+      const section = el('section', 'mb-4');
+      section.append(el('h3', 'm-0 mb-1.5 text-[13px] font-semibold text-ink', `${SITE_LABELS[site] || site} · ${answers.length} answer${answers.length === 1 ? '' : 's'}`));
+      const list = el('div', 'flex flex-col divide-y divide-line rounded-lg border border-line');
+      for (const item of shown) {
+        const row = el('div', 'grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_112px_auto] items-center gap-2 px-3 py-2');
+        const question = el('span', 'min-w-0 text-[13px] leading-snug text-ink [overflow-wrap:anywhere]', item.label || '(no question text)');
+        const box = el('input', 'min-w-0 rounded-md border border-line bg-elev px-2 py-1 text-[13px] text-ink outline-none focus:border-accent');
+        box.value = answerText(item.answer);box.setAttribute('aria-label', `Answer to ${item.label}`);
+        const save = async () => {
+          if (box.value === answerText(item.answer)) return;
+          try {
+            siteAnswerList = await window.api.extensionSaveSiteAnswer({profileId:currentProfile.id, site, key:item.key, label:item.label, answer:answerFrom(box.value, item.answer)});
+            siteAnswersStatus(`Saved: "${item.label}" on ${SITE_LABELS[site] || site}. Used on every new job there.`);
+            renderSiteAnswers();
+          } catch (error) {siteAnswersStatus(cleanError(error), true);box.value = answerText(item.answer);}
+        };
+        box.addEventListener('change', save);
+        box.addEventListener('keydown', event => {if (event.key === 'Enter') {event.preventDefault();box.blur();} else if (event.key === 'Escape') {box.value = answerText(item.answer);box.blur();event.stopPropagation();}});
+        const badge = el('span', `justify-self-start whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${item.manual ? 'bg-accent-ring text-accent' : 'bg-sunken text-muted'}`,
+          item.manual ? 'Yours' : `Learned · ${item.jobs} job${item.jobs === 1 ? '' : 's'}`);
+        badge.title = item.manual ? 'Added or changed by you: used on every new job on this site.' : 'Learned from forms this profile filled on this site.';
+        const remove = el('button', 'btn btn-ghost btn-sm text-[15px] leading-none', '×');remove.type = 'button';
+        remove.title = 'Delete this saved answer';remove.setAttribute('aria-label', `Delete the saved answer to ${item.label}`);
+        remove.addEventListener('click', async () => {
+          try {
+            siteAnswerList = await window.api.extensionDeleteSiteAnswer({profileId:currentProfile.id, site, key:item.key});
+            siteAnswersStatus(`Deleted: "${item.label}". It is learned again only after the site asks it on two more jobs.`);
+            renderSiteAnswers();
+          } catch (error) {siteAnswersStatus(cleanError(error), true);}
+        });
+        row.append(question, box, badge, remove);
+        list.append(row);
+      }
+      section.append(list);
+      sections.push(section);
+    }
+    if (!sections.length) sections.push(el('p', 'm-0 py-8 text-center text-[13px] text-muted', siteAnswerList.length
+      ? 'Nothing matches the search.'
+      : 'No saved answers yet. They are learned as this profile fills forms (a question is saved once a site has asked it on two jobs), or add your own with + Add answer.'));
+    body.replaceChildren(...sections);
+    const sites = $('site-answers-sites');
+    if (sites) sites.replaceChildren(...[...new Set([...siteAnswerList.map(item => item.site), 'greenhouse', 'lever', 'workday', 'ashby', 'workable'])].map(name => {const option = document.createElement('option');option.value = name;return option;}));
+  }
+  const cleanError = error => String((error && error.message) || error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+  async function openSiteAnswers() {
+    if (!currentProfile || !window.api || !window.api.extensionSiteAnswers) return;
+    $('site-answers').classList.remove('hidden');
+    siteAnswersStatus('');
+    try {siteAnswerList = await window.api.extensionSiteAnswers(currentProfile.id);} catch (error) {siteAnswerList = [];siteAnswersStatus(cleanError(error), true);}
+    renderSiteAnswers();
+    $('site-answers-search')?.focus();
+  }
+  function closeSiteAnswers() {
+    $('site-answers')?.classList.add('hidden');
+    $('site-answers-form')?.classList.add('hidden');
+  }
+  function initSiteAnswers() {
+    if (!document.querySelectorAll || !document.addEventListener) return;
+    $('extension-site-answers-open')?.addEventListener('click', openSiteAnswers);
+    document.querySelectorAll('[data-site-answers-close]').forEach(node => node.addEventListener('click', closeSiteAnswers));
+    $('site-answers-search')?.addEventListener('input', renderSiteAnswers);
+    const form = $('site-answers-form');
+    $('site-answers-add')?.addEventListener('click', () => {
+      form.classList.remove('hidden');$('site-answers-form-error').textContent = '';
+      ($('site-answers-site').value ? $('site-answers-question') : $('site-answers-site')).focus();
+    });
+    $('site-answers-cancel')?.addEventListener('click', () => {form.classList.add('hidden');form.reset();});
+    form?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const site = $('site-answers-site').value, label = $('site-answers-question').value, textValue = $('site-answers-answer').value;
+      const answer = textValue.includes(';') ? textValue.split(/\s*;\s*/).filter(Boolean) : textValue.trim();
+      try {
+        siteAnswerList = await window.api.extensionSaveSiteAnswer({profileId:currentProfile.id, site, label, answer});
+        siteAnswersStatus(`Added: "${label.trim()}" on ${site.trim()}. Used on every new job there.`);
+        // The site stays filled in, so several answers for one site go in one after another.
+        $('site-answers-question').value = '';$('site-answers-answer').value = '';$('site-answers-form-error').textContent = '';
+        $('site-answers-question').focus();
+        renderSiteAnswers();
+      } catch (error) {$('site-answers-form-error').textContent = cleanError(error);}
+    });
+    document.addEventListener('keydown', event => {if (event.key === 'Escape' && !$('site-answers')?.classList.contains('hidden')) closeSiteAnswers();});
+  }
   // ---------- Notifications ----------
   // A job that has just moved to Waiting on You gets a Windows notification, from the one window
   // running this profile. Jobs already waiting when the board opens do not; one that moves out
@@ -1747,6 +1868,7 @@
     // Opening or closing "Pair a browser" moves the board: fit it again.
     $('extension-pairing')?.addEventListener?.('toggle', fitBoard);
     watchNote();
+    initSiteAnswers();
     if (window.api && window.api.extensionState) {
       $('extension-save-password')?.addEventListener('click', async () => {
       const box = $('extension-site-password');

@@ -1343,15 +1343,21 @@ function releaseProfile(profileId, win) {
   if (windowOf(profileId) === win) driving.delete(profileId);
   return {driving:false};
 }
-// The usable area (no taskbar) of the screen holding the window that runs this profile - so a
-// job's Chrome window opens beside the board that sent it, not on another monitor. Falls back to
-// the app's first window, and to nothing at all while the app has no window: then the browser
-// chooses for itself, as it did before.
+// The usable area (no taskbar) of the screen a job's Chrome window opens on: with two or more
+// monitors, the one opposite the window that runs this profile, so the board stays in view; with
+// one, that screen. Falls back to the app's first window, and to nothing at all while the app has
+// no window: then the browser chooses for itself.
 function appScreenArea(profileId) {
   const win = windowOf(profileId) || (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null) || [...appWindows][0];
   if (!win || win.isDestroyed()) return null;
   try {
-    const display = screen.getDisplayMatching(win.getBounds());
+    // Job windows open on the screen opposite the app, so they never cover it: with several
+    // monitors, the one whose centre is farthest from the app's own screen; with one, that one.
+    const own = screen.getDisplayMatching(win.getBounds());
+    const centre = d => ({x:d.bounds.x + d.bounds.width / 2, y:d.bounds.y + d.bounds.height / 2});
+    const distance = d => {const a = centre(d), b = centre(own);return Math.hypot(a.x - b.x, a.y - b.y);};
+    const others = own ? screen.getAllDisplays().filter(d => d.id !== own.id) : [];
+    const display = others.length ? others.sort((a, b) => distance(b) - distance(a))[0] : own;
     const area = display && display.workArea;
     if (!area || !(area.width > 0) || !(area.height > 0)) return null;
     return {left:Math.round(area.x), top:Math.round(area.y), width:Math.round(area.width), height:Math.round(area.height)};
@@ -1599,6 +1605,10 @@ app.whenReady().then(async () => {
     }
   });
   ipcMain.handle('extension:setCompany', (_event, args) => extensionBridge.setCompany(args.profileId, args.jobId, args.company));
+  // Saved answers for each job site (the Saved answers window on the board).
+  ipcMain.handle('extension:siteAnswers', (_event, profileId) => extensionBridge.siteAnswers(String(profileId || '')));
+  ipcMain.handle('extension:saveSiteAnswer', (_event, args) => extensionBridge.saveSiteAnswer(String(args && args.profileId || ''), args || {}));
+  ipcMain.handle('extension:deleteSiteAnswer', (_event, args) => extensionBridge.deleteSiteAnswer(String(args && args.profileId || ''), args || {}));
   // The password job sites are signed in with: saved encrypted, never read back to the screen.
   ipcMain.handle('extension:setSitePassword', (_event, args) => {
     const result = saveSitePassword(args && args.profileId, args && args.password);

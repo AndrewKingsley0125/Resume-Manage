@@ -427,9 +427,18 @@ function topicBasis(basis,label) {
 const legacyBasis=basis=>String(basis || '').startsWith('v2;')?/;legacy:([^;]*)$/.exec(basis)?.[1] || '':String(basis || '');
 // Whether a saved answer still fits the profile: by its own topic fingerprint, or, saved
 // before topics existed, by the whole-profile fingerprint the book had then.
-const entryCurrent=(book,entry,basis)=>entry.basis!==undefined?entry.basis===topicBasis(basis,entry.label):book.basis===legacyBasis(basis);
+// An answer you added or edited yourself in Resume Manager (manual) always holds: it does not
+// wait for two jobs, does not depend on the profile's fingerprint, and learning never replaces it.
+const entryCurrent=(book,entry,basis)=>!!entry.manual || (entry.basis!==undefined?entry.basis===topicBasis(basis,entry.label):book.basis===legacyBasis(basis));
+const entryUsable=(book,key,entry,basis)=>!!entry && entryCurrent(book,entry,basis) && (!!entry.manual || entryJobs(book,key,entry)>=SITE_DEFAULT_JOBS);
+// A question you added in Resume Manager is saved under "*|" and its wording: it matches that
+// question on the site whatever kind of box the site uses for it.
+function manualEntry(book,field) {
+  const label=norm(field.label);
+  return Object.entries(book?.answers || {}).find(([key,entry])=>key.startsWith('*|') && entry.manual && norm(entry.label)===label) || null;
+}
 export function learnSiteAnswers(book,fields,values,{jobId='unknown',company='',basis='',now=Date.now()}={}) {
-  const kept=Object.entries(book?.answers || {}).filter(([,entry])=>entryCurrent(book,entry,basis)).map(([key,entry])=>[key,{...entry,basis:topicBasis(basis,entry.label)}]);
+  const kept=Object.entries(book?.answers || {}).filter(([,entry])=>entryCurrent(book,entry,basis)).map(([key,entry])=>[key,entry.manual?entry:{...entry,basis:topicBasis(basis,entry.label)}]);
   const answers=Object.fromEntries(kept),seen={...(book?.seen || {})},keys=siteKeys(fields);
   const byId=new Map(values.map(item=>[item.id,item.value])),contact=new Set(profileAnswers(fields).fixed),named=norm(company);
   let saved=0;
@@ -441,6 +450,8 @@ export function learnSiteAnswers(book,fields,values,{jobId='unknown',company='',
     const earlier={...seen[key]};delete earlier[jobId];
     const jobs=Object.entries({...earlier,[jobId]:value}).slice(-10);
     seen[key]=Object.fromEntries(jobs);
+    // Yours stays as you set it; only how often the site asks is noted.
+    if(answers[key]?.manual || manualEntry(book,field))continue;
     if(jobs.length<SITE_DEFAULT_JOBS){delete answers[key];continue;}
     if(!same(answers[key]?.answer,value))saved++;
     answers[key]={answer:value,label:field.label,savedAt:now,jobs:jobs.length,basis:topicBasis(basis,field.label),...Object.fromEntries(keptProps.filter(name=>field[name]!==undefined).map(name=>[name,field[name]]))};
@@ -451,8 +462,10 @@ export function recallSiteAnswers(fields,book,basis) {
   if(!book)return {fields,answers:[]};
   const keys=siteKeys(fields),answerable=new Set(answerableQuestions(fields).map(field=>field.id)),answers=[];
   const restored=fields.map(field=>{
-    const key=keys.get(field.id),entry=answerable.has(field.id) && !field.experience && book.answers?.[key];
-    if(!entry || !entryCurrent(book,entry,basis) || entryJobs(book,key,entry)<SITE_DEFAULT_JOBS)return field;
+    const key=keys.get(field.id),usable=answerable.has(field.id) && !field.experience;
+    const own=usable && book.answers?.[key],added=usable && !own && manualEntry(book,field);
+    const entry=own || added?.[1];
+    if(!entryUsable(book,own?key:added?.[0],entry,basis))return field;
     const props=Object.fromEntries(keptProps.filter(name=>entry[name]!==undefined && field[name]===undefined).map(name=>[name,entry[name]]));
     const next={...field,...props},answer=optionAnswer(next,entry.answer);
     if(answer==null)return field;
@@ -461,13 +474,15 @@ export function recallSiteAnswers(fields,book,basis) {
   });
   return {fields:restored,answers};
 }
-export function siteAnswerCount(book,basis) {return book?Object.entries(book.answers || {}).filter(([key,entry])=>entryCurrent(book,entry,basis) && entryJobs(book,key,entry)>=SITE_DEFAULT_JOBS).length:0;}
+export function siteAnswerCount(book,basis) {return book?Object.entries(book.answers || {}).filter(([key,entry])=>entryUsable(book,key,entry,basis)).length:0;}
 
-export function mergeGeneratedAnswers(fields,generated) {
+// pay: this job's expected pay ({year, hour}, from expectedPay), for a pay question ChatGPT
+// answered with no figure.
+export function mergeGeneratedAnswers(fields,generated,{pay=null}={}) {
   const answerable=new Set(answerableQuestions(fields).map(field=>field.id));
   const proposed=new Map(generated.map(item=>[item.id,item.answer]));
   return fields.map(field=>({id:field.id,answer:!answerable.has(field.id) ? null
-    : proposed.has(field.id) ? payOnly(field,optionAnswer(field,proposed.get(field.id))) : null}));
+    : proposed.has(field.id) ? briefAnswer(field,optionAnswer(field,proposed.get(field.id)),pay) : null}));
 }
 const EDUCATION_QUESTION=/\b(?:school|university|college|institution|degree|discipline|major|field of study)\b/i;
 // A form asking how old I am, or when I was born: an age box, an age range to choose from, or
@@ -503,12 +518,44 @@ export function personalContext(profile = {}, questions = []) {
 //   single figure -> that figure
 //   nothing posted -> $140,000 per year, or $70-$80 per hour
 const US_STATES='AL Alabama,AK Alaska,AZ Arizona,AR Arkansas,CA California,CO Colorado,CT Connecticut,DE Delaware,DC District of Columbia,FL Florida,GA Georgia,HI Hawaii,ID Idaho,IL Illinois,IN Indiana,IA Iowa,KS Kansas,KY Kentucky,LA Louisiana,ME Maine,MD Maryland,MA Massachusetts,MI Michigan,MN Minnesota,MS Mississippi,MO Missouri,MT Montana,NE Nebraska,NV Nevada,NH New Hampshire,NJ New Jersey,NM New Mexico,NY New York,NC North Carolina,ND North Dakota,OH Ohio,OK Oklahoma,OR Oregon,PA Pennsylvania,PR Puerto Rico,RI Rhode Island,SC South Carolina,SD South Dakota,TN Tennessee,TX Texas,UT Utah,VT Vermont,VA Virginia,WA Washington,WV West Virginia,WI Wisconsin,WY Wyoming'.split(',').map(item=>[item.slice(0,2),item.slice(3)]);
-const SALARY_QUESTION=/salary|compensation (?:expectation|requirement)|(?:compensation|pay) range|compensation .{0,30}expect|expected (?:pay|compensation|salary|rate)|desired (?:pay|salary|compensation|rate)|(?:target|base) (?:pay|compensation)|pay (?:expectation|requirement)|(?:hourly|bill|pay) rate|rate expectation|^\s*(?:total )?compensation\s*[?:*]*\s*$/i;
+const SALARY_QUESTION=/salary|\bcompensation\b|\bwages?\b|desired (?:\w+ ){0,2}(?:pay|salary|compensation|rate)|(?:annual|base|yearly) pay|compensation (?:expectation|requirement)|(?:compensation|pay) range|compensation .{0,30}expect|expected (?:pay|compensation|salary|rate)|desired (?:pay|salary|compensation|rate)|(?:target|base) (?:pay|compensation)|pay (?:expectation|requirement)|(?:hourly|bill|pay) rate|rate expectation|^\s*(?:total )?compensation\s*[?:*]*\s*$/i;
 // A pay answer is the figure alone: "$150,000", "$140,000 - $160,000", "$75/hour". Whatever
 // else ChatGPT adds ("negotiable", "plus bonus", "depending on the total package") is dropped,
 // and a number box gets digits only.
 const MONEY=/\$?\s?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s?[kK]\b)?/;
 const PAY_FIGURE=new RegExp(`${MONEY.source}(?:\\s?(?:-|–|—|to)\\s?${MONEY.source})?(?:\\s?(?:\\/|per|an|a)\\s?(?:hour|hr|year|yr|annum|annually))?`,'i');
+// ChatGPT's answer to a text question, cut to what the question asks, whatever it wrote around
+// it: the length rules in the prompt are not always kept.
+//   A yes/no question ("Are you willing to relocate?") takes "Yes" or "No" alone, unless it asks
+//   for more ("If yes, please explain").
+//   A pay question takes the figure or range alone; with no figure at all ("Negotiable"), this
+//   job's expected pay.
+//   Any other short-fact question (how you heard, start date, citizenship) keeps its first
+//   sentence when the answer runs on.
+const YES_NO_QUESTION=/^\s*(?:are|do|does|did|will|would|have|has|had|can|could|is|was|were|should|shall|may)\b/i;
+const WANTS_MORE=/\bif (?:yes|so|not|no|applicable)\b|\bplease (?:explain|describe|specify|list|provide|share|elaborate|tell)\b|\b(?:explain|describe|elaborate)\b|\bwhich\b|\bwhat\b|\bhow\b/i;
+export function briefAnswer(field,answer,pay=null) {
+  if(typeof answer!=='string' || answerFormat(field)!=='text' || field.type==='textarea' && answerLength(field)==='detailed')return answer;
+  const label=String(field.label || ''),question=questionPart(label).trim();
+  const said=/^\s*["']?(yes|no)\b/i.exec(answer);
+  // "Can you share your salary expectations?" reads like a yes/no question: a figure answers it.
+  if(SALARY_QUESTION.test(label) && !said && PAY_FIGURE.test(answer))return payOnly(field,answer);
+  if(YES_NO_QUESTION.test(question) && !WANTS_MORE.test(label))
+    return said?said[1].charAt(0).toUpperCase()+said[1].slice(1).toLowerCase():answer;
+  if(SALARY_QUESTION.test(label)) {
+    if(PAY_FIGURE.test(answer))return payOnly(field,answer);
+    const fallback=pay && (/hour|hourly|\brate\b/i.test(label)?pay.hour:pay.year);
+    return fallback?payOnly(field,fallback):answer;
+  }
+  if(answerLength(field)==='short') {
+    const text=answer.trim();
+    if(text.split(/\s+/).length<=8)return answer;
+    // The first sentence (not split at "U.S." or "e.g."), or the part before a dash or semicolon.
+    const first=text.split(/(?<!\b[A-Za-z])\.\s+(?=[A-Z(])|;\s+|\s+[—–-]\s+/)[0].replace(/[.,;:\s]+$/,'').trim();
+    return first && first.length<text.length?first:answer;
+  }
+  return answer;
+}
 export function payOnly(field,answer) {
   if(typeof answer!=='string' || !SALARY_QUESTION.test(field.label || '') || answerFormat(field)!=='text')return answer;
   const figure=PAY_FIGURE.exec(answer)?.[0]?.trim();

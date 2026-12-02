@@ -459,6 +459,8 @@
                 </details>
               </div>
               <span id="extension-driving-note" class="ext-driving-note rounded-full bg-lz-warning-bg px-2.5 py-0.5 text-[12px] font-semibold text-lz-warning" hidden></span>
+              <!-- The answers this profile gives each job site's usual questions: see, edit, add. -->
+              <button id="extension-site-answers-open" class="btn btn-ghost btn-sm" type="button" title="The answers saved for the questions each job site asks on every job. See them, change them, or add your own.">Saved answers</button>
               <!-- The on/off settings, folded into one menu. -->
               <details id="extension-options" class="relative">
                 <summary class="btn btn-ghost btn-sm list-none [&::-webkit-details-marker]:hidden" title="Settings for how applications are run">Options <span aria-hidden="true" class="text-[10px] text-muted">&#9662;</span></summary>
@@ -1144,6 +1146,44 @@
           <button class="btn btn-ghost" data-review-close type="button">Not now</button>
           <button id="resume-review-confirm" class="btn btn-primary" type="button">Confirm &amp; export</button>
         </div>
+      </div>
+    </div>
+
+    <!-- Saved answers: the answers this profile gives the questions each job site asks on every
+         job, learned from filled forms or added here. -->
+    <div id="site-answers" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="site-answers-title">
+      <div class="modal-backdrop" data-site-answers-close></div>
+      <div class="modal-card modal-card-wide h-[86vh] w-[min(920px,96vw)]">
+        <div class="modal-header-row">
+          <div>
+            <h2 id="site-answers-title" class="m-0 text-lg font-bold">Saved answers</h2>
+            <p class="muted small mb-0 mt-0.5">What this profile answers to the questions each job site asks on every job. Learned answers are used once a site has asked the question on two jobs; the ones you add or change here are used on every new job, and are never replaced by a learned one.</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" data-site-answers-close type="button">Close</button>
+        </div>
+        <div class="flex shrink-0 flex-wrap items-center gap-2 border-b border-line pb-3">
+          <input id="site-answers-search" type="search" placeholder="Search questions and answers" class="min-w-[220px] flex-1 rounded-lg border border-line bg-elev px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent" />
+          <button id="site-answers-add" class="btn btn-primary btn-sm" type="button">+ Add answer</button>
+        </div>
+        <form id="site-answers-form" class="hidden shrink-0 grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2 border-b border-line py-3" autocomplete="off">
+          <label class="m-0 flex flex-col gap-1 text-[12px] text-muted">Job site
+            <input id="site-answers-site" list="site-answers-sites" placeholder="greenhouse, lever, workday, or jobs.example.com" class="rounded-lg border border-line bg-elev px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-accent" />
+          </label>
+          <label class="m-0 flex flex-col gap-1 text-[12px] text-muted">Question, as the site words it
+            <input id="site-answers-question" placeholder="How did you hear about this job?" class="rounded-lg border border-line bg-elev px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-accent" />
+          </label>
+          <label class="col-span-2 m-0 flex flex-col gap-1 text-[12px] text-muted">Answer (for a question with several choices, separate them with ;)
+            <input id="site-answers-answer" placeholder="LinkedIn" class="rounded-lg border border-line bg-elev px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-accent" />
+          </label>
+          <div class="col-span-2 flex items-center justify-end gap-2">
+            <span id="site-answers-form-error" class="mr-auto text-[12px] text-lz-danger"></span>
+            <button id="site-answers-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+            <button class="btn btn-primary btn-sm" type="submit">Save answer</button>
+          </div>
+          <datalist id="site-answers-sites"></datalist>
+        </form>
+        <div id="site-answers-body" class="modal-body min-h-0 flex-1 overflow-y-auto py-2 pr-1"></div>
+        <p id="site-answers-status" class="m-0 shrink-0 border-t border-line pt-2.5 text-[12px] text-muted"></p>
       </div>
     </div>
 
