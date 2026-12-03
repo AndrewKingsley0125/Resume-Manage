@@ -1,5 +1,5 @@
 (() => {
-  const version=61;
+  const version=68;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -418,10 +418,14 @@
     let group=members[0].parentElement;
     while(group && !members.every(member=>group.contains(member)))group=group.parentElement;
     const common=members.length>1?group:null;
-    for(let depth=0;group && depth<4 && !group.matches('form,body');group=group.parentElement,depth++) {
+    // Workday wraps its checkbox list in a grid named only "grid", several boxes below the
+    // fieldset whose legend asks the question: a role's own name is not a question.
+    const generic=/^(?:grid|group|list|listbox|table|row|rows|cell|region|presentation|checkbox group|radio group)$/i;
+    for(let depth=0;group && depth<8 && !group.matches('form,body');group=group.parentElement,depth++) {
       if([...group.querySelectorAll(questionControls)].some(control=>!belongs(control)))break;
       const title=[...group.querySelectorAll('legend,.application-label,.ashby-application-form-question-title,.question-title,label')].find(node=>!isOption(node) && text(node));
-      const name=ariaName(group) || (title ? ownText(title) : '');
+      const aria=ariaName(group);
+      const name=(aria && !generic.test(aria.trim()) ? aria : '') || (title ? ownText(title) : '');
       if(name)return cleanLabel(name);
     }
     // Text beside the first choice, else above the box holding every choice (Gem).
@@ -710,6 +714,14 @@
       // Workday's work-experience and education entries: which job or school, and which part.
       const slot=experienceSlot(el,field.label,historyAnchors);
       if(slot)field.experience=slot;
+      // A Workday date outside the work history is three boxes named only Month, Day and Year;
+      // the question ("Date", the day you sign the disability form) is on their block.
+      if(!slot && onWorkday() && /^dateSection(?:Month|Day|Year)/.test(el.getAttribute('data-automation-id') || '')) {
+        const block=el.closest('[data-automation-id^="formField-"]');
+        field.datePart=/Month/.test(el.getAttribute('data-automation-id'))?'month':/Day/.test(el.getAttribute('data-automation-id'))?'day':'year';
+        field.dateOf=cleanLabel(text(block?.querySelector('legend,label')) || '') || '';
+        field.dateBlock=(block?.getAttribute('data-automation-id') || '').replace(/^formField-/,'');
+      }
       const scannedLabel=field.label;
       if(type==='file') {
         // The label on the input is often just "Attach"; the question is on its group.
@@ -800,12 +812,14 @@
         let members = el.name ? [...container.querySelectorAll('input')].filter(m => m.type === type && m.name === el.name) : namelessGroup(el, type);
         // Each Workday job's "I currently work here" box belongs to that job alone.
         if (type === 'checkbox' && onWorkday() && experiencePart(el, label(el)) === 'current') members = [el];
-        // "Select all that apply" whose every box has its own name (Greenhouse): the fieldset holding
-        // only these boxes is the question, and each box is one of its options.
-        if (type === 'checkbox' && members.length === 1 && container.matches('fieldset,[role="group"]')) {
+        // "Select all that apply" whose every box has its own name (Greenhouse), or none at all
+        // (Workday's checkbox groups): the fieldset holding only these boxes is the question, and
+        // each box is one of its options.
+        if (type === 'checkbox' && members.length <= 1 && container.matches('fieldset,[role="group"]')) {
           const boxes = [...container.querySelectorAll('input[type="checkbox"]')].filter(m => !handled.has(m) && m.closest('fieldset,[role="group"]') === container);
           const onlyBoxes = [...container.querySelectorAll(questionControls)].every(control => control.matches('input[type="checkbox"]'));
-          if (boxes.length > 1 && onlyBoxes && new Set(boxes.map(m => m.name)).size === boxes.length) members = boxes;
+          const ownNames = boxes.every(m => !m.name) || new Set(boxes.map(m => m.name)).size === boxes.length;
+          if (boxes.length > 1 && onlyBoxes && ownNames) members = boxes;
         }
         add(el,type,members,members.map(m => [...(m.labels || [])].map(text).join(' ') || m.value));
       } else if (type === 'select') {
@@ -1262,6 +1276,7 @@
           const until=Date.now()+5000;let last=null,since=Date.now();
           while(Date.now()<until) {
             check();
+            if(takenByWorkday())return [];
             const shown=options().filter(visible).map(text),signature=shown.join('|');
             if(signature!==last){last=signature;since=Date.now();}
             const busy=[...document.querySelectorAll('[class*="loading-message"],[class*="loadingMessage"],[aria-busy="true"]')].some(visible);
@@ -1278,10 +1293,14 @@
         let suggestion=null,candidates=[],query='',close=false;
         const queries=[...new Set([...(item.searchText?[item.searchText]:[]),...narrowingQueries(typed)])];
         const enter=()=>{for(const type of ['keydown','keypress','keyup'])input.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true,composed:true}));};
+        // Workday picks the answer itself when the search finds exactly one result: the choice
+        // appears as a selected item and no list opens. That is the answer taken, not "no results".
+        const takenByWorkday=()=>field.controlKind==='workday-prompt' && workdayChosen(el).some(chosen=>normalized(chosen)===normalized(typed) || normalized(chosen)===normalized(wanted) || closestOption([chosen],typed,field).match);
         for(const value of queries) {
           setValue(input,value);
           if(field.controlKind==='workday-prompt')enter();
           const shown=await results();
+          if(takenByWorkday())return;
           if(!shown.length)continue;
           const found=closestOption(shown,typed,field);
           if(found.match){query=value;suggestion=options().filter(visible).find(option=>text(option)===found.match);break;}
@@ -1383,6 +1402,7 @@
   // Read the control back after every field is filled: answering one question
   // can re-render or reset another.
   function fieldHolds(entry,item) {
+    if(entry)reattach(entry);
     if(!entry || !entry.el.isConnected)return false;
     const {el,members,field}=entry,answers=[].concat(item.answer);
     if(field.type==='file')return true;
@@ -1406,6 +1426,7 @@
   // What the control shows now, in the site's own wording: the chosen option's
   // text rather than the answer that was typed to find it. Null when empty.
   function currentValue(entry) {
+    if(entry)reattach(entry);
     if(!entry || !entry.el.isConnected)return null;
     const {el,members,field}=entry;
     let value;
@@ -1430,8 +1451,20 @@
     if(!samePage())throw new Error('The application page changed.');
     return {scanId,values:[...scanned].map(([id,entry])=>({id,value:currentValue(entry),preset:entry.el.isConnected && preset(entry.el,entry.members || [],entry.field.type)}))};
   }
+  // A site that draws a block again (Workday redraws a job's entry as soon as one of its boxes
+  // changes) replaces the boxes the scan saw with new ones of the same id. The question is the
+  // same, so the new box is taken in its place rather than the field being called changed.
+  function reattach(entry) {
+    if (entry.el.isConnected || !entry.el.id || entry.members?.length > 1) return;
+    const again = document.getElementById(entry.el.id);
+    if (!again || again.tagName !== entry.el.tagName || again.type !== entry.el.type) return;
+    if (!sameQuestion(label(again), entry.label)) return;
+    entry.el = again;
+    if (entry.members?.length === 1) entry.members = [again];
+  }
   async function fillOne(item) {
       const entry = scanned.get(item.id);
+      if (entry) reattach(entry);
       if (!entry || item.scanId !== scanId || !entry.el.isConnected || entry.field.manualOnly) throw new Error('Field changed or requires manual input. Rescan.');
       const {el,members,field} = entry;
       // Earlier answers can come from a previous scan that already read this control.
@@ -1720,7 +1753,9 @@
     fire(PointerEvent, 'pointerover');fire(MouseEvent, 'mouseover');
     fire(PointerEvent, 'pointerdown', {buttons:1});fire(MouseEvent, 'mousedown', {buttons:1});
     fire(PointerEvent, 'pointerup');fire(MouseEvent, 'mouseup');
-    target.click();
+    // The point can land on a button's icon, an SVG shape, which has no click() of its own.
+    if (typeof target.click === 'function') target.click();
+    else fire(MouseEvent, 'click');
   }
   // Goes to the other form a page offers - from signing in to making an account, or back.
   // Only a control that says so; nothing is submitted by it.
@@ -1749,7 +1784,10 @@
     const text_ = node => (node?.innerText || '').replace(/\s+/g, ' ').trim();
     // An alert first, then anything named as an error; a live region only when what it says reads
     // as a complaint - Workday announces "current step 1 of 7" in one.
-    const seen = selector => [...document.querySelectorAll(selector)].filter(visible).map(text_).filter(value => value && value.length < 300);
+    // The site's own header and menus are never the complaint: Workday's "Job Alerts" link has an
+    // id that says alert.
+    const chrome_ = node => !!node.closest('header,nav,[role="navigation"],[role="banner"],[data-automation-id^="navigationItem"],[data-automation-id^="utility"]');
+    const seen = selector => [...document.querySelectorAll(selector)].filter(node => visible(node) && !chrome_(node)).map(text_).filter(value => value && value.length < 300);
     const complaint = /error|invalid|incorrect|wrong|exist|already|registered|required|not (?:valid|match|found|recogni[sz]ed)|failed|locked|try again/i;
     return seen('[role="alert"]')[0]
       || seen('[data-automation-id*="error" i],[data-automation-id*="alert" i],[id^="error" i],.error,.alert,[class*="error" i],[class*="invalid" i]')[0]
@@ -1819,8 +1857,16 @@
   // A step's own button: it moves the form on and sends nothing. Sites name it in a handful of
   // ways, and some add where it goes ("Next: Work history", "Continue to review").
   const NEXT_NAME = /^(?:next|next step|next page|next section|next question|continue|proceed|review|save (?:and|&) (?:continue|next|proceed|go on)|(?:next|continue|proceed)(?:\s*[:–-])?(?:\s+to)?\s+[\w ,'&-]{1,40})$/i;
+  // Workday's own step button, at the foot of every step: "Continue", "Save and Continue", and
+  // "Submit" on the last step. Found by its automation id, since it sits in the page's footer,
+  // which the general search below leaves out.
+  const WORKDAY_STEP='button[data-automation-id="pageFooterNextButton"],button[data-automation-id="bottom-navigation-next-button"]';
+  const workdayStep=()=>onWorkday() && [...document.querySelectorAll(WORKDAY_STEP)].find(button=>visible(button) && !button.disabled && button.getAttribute('aria-disabled')!=='true') || null;
+  const finalNamed=button=>FINAL_NAME.test(buttonName(button)) || /\bsubmit\b/i.test(buttonName(button));
   // The button that moves this page on, and never the one that sends the application.
   function nextButton() {
+    const step=workdayStep();
+    if(step)return finalNamed(step)?null:step;
     const buttons=[...document.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]')].filter(button=>visible(button) && !button.disabled && button.getAttribute('aria-disabled')!=='true' && !button.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]'));
     // "Submit", "Send application", "Finish": a page that offers one is the last page.
     const finals=buttons.filter(button=>FINAL_NAME.test(buttonName(button)) || /\bsubmit\b/i.test(buttonName(button)));
@@ -1879,6 +1925,8 @@
   // The form's final button, used only when "Auto-click Submit" is on. An exact final-action
   // name only; never "Apply with LinkedIn / Indeed" or a link away from the form.
   function submitButton() {
+    const step=workdayStep();
+    if(step && finalNamed(step))return step;
     const label=button=>(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
     const final=FINAL_NAME;
     // Navigation links are not submit buttons; a link acting as a button (role=button or #/js
@@ -1944,7 +1992,7 @@
     const name=el=>(text(el) || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
     const stepName=/^(?:next|next step|next page|continue|save (?:and|&) (?:continue|next)|back|go back|previous(?: step)?|review|review (?:your |my )?(?:application|answers)|submit|submit (?:my |your |the )?application|send(?: (?:my |the ))?application|complete(?: (?:my |the ))?application|complete|finish(?: (?:my |the )?application)?|upload|upload (?:a |your )?(?:file|resume|r[e\u00e9]sum[e\u00e9]|cv)|attach|attach (?:a |your )?(?:file|resume)|choose file|add file)$/i;
     const pending=[...document.querySelectorAll('button,input[type="submit"],input[type="button"],[role="button"],a[role="button"]')]
-      .some(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]') && stepName.test(name(el)));
+      .some(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]') && stepName.test(name(el))) || !!workdayStep();
     return {confirmed:fresh.length>0, confirmation:fresh[0] || '', fields, loading, pending, url:location.href, formGone:!loading && !pending && fields<2};
   }
   // Returns the confirmations already shown, so only a new one counts as the site accepting it,

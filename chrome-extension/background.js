@@ -535,9 +535,20 @@ async function runChat(tabId, method, args, takeFocus) {
 // what you are doing.
 async function inFront(windowId, step) {
   const before = await chrome.windows.get(windowId).catch(() => null);
+  const working = await chrome.windows.getLastFocused().catch(() => null);
   await chrome.windows.update(windowId,{focused:true}).catch(() => {});
   try {return await step();}
-  finally {if (before && before.state === 'minimized') await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});}
+  finally {
+    if (before && before.state === 'minimized') await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
+    // The Chrome window you were working in goes back in front.
+    await giveBackFocus(working, windowId);
+  }
+}
+// Puts the Chrome window you were working in back in front, and its Resume Apply window with
+// it. Only when Chrome had the focus: when you are in another program, nothing is brought up.
+async function giveBackFocus(working, otherId) {
+  if (!working?.focused || working.id === otherId || working.state === 'minimized') return;
+  await chrome.windows.update(working.id,{focused:true}).catch(() => {});
 }
 async function runChatScript(tabId, method, args) {
   // Native editor commands must run in the page's editing context.
@@ -1219,6 +1230,14 @@ async function autoFillPage(id) {
       await scanQuestions(id,{auto:true});
       current=await getRun(id);
     }
+    // A step that is slow to give way (Workday saves the step before drawing the next one) is
+    // given a few seconds before it is taken as not having moved on.
+    for(let tries=0;tries<6 && current.autopilot.previousPage && current.autopilot.previousPage===pageSignature(current.fields);tries++) {
+      await new Promise(resolve=>setTimeout(resolve,1500));
+      await page(current.jobTabId,'settled').catch(()=>{});
+      await scanQuestions(id,{auto:true});
+      current=await getRun(id);
+    }
     if(current.autopilot.previousPage && current.autopilot.previousPage===pageSignature(current.fields)) {
       await saveRun(id,{autopilot:{...current.autopilot,note:'Clicked Next, but the form did not move on. Check the errors it shows.'}});
       return finishAutoFill(id,{closing:'Fix those, then click Auto-fill again.'});
@@ -1340,7 +1359,8 @@ async function autoFillStep(id) {
     return settleFill(id,await getRun(id),results);
   }
   if(unasked.length) {
-    if(autopilot.round>=AUTO_ROUNDS)return finishAutoFill(id);
+    // ChatGPT asked enough times: what it did answer is filled, and the page moves on if it can.
+    if(autopilot.round>=AUTO_ROUNDS)return advanceOrFinish(id);
     await saveRun(id,{autopilot:{...autopilot,round:autopilot.round+1}});
     const {count}=await askQuestions(id,run,unasked);
     return {message:`Asked ChatGPT ${count} question${count===1?'':'s'}. Auto-fill will continue when it replies.`};
@@ -1433,19 +1453,28 @@ async function advanceOrFinish(id) {
     const done=blocked.kind==='captcha' && autopilot.filled?` ${autopilot.filled} field${autopilot.filled===1?'':'s'} on this page ${autopilot.filled===1?'is':'are'} filled; only the CAPTCHA is left.`:'';
     return {message:blocked.message+done,waiting:true};
   }
-  if(!fields.length || autopilot.page>=AUTO_PAGES)return finishAutoFill(id);
+  if(autopilot.page>=AUTO_PAGES)return finishAutoFill(id);
   const counts=new Map();for(const field of fields)counts.set(field.frameId,(counts.get(field.frameId) || 0)+1);
-  const frameId=[...counts].sort((a,b)=>b[1]-a[1])[0][0];
-  if(needsYou) {
-    // Auto-click Submit on, nothing required missing (only optional items or notes remain), and
-    // this page has a final button: submit it rather than stopping.
-    const job=await request(jobPath(id)).catch(()=>null);
-    if(job?.autoSubmit && !hardStop && await page(run.jobTabId,'finalButton',[],frameId).catch(()=>null))
-      return lastPage(id,run,frameId);
-    return finishAutoFill(id,{closing:'Stopped before Next. Finish those items, then click Auto-fill again to continue.'});
+  // A step with no questions (Workday's Review) is still moved on from, or submitted.
+  const frameId=fields.length?[...counts].sort((a,b)=>b[1]-a[1])[0][0]:0;
+  // Workday checks every step itself when its step button is clicked and stays on the step,
+  // showing what is missing, when something required is not done. So its steps are always moved
+  // on from: a gap shows up as the step not moving ("Clicked Next, but the form did not move on"),
+  // and anything that needs you is still listed when Auto-fill ends. Elsewhere a page with a gap
+  // stops here, since another site could take it on half-finished.
+  const workday=fields.some(field=>field.site==='workday') || /\.myworkday(?:jobs|site)\.com\//i.test((await chrome.tabs.get(run.jobTabId).catch(()=>null))?.url || '');
+  const moved=(!needsYou || workday) && await page(run.jobTabId,'clickNext',[],frameId).catch(()=>null);
+  if(!moved) {
+    if(needsYou) {
+      // Auto-click Submit on, nothing required missing (only optional items or notes remain), and
+      // this page has a final button: submit it rather than stopping.
+      const job=await request(jobPath(id)).catch(()=>null);
+      if(job?.autoSubmit && !hardStop && await page(run.jobTabId,'finalButton',[],frameId).catch(()=>null))
+        return lastPage(id,run,frameId);
+      return finishAutoFill(id,{closing:'Stopped before Next. Finish those items, then click Auto-fill again to continue.'});
+    }
+    return lastPage(id,run,frameId);
   }
-  const moved=await page(run.jobTabId,'clickNext',[],frameId).catch(()=>null);
-  if(!moved)return lastPage(id,run,frameId);
   await saveRun(id,{autopilot:{...autopilot,round:0,attempted:[],page:autopilot.page+1,pageFailures:autopilot.failed.length,previousPage:pageSignature(fields)}});
   await new Promise(resolve=>setTimeout(resolve,400));
   await waitComplete(run.jobTabId);
@@ -1892,7 +1921,11 @@ async function openTabs(id, {checkReady = true, show = false} = {}) {
   // Never minimized, automatic mode included: ChatGPT does not draw its reply in a minimized
   // window and Chrome slows a minimized page down, which left jobs waiting. An automatic job's
   // window opens behind the one you are using instead, without taking the focus.
-  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:show || !automatic});
+  // A job that opens by itself (assigned on the board, Full auto, automatic mode) never takes the
+  // focus: the window you are working in stays in front and keeps the keyboard. Only Open on the
+  // card, or Reopen windows, brings it to the front.
+  const working = show ? null : await chrome.windows.getLastFocused().catch(() => null);
+  if (!jobTab) jobTab = await openJobWindow(job.url,id,{focus:show});
   else if (automatic) await unminimize(jobTab.windowId);
   const freshChat = !chatTab;
   if (!chatTab) chatTab = await chrome.tabs.create({url:'https://chatgpt.com/',windowId:jobTab.windowId,active:false});
@@ -1918,6 +1951,9 @@ async function openTabs(id, {checkReady = true, show = false} = {}) {
     const settled = await chrome.tabs.get(jobTab.id).catch(() => null);
     if (settled?.windowId != null) await saveRun(id,{windowId:settled.windowId});
   }
+  // Windows draws a new window on top even without the focus. The Chrome window you were
+  // working in is put back in front of it.
+  if (!show && created) await giveBackFocus(working, jobTab.windowId);
   if (checkReady) await requireReady(run);
   return {message:layout.layout === 'split' ? 'Job site and ChatGPT are side by side.' : layout.layoutNotice,layout:layout.layout};
 }

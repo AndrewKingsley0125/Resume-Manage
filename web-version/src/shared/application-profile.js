@@ -15,6 +15,7 @@
     ['authorizedToWork', 'Authorized to work in the application country?', 'Work eligibility', yesNo],
     ['sponsorshipNow', 'Need sponsorship now?', 'Work eligibility', yesNo],
     ['sponsorshipFuture', 'Need sponsorship in the future?', 'Work eligibility', yesNo],
+    ['sanctionedCountryCitizen', 'Citizen or resident of a U.S.-sanctioned country or region (Cuba, Iran, North Korea, Syria, Crimea, Donetsk, Luhansk)?', 'Work eligibility', ['No', 'Yes']],
     ['gender', 'Gender', 'Voluntary disclosures', ['Woman', 'Man', 'Nonbinary', 'Self-describe', 'Prefer not to disclose']],
     ['genderDescription', 'Gender self-description (optional)', 'Voluntary disclosures'],
     ['hispanicLatino', 'Hispanic / Latino ethnicity', 'Voluntary disclosures', ['Hispanic or Latino', 'Not Hispanic or Latino', 'Prefer not to disclose']],
@@ -34,7 +35,7 @@
     ['appliedBefore', 'Applied to this company before?', 'Common answers', ['No', 'Yes']],
   ];
   // Answers most applicants give; a profile saved before these existed starts with them.
-  const defaults = { availableToStart: 'Immediately', howDidYouHear: 'LinkedIn', appliedBefore: 'No' };
+  const defaults = { availableToStart: 'Immediately', howDidYouHear: 'LinkedIn', appliedBefore: 'No', sanctionedCountryCitizen: 'No' };
   const string = value => typeof value === 'string' ? value.trim() : '';
   function normalize(value) {
     const source = value && typeof value === 'object' ? value : {};
