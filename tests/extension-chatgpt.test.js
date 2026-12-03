@@ -22,7 +22,7 @@ function editor({draft='',sendButton=false,ignoreClick=false,renderText=value=>v
     setInterval(fn){interval=fn;},clearInterval(){},clearTimeout(){},
     MutationObserver:class {observe(){} disconnect(){}},Node:{DOCUMENT_POSITION_FOLLOWING:4},
     // Requests for a later check (the worker keeps background tabs checking) are not reports.
-    chrome:{runtime:{async sendMessage(message){if(message.event==='chat-check-later')checksRequested.push(message);else notifications.push(message);return {collected:true};}}},
+    chrome:{runtime:{id:"test",async sendMessage(message){if(message.event==='chat-check-later')checksRequested.push(message);else notifications.push(message);return {collected:true};}}},
     Event:class {constructor(type){this.type=type;}},
     KeyboardEvent:class {constructor(type,options){this.type=type;Object.assign(this,options);}},
     ClipboardEvent:class {constructor(type,options){this.type=type;Object.assign(this,options);}},
@@ -30,8 +30,8 @@ function editor({draft='',sendButton=false,ignoreClick=false,renderText=value=>v
     window:{getSelection:()=>({removeAllRanges(){},addRange(){}})},
     document:{querySelectorAll(selector){
       if(selector.includes('#prompt-textarea,'))return [composer];
-      if(selector==='[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"]')return user?[user]:[];
-      if(withResponse && selector==='[data-message-author-role="assistant"],[data-turn="assistant"],[data-message-role="assistant"]')return [assistant];
+      if(selector==='[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"],[data-user-message-bubble]')return user?[user]:[];
+      if(withResponse && selector==='[data-message-author-role="assistant"],[data-turn="assistant"],[data-message-role="assistant"],[data-dil-response]')return [assistant];
       if(withResponse && selector.includes(',pre,'))return selector.includes('button[aria-label*="Copy code"')?[assistant,copy]:[assistant];
       if(selector.includes('[data-testid="send-button"]'))return sendButton?[button]:[];
       return [];

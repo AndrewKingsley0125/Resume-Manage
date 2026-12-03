@@ -1,5 +1,5 @@
 (() => {
-  const version = 27;
+  const version = 29;
   // A copy left in this tab by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive = () => {try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -40,7 +40,7 @@
   const turnSelector = 'article,[role="article"],[data-testid^="conversation-turn"],[data-message-id],[data-message-role]';
   function userContent(node) {
     for(let current=node;current;) {
-      if(current.closest('[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"],#prompt-textarea,[contenteditable="true"],textarea,form'))return true;
+      if(current.closest('[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"],[data-user-message-bubble],#prompt-textarea,[contenteditable="true"],textarea,form'))return true;
       const turn=current.closest(turnSelector);
       const heading=turn?.querySelector('h5,h6,[data-message-author]')?.textContent || '';
       if(/^\s*(you said|you wrote|user)\s*:/i.test(heading))return true;
@@ -51,7 +51,7 @@
     return false;
   }
   const messageNodes = role => {
-    let nodes = queryAll(`[data-message-author-role="${role}"],[data-turn="${role}"],[data-message-role="${role}"]`);
+    let nodes = queryAll(`[data-message-author-role="${role}"],[data-turn="${role}"],[data-message-role="${role}"],${role==='user'?'[data-user-message-bubble]':'[data-dil-response]'}`);
     // Prefer the inner author message when both it and its turn have a role.
     nodes=nodes.filter(node=>!nodes.some(other=>other!==node && node.contains(other)));
     if(role==='user') {
@@ -68,7 +68,7 @@
       const fallback=queryAll('.markdown,.prose,[class*="markdown"],article,[role="article"],[data-testid^="conversation-turn"]')
         .filter(node=>{
           if(nodes.some(message=>message===node || message.contains(node) || node.contains(message)))return false;
-          if(userContent(node) || node.querySelector('[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"]'))return false;
+          if(userContent(node) || node.querySelector('[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"],[data-user-message-bubble]'))return false;
           if(node.matches('.markdown,.prose,[class*="markdown"]'))return true;
           const heading=node.querySelector('h5,h6')?.textContent || '';
           return /^\s*(chatgpt|assistant)\s*(said|wrote)?\s*:/i.test(heading) || !!node.querySelector('.markdown,.prose,[class*="markdown"],[data-testid="copy-turn-action-button"],button[aria-label="Copy" i],button[aria-label*="Copy response" i],button[aria-label="Good response" i],button[aria-label="Bad response" i]');
@@ -133,7 +133,7 @@
     return candidates.find(button => visible(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true');
   }
   const conversationPath = () => /^\/u?c\//.test(location.pathname) ? location.pathname : '';
-  const nodeId = el => el && (el.getAttribute('data-message-id') || el.closest('[data-message-id]')?.getAttribute('data-message-id') || el.closest('[data-message-role]')?.id) || '';
+  const nodeId = el => el && (el.getAttribute('data-message-id') || el.closest('[data-message-id]')?.getAttribute('data-message-id') || el.closest('[data-message-role]')?.id || el.closest('[data-accepted-prompt-id]')?.getAttribute('data-accepted-prompt-id') || el.closest('[data-dil-message-id]')?.getAttribute('data-dil-message-id')) || '';
   function rememberRequest(receipt, user) {
     return {...receipt,userMessageId:nodeId(user),conversationPath:conversationPath()};
   }
@@ -297,7 +297,7 @@
       }
       // The whole-message Copy action works for plain JSON too, without a code
       // fence or a "JSON" header. Keep it scoped to the latest reply's turn.
-      const turn=latestReply.closest(turnSelector) || latestReply.closest('[data-message-author-role="assistant"],[data-turn="assistant"],[data-message-role="assistant"]') || latestReply;
+      const turn=latestReply.closest(turnSelector) || latestReply.closest('[data-message-author-role="assistant"],[data-turn="assistant"],[data-message-role="assistant"],[data-dil-response]') || latestReply;
       for(const button of turn.querySelectorAll('[data-testid="copy-turn-action-button"],button[aria-label="Copy" i],button[aria-label*="Copy response" i]'))if(!button.disabled && !userContent(button)) {
         seenButtons.add(button);const token=crypto.randomUUID();button.setAttribute('data-rm-copy-token',token);copyTargets.push(token);
       }
@@ -365,6 +365,10 @@
     }
     async function check() {
       if(responseWatch!==watch || watch.notifying)return;
+      // The extension reloaded (an update, or its reload button): this copy can no longer reach
+      // it, and sending would only throw "Extension context invalidated". It stops; the
+      // extension's heartbeat starts a new watch in a fresh copy.
+      if(!alive()){stopResponseWatch();return;}
       // Keep the worker's checks coming until the reply is collected: in a background tab this
       // page's own timer can fire as rarely as once a minute.
       later(POLL_MS);
@@ -529,12 +533,12 @@
   // notice a refusal even when the reply watch above does not report it, and to say on the card
   // what is on screen when a reply sits uncollected.
   function lastReply() {
-    const mine = node => !!node.closest('[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"],#prompt-textarea,[contenteditable="true"],textarea,form');
-    const users = [...document.querySelectorAll('[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"]')];
+    const mine = node => !!node.closest('[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"],[data-user-message-bubble],#prompt-textarea,[contenteditable="true"],textarea,form');
+    const users = [...document.querySelectorAll('[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"],[data-user-message-bubble]')];
     const user = users.at(-1);
     const after = node => !user || !!(user.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING);
     const newest = selector => [...document.querySelectorAll(selector)].filter(node => !mine(node) && after(node)).at(-1);
-    const node = newest('[data-message-author-role="assistant"]') || newest('[data-turn="assistant"]') || newest('[data-message-role="assistant"]') || newest('.markdown,[class*="markdown"]');
+    const node = newest('[data-message-author-role="assistant"]') || newest('[data-turn="assistant"]') || newest('[data-message-role="assistant"]') || newest('[data-dil-response]') || newest('.markdown,[class*="markdown"]');
     const text = node ? (node.innerText || node.textContent || '').trim() : '';
     // What makes the page look busy, named on the card when a reply sits uncollected.
     const busy = [...document.querySelectorAll(STOP_CONTROLS)].filter(visible).map(el => `stop control ${el.getAttribute('data-testid') || el.getAttribute('aria-label') || el.id || el.tagName}`);
@@ -542,7 +546,7 @@
     const marker = reply?.querySelector('.result-streaming,[data-is-streaming="true"],[class*="streaming-animation"]');
     if (marker) busy.push(`streaming marker ${String(marker.className || marker.getAttribute('data-is-streaming') || '').slice(0,60)}`);
     return {generating:generating(), busy:busy.join(', '), visibility:document.visibilityState, text:text.slice(0, 20000), length:text.length, users:users.length,
-      found:node ? (node.matches('[data-message-author-role="assistant"]') ? 'author' : node.matches('[data-turn="assistant"]') ? 'turn' : node.matches('[data-message-role="assistant"]') ? 'role' : 'markdown') : '', url:location.pathname};
+      found:node ? (node.matches('[data-message-author-role="assistant"]') ? 'author' : node.matches('[data-turn="assistant"]') ? 'turn' : node.matches('[data-message-role="assistant"]') ? 'role' : node.matches('[data-dil-response]') ? 'response' : 'markdown') : '', url:location.pathname};
   }
   globalThis.ResumeApplyChat = {version,alive,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply,conversationReply};
 })();
