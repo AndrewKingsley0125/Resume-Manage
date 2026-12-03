@@ -1409,7 +1409,15 @@ async function openApplicationForm(id,run) {
   const startUrl=(await chrome.tabs.get(run.jobTabId)).url;
   // The country picks the residence option of a data-consent step (Jobvite).
   const country=(await request(jobPath(id)).catch(()=>null))?.profile?.applicationDetails?.country || '';
-  const opened=await page(run.jobTabId,'openApplication',[country]).catch(()=>null);
+  let opened=await page(run.jobTabId,'openApplication',[country]).catch(()=>null);
+  // The posting may sit in an embedded frame (iCIMS shows it in an in_iframe=1 frame): its Apply is looked for there too.
+  if(!opened) {
+    const frames=await chrome.scripting.executeScript({target:{tabId:run.jobTabId,allFrames:true},func:()=>location.href}).catch(()=>[]);
+    for(const frame of frames.filter(item=>item.frameId!==0 && /^https?:/i.test(item.result || ''))) {
+      opened=await page(run.jobTabId,'openApplication',[country],frame.frameId).catch(()=>null);
+      if(opened)break;
+    }
+  }
   if(!opened)return false;
   let child=null;
   for(let i=0;i<16 && !child;i++) {
@@ -1533,7 +1541,10 @@ async function finishAutoFill(id,{submitted=null,closing='This is the last page 
   if(manual.length)parts.push(`Complete yourself: ${manual.join('; ')}.`);
   parts.push(closing);
   // Kept so the app shows how Auto-fill ended until the next run.
-  const needsYou=!!autopilot.note || autopilot.failed.length>0 || blank.length>0 || manual.length>0;
+  // Nothing read and nothing filled: no application form was reached, so it is never called filled.
+  const noForm=!submitted && !autopilot.filled && !(run.fields || []).length;
+  if(noForm)parts.splice(parts.length-1,0,'No application questions were found on this page. Open the application form (its Apply button), then click Auto-fill again.');
+  const needsYou=noForm || !!autopilot.note || autopilot.failed.length>0 || blank.length>0 || manual.length>0;
   await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Confirming the submission.`:'Form filled. Check it, then submit it yourself.',needsYou}});
   return {message:parts.join(' '),done:true};
 }

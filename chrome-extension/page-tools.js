@@ -1,5 +1,5 @@
 (() => {
-  const version=72;
+  const version=73;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -1990,7 +1990,7 @@
     const controls=[...document.querySelectorAll('a[href],button,[role="button"],[role="tab"],input[type="button"]')].filter(usable);
     // Workday asks how to start after Apply: Autofill with Resume is chosen, so Workday reads
     // the generated resume (uploaded on the next step) rather than starting from a blank form.
-    const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| for this (?:job|position|role)| to (?:this )?(?:job|position|role))?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i];
+    const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| online| for this (?:job|position|role)(?: online)?| to (?:this )?(?:job|position|role)(?: online)?)?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i];
     for(const pattern of wanted) {
       const control=controls.find(el=>pattern.test(name(el)));
       if(!control)continue;
