@@ -1159,6 +1159,14 @@ async function signInToSite(id, run) {
       const after = await page_(run, 'authPage');
       // Gone from the account pages - or on to a code it sent, which has its own step.
       if (!after || after.kind === 'guest') return {done:true, kind:done.kind};
+      // The email went in on its own page (iCIMS): the password page after it is filled now,
+      // as sign-in or as a new account, whichever the site shows for this email.
+      // A long application form that also makes the account (iCIMS's profile form) is not a
+      // sign-in page: it is filled as the application, its password boxes included.
+      if (done.kind === 'email' && after.kind !== 'email') {
+        if ((await page_(run, 'blocker'))?.kind !== 'login') return {done:true, kind:done.kind};
+        page_now = after;return submit();
+      }
       refused = await page_(run, 'authError') || '';
       if (refused) break;
     }
@@ -1273,6 +1281,7 @@ async function autoFillPage(id) {
     }
     await correctExperience(id);
     await correctPhone(id);
+    await fillFormPasswords(id);
     return await autoFillStep(id);
   }catch(error){await saveRun(id,{autopilot:null});throw error;}
 }
@@ -1323,6 +1332,23 @@ async function correctExperience(id) {
   const counted=[lists.work.length && `${lists.work.length} job${lists.work.length===1?'':'s'}`,lists.education.length && `${lists.education.length} school${lists.education.length===1?'':'s'}`].filter(Boolean).join(' and ');
   say(`Work history set from the resume and profile: ${counted}${failed.length?`; ${failed.length} field${failed.length===1?'':'s'} could not be set`:''}.`);
   await page(run.jobTabId,'settled',[],frameId).catch(()=>{});
+  await scanQuestions(id,{auto:true});
+}
+// An application form that makes the account as you apply (iCIMS: Password and Password
+// (Re-enter) among the questions): the profile's job-site password, the one every site's
+// account uses, goes in. Never sent to ChatGPT, never kept with the job.
+async function fillFormPasswords(id) {
+  const run=await getRun(id);
+  const boxes=(run.fields || []).filter(field=>field.type==='password' && !field.answered);
+  if(!boxes.length)return;
+  let credentials;
+  try {credentials=await request(jobPath(id)+'/credentials');}
+  catch(_) {return;}
+  let filled=0;
+  for(const frameId of new Set(boxes.map(field=>field.frameId)))
+    filled+=(await page(run.jobTabId,'fillPasswords',[credentials.password],frameId).catch(()=>null))?.filled || 0;
+  if(!filled)return;
+  chrome.runtime.sendMessage({event:'fill-progress',id,message:`Password for the ${credentials.email} account filled in (${filled} box${filled===1?'':'es'}).`}).catch(()=>{});
   await scanQuestions(id,{auto:true});
 }
 // Workday's Phone Number, filled by its own resume reader with "+1": the country code is taken
@@ -1381,7 +1407,9 @@ async function openApplicationForm(id,run) {
   }
   const before=new Set(all.map(tab=>tab.id));
   const startUrl=(await chrome.tabs.get(run.jobTabId)).url;
-  const opened=await page(run.jobTabId,'openApplication').catch(()=>null);
+  // The country picks the residence option of a data-consent step (Jobvite).
+  const country=(await request(jobPath(id)).catch(()=>null))?.profile?.applicationDetails?.country || '';
+  const opened=await page(run.jobTabId,'openApplication',[country]).catch(()=>null);
   if(!opened)return false;
   let child=null;
   for(let i=0;i<16 && !child;i++) {

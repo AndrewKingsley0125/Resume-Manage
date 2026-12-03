@@ -1,5 +1,5 @@
 (() => {
-  const version=68;
+  const version=72;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -1655,6 +1655,24 @@
     return kinds.test(hint);
   }) || null;
   // What this page is asking for, and the controls to do it with. Null when it asks for neither.
+  // The first page of a sign-in that asks for the email alone and a Next button, with the
+  // password on the page after (iCIMS: "Email" and Next, then either its sign-in or its
+  // make-an-account page). A form holding nothing else to fill, on a page about logging in.
+  function emailFirst() {
+    const fillable = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]),select,textarea';
+    for (const form of [...document.querySelectorAll('form')].filter(visible)) {
+      const boxes = [...form.querySelectorAll(fillable)].filter(box => visible(box) && !box.disabled && !box.readOnly);
+      if (boxes.length !== 1) continue;
+      const box = boxes[0];
+      if (!(box.type === 'email' || /e-?mail|login ?name|user ?name/i.test(`${box.name} ${box.id} ${box.getAttribute('autocomplete') || ''} ${label(box)}`))) continue;
+      const button = [...form.querySelectorAll('button,input[type="submit"]')].find(el => visible(el) && !el.disabled && /^(?:next|continue|submit|sign in|log ?in|go)$/i.test((text(el) || el.value || '').replace(/[\s>»›→]+$/, '').trim()));
+      if (!button) continue;
+      const about = `${location.pathname} ${[...document.querySelectorAll('h1,h2,h3,legend,[role="heading"]')].filter(visible).map(text).join(' ')} ${text(form)}`;
+      if (!/log ?in|sign ?in|\baccount\b|returning|password/i.test(about) || /newsletter|subscri|job alert|talent (?:community|network)/i.test(about)) continue;
+      return {box, button};
+    }
+    return null;
+  }
   function authPage() {
     const forms = [...document.querySelectorAll('form')].filter(visible);
     const scope = forms.find(form => form.querySelector('input[type="password"]')) || document.body;
@@ -1665,7 +1683,7 @@
     const guest = controls.find(el => GUEST.test(named(el)));
     if (guest) return {kind:'guest', action:named(guest) || 'Continue as guest'};
     const password = boxFor(scope, /password/i);
-    if (!password) return null;
+    if (!password) return emailFirst() ? {kind:'email', action:named(emailFirst().button)} : null;
     const confirm = [...scope.querySelectorAll('input[type="password"]')].filter(visible)[1] || null;
     const email = boxFor(scope, /email|user ?name/i);
     if (!email) return null;
@@ -1689,6 +1707,15 @@
       hasConfirm: !!confirm,
     };
   }
+  // The password boxes of an application form that makes the account as you apply (iCIMS's
+  // profile form: Password, Password (Re-enter)): the profile's job-site password goes in each
+  // empty one. Nothing is pressed; the form is sent the way the rest of it is.
+  function fillPasswords(password) {
+    if (!password) return {filled:0};
+    const boxes = [...document.querySelectorAll('input[type="password"]')].filter(box => visible(box) && !box.disabled && !box.readOnly && !box.value);
+    for (const box of boxes) {focusControl(box);setValue(box, String(password));blurControl(box);}
+    return {filled:boxes.length};
+  }
   // Fills the sign-in or sign-up boxes and presses the page's own button. The values come from
   // the app and are used here only; they are never written anywhere this script can be read from.
   async function fillAuth(values = {}) {
@@ -1702,6 +1729,13 @@
       if (!guest) return {done:false, message:'The guest option went away.'};
       setTimeout(() => clickChoice(guest), 50);
       return {done:true, kind:'guest', clicked:named(guest)};
+    }
+    if (page.kind === 'email') {
+      const first = emailFirst();
+      if (!first) return {done:false, message:'The email box went away.'};
+      focusControl(first.box);setValue(first.box, String(values.email || ''));blurControl(first.box);
+      setTimeout(() => pressButton(first.button), 50);
+      return {done:true, kind:'email', clicked:named(first.button) || 'Next'};
     }
     const forms = [...document.querySelectorAll('form')].filter(visible);
     const scope = forms.find(form => form.querySelector('input[type="password"]')) || document.body;
@@ -1807,6 +1841,8 @@
       const others=[...document.querySelectorAll('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="search"]),select,textarea')].filter(el=>visible(el) && !el.closest('header,nav,footer'));
       if(others.length<=3)return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
     }
+    // A sign-in that asks for the email first and the password on the next page (iCIMS).
+    if(emailFirst())return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
     if(codeBoxes().length)return {kind:'verification-code',message:'Enter the code the site sent you. Auto-fill will continue by itself.'};
     return null;
   }
@@ -1886,7 +1922,60 @@
   // A posting whose form sits behind a button or tab: "Apply now" (Rippling), the Application
   // tab (Ashby). Asked for only when the page shows no application form yet. Never a button
   // that could submit a form, and never "Apply with LinkedIn / Indeed".
-  function openApplication() {
+  // A data-consent step before the form (Jobvite): "Location of Residence and Language" is
+  // chosen to match your country, which shows the consent text and its I Accept button, and
+  // that is accepted. Never Decline.
+  const EEA=/austria|belgium|bulgaria|croatia|cyprus|czech|denmark|estonia|finland|france|germany|greece|hungary|ireland|italy|latvia|lithuania|luxembourg|malta|netherlands|poland|portugal|romania|slovakia|slovenia|spain|sweden|iceland|liechtenstein|norway/i;
+  function residenceOption(select,country) {
+    const options=[...select.options].filter(option=>option.value && !option.disabled);
+    const named=option=>(option.text || '').replace(/\s+/g,' ').trim();
+    const place=String(country || '').trim();
+    const us=!place || /^(?:us|usa|u\.s\.a?\.?|united states(?: of america)?|america)$/i.test(place);
+    const english=list=>list.find(option=>/english/i.test(named(option))) || list[0];
+    const matching=pattern=>options.filter(option=>pattern.test(named(option)));
+    if(us) {
+      const found=matching(/^(?:us|usa|u\.s\.?)\b|united states|\bamerica\b/i);
+      if(found.length)return english(found);
+    } else {
+      const own=matching(new RegExp(place.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'i'));
+      if(own.length)return english(own);
+      if(/canad/i.test(place) && matching(/canad/i).length)return english(matching(/canad/i));
+      if((EEA.test(place) || /united kingdom|\buk\b|britain|england/i.test(place)) && matching(/europe|\beea\b|\beu\b|gdpr/i).length)return english(matching(/europe|\beea\b|\beu\b|gdpr/i));
+    }
+    return english(matching(/other|rest of (?:the )?world|international|global/i)) || null;
+  }
+  async function dataConsent(country) {
+    const select=[...document.querySelectorAll('select')].find(el=>visible(el) && !el.disabled
+      && /residence|location .*language|country .*language|consent/i.test(`${label(el)} ${el.id} ${el.name}`));
+    const acceptButton=()=>[...document.querySelectorAll('button,input[type="submit"],a[role="button"],a.jv-button,[role="button"]')]
+      .find(el=>visible(el) && !el.disabled && !el.closest('[id*="cookie" i],[class*="cookie" i],[id*="onetrust" i]') && /^(?:i )?(?:accept|agree)(?: (?:&|and) continue)?$/i.test((text(el) || el.value || '').replace(/\s+/g,' ').trim()));
+    if(!select && !acceptButton()?.closest('form[name="consentForm"]'))return null;
+    if(select && !select.value) {
+      const option=residenceOption(select,country);
+      if(!option)return null;
+      select.value=option.value;
+      select.dispatchEvent(new Event('input',{bubbles:true}));
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    // Language asked separately: English.
+    for(const other of [...document.querySelectorAll('select')].filter(el=>el!==select && visible(el) && !el.value && /language/i.test(`${label(el)} ${el.id} ${el.name}`))) {
+      const option=[...other.options].find(item=>/english/i.test(item.text));
+      if(option) {other.value=option.value;other.dispatchEvent(new Event('change',{bubbles:true}));}
+    }
+    let button=null;
+    for(let i=0;i<40 && !(button=acceptButton());i++)await new Promise(resolve=>setTimeout(resolve,150));
+    if(!button)return null;
+    const clicked=(text(button) || button.value || 'I Accept').replace(/\s+/g,' ').trim();
+    // After returning, because the click replaces this page. A plain click: I Accept submits
+    // the consent form, which clickChoice would hold back.
+    setTimeout(()=>button.click(),50);
+    return {clicked,url:''};
+  }
+  async function openApplication(country='') {
+    if(/(^|\.)jobvite\.com$/.test(location.hostname) || document.querySelector('form[name="consentForm"]')) {
+      const accepted=await dataConsent(country);
+      if(accepted)return accepted;
+    }
     if(/(^|\.)ashbyhq\.com$/.test(location.hostname)) {
       const parts=location.pathname.split('/').filter(Boolean);
       if(parts.length===2) {
@@ -2076,5 +2165,5 @@
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,alive,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,alive,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
 })();
