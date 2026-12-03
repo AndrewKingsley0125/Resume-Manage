@@ -30,8 +30,8 @@ function editor({draft='',sendButton=false,ignoreClick=false,renderText=value=>v
     window:{getSelection:()=>({removeAllRanges(){},addRange(){}})},
     document:{querySelectorAll(selector){
       if(selector.includes('#prompt-textarea,'))return [composer];
-      if(selector==='[data-message-author-role="user"],[data-turn="user"]')return user?[user]:[];
-      if(withResponse && selector==='[data-message-author-role="assistant"],[data-turn="assistant"]')return [assistant];
+      if(selector==='[data-message-author-role="user"],[data-turn="user"],[data-message-role="user"]')return user?[user]:[];
+      if(withResponse && selector==='[data-message-author-role="assistant"],[data-turn="assistant"],[data-message-role="assistant"]')return [assistant];
       if(withResponse && selector.includes(',pre,'))return selector.includes('button[aria-label*="Copy code"')?[assistant,copy]:[assistant];
       if(selector.includes('[data-testid="send-button"]'))return sendButton?[button]:[];
       return [];

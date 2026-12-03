@@ -92,7 +92,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, change) => {
 // /c/<id> URL. Only the first one is kept: that is the conversation this job's prompts went
 // to, so it stays the only one the job may ever delete, whatever the tab shows later.
 const conversationOf = url => {
-  const found = /^https:\/\/chatgpt\.com\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i.exec(url || '');
+  const found = /^https:\/\/chatgpt\.com\/u?c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i.exec(url || '');
   return found ? found[1].toLowerCase() : '';
 };
 chrome.tabs.onUpdated.addListener(async (tabId, change) => {
