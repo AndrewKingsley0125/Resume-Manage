@@ -675,13 +675,14 @@ const SETTLED_FAILURE_MS=2*60*1000;
 // said "the position requires onsite or hybrid work" sat in Waiting on You as a timeout, with
 // the answer on screen all along. Returns the reason to end the job on, or '' for anything else.
 async function refusalOnScreen(id,run) {
+  let detail=null;
   try {
-    const detail=await request(jobPath(id));
+    detail=await request(jobPath(id));
     // A job that already has its resume is not ended by what a later reply says.
     if(detail.files)return '';
     await readResumeJson(run,detail.resumePrompt,{quiet:true});
     return '';
-  }catch(error){return refusedJob(error.reply);}
+  }catch(error){return refusedJob(error.reply,detail?.resumePrompt);}
 }
 async function collectMonitoredResponse(message,sender) {
   const run=(await runs())[message.id],monitor=run?.responseMonitor;
@@ -707,7 +708,7 @@ async function collectMonitoredResponse(message,sender) {
         try {result=await readResumeJson(run,detail.resumePrompt,{quiet:true});}
         catch(error) {
           // ChatGPT's answer is that this job cannot be taken: it ends as Failed with the reason.
-          const declined=refusedJob(error.reply);
+          const declined=refusedJob(error.reply,detail.resumePrompt);
           if(!declined)throw error;
           await declineResume(message.id,declined);
           return {collected:true};
@@ -2344,7 +2345,7 @@ async function command(message) {
       // the same as it would on its own.
       try {result=await readResumeJson(run,detail.resumePrompt);}
       catch(error) {
-        const declined=!detail.files && refusedJob(error.reply);
+        const declined=!detail.files && refusedJob(error.reply,detail.resumePrompt);
         if(!declined)throw error;
         return declineResume(id,declined);
       }

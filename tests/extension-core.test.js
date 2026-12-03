@@ -631,11 +631,11 @@ test('lines aimed at AI tools are taken out of questions and their words out of 
   assert.deepEqual(merged.map(item => item.answer), ['I like your product.', null]);
 });
 
-test('the eligibility error and a refusal in ChatGPT own words both end the job', async () => {
+test('the eligibility error ends the job; a refusal in ChatGPT own words does not', async () => {
   const {refusedJob} = await core;
   assert.match(refusedJob('{"error":"The position requires security clearance."}'),/requires security clearance/);
   assert.match(refusedJob('{"error":"The position requires onsite or hybrid work without a fully remote option."}'),/fully remote option/);
-  assert.match(refusedJob("I can't create a resume for this role. The posting requires an active TS/SCI security clearance."),/^the job requires a security clearance/);
+  assert.equal(refusedJob("I can't create a resume for this role. The posting requires an active TS/SCI security clearance."),'');
   // Anything else is yours to fix, so it is left with its own message instead of ending the job.
   assert.equal(refusedJob('{"error":"No job description was provided."}'),'');
   assert.equal(refusedJob('{"company":"Acme","title":"Engineer","summary":"Ran hybrid cloud systems while holding a security clearance"}'),'');
@@ -691,22 +691,18 @@ test('a resume reply still parses, and its eligibility error still throws, aroun
   assert.throws(() => resumeResponse('{"error":"The position requires security clearance."}'),/requires security clearance/);
   assert.throws(() => resumeResponse('Here is a thought, but no JSON.'),/No complete resume JSON/);
 });
-test('the prompt refusal is recognised written as plain text, not only as JSON in a code block', async () => {
-  const {refusedJob, statedIneligible} = await core;
-  assert.equal(refusedJob('The position requires security clearance.'),'The position requires security clearance.');
-  assert.equal(refusedJob('Error: The position requires onsite or hybrid work without a fully remote option.'),'The position requires onsite or hybrid work without a fully remote option.');
-  assert.match(refusedJob('After reviewing the JD, the role is hybrid, 3 days a week in Austin.\n\nThe position requires onsite or hybrid work without a fully remote option.'),/onsite or hybrid/);
-  assert.match(refusedJob('This role requires an active Secret clearance.'),/clearance/);
-  assert.match(refusedJob('The role requires onsite work in Seattle five days a week.'),/onsite work/);
-  // Curly quotes, and an error key that is not valid JSON as written.
-  assert.equal(refusedJob('{\u201cerror\u201d:\u201cThe position requires security clearance.\u201d}'),'The position requires security clearance.');
+test('only the error JSON fails a job for eligibility, never prose', async () => {
+  const {refusedJob} = await core;
+  // Curly quotes, a code block, and an error key that is not valid JSON as written.
+  assert.equal(refusedJob('{“error”:“The position requires security clearance.”}'),'The position requires security clearance.');
   assert.equal(refusedJob('{error: "The position requires security clearance."}'),'The position requires security clearance.');
-  // Not refusals: a requirement it does not have, one it only prefers, another kind of
-  // requirement, a resume that mentions one, and an error you can fix.
-  assert.equal(statedIneligible('The position requires no security clearance and is fully remote.'),'');
-  assert.equal(refusedJob('Security clearance preferred. The role requires strong Python.'),'');
-  assert.equal(refusedJob('The job requires clearance preferred but not required.'),'');
-  assert.equal(refusedJob('The role requires 5 years of Python experience.'),'');
+  assert.equal(refusedJob('Checked the JD.\n```json\n{"error":"The position requires onsite or hybrid work without a fully remote option."}\n```'),'The position requires onsite or hybrid work without a fully remote option.');
+  // Prose is never read as a refusal, however it is worded.
+  assert.equal(refusedJob('The position requires security clearance.'),'');
+  assert.equal(refusedJob('Error: The position requires onsite or hybrid work without a fully remote option.'),'');
+  assert.equal(refusedJob('This position is hybrid in New York, so you would not qualify. I cannot write a resume claiming otherwise.'),'');
+  assert.equal(refusedJob('The role requires onsite work in Seattle five days a week.'),'');
+  // Not refusals: a resume that mentions one, and an error you can fix.
   assert.equal(refusedJob('{"company":"Acme","summary":"The position requires hybrid cloud work with clearance"}'),'');
   assert.equal(refusedJob('{"error":"No job description was provided."}'),'');
 });
@@ -913,4 +909,19 @@ test('answers are cut to what the question asks: a pay figure, a plain yes or no
   const fields = cases.map(([field], i) => ({id: `f${i}`, ...field}));
   const merged = mergeGeneratedAnswers(fields, cases.map(([, answer], i) => ({id: `f${i}`, answer})), {pay});
   merged.forEach((item, i) => assert.equal(item.answer, cases[i][2], cases[i][0].label));
+});
+test('the resume prompt read in place of the reply is never a refusal', async () => {
+  const {refusedJob} = await core;
+  const fs = require('node:fs'), path = require('node:path');
+  for (const name of ['resume-new.md', 'resume-jd-driven.md']) {
+    const prompt = fs.readFileSync(path.join(__dirname, '..', 'src', 'prompts', name), 'utf8');
+    const sent = `${prompt}\n\nJOB DESCRIPTION\nFully remote role in the US. Build cloud services.`;
+    assert.equal(refusedJob(sent), '', name);
+    assert.equal(refusedJob(sent, prompt), '', name);
+    // Part of the prompt (the page showed only some of it) is still the prompt when it is known.
+    assert.equal(refusedJob(sent.slice(Math.floor(sent.length / 3)), prompt), '', name);
+    // ChatGPT's own refusal for the same prompt still ends the job.
+    assert.match(refusedJob('{"error":"The position requires onsite or hybrid work without a fully remote option."}', prompt), /fully remote option/);
+    assert.match(refusedJob('{"error":"The position requires security clearance. The position requires onsite or hybrid work without a fully remote option."}', prompt), /security clearance/);
+  }
 });

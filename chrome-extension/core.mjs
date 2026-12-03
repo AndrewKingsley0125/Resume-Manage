@@ -827,14 +827,38 @@ export function statedIneligible(reply) {
   }
   return '';
 }
-// ChatGPT's answer that this job cannot be taken: a refusal in its own words naming what the
-// posting requires (declinedResume), or the eligibility error whose wording the resume prompt
-// fixes (eligibilityError). Both mean the same thing, and nothing about the job can change it,
-// so wherever the reply is read - by Full auto, by automatic mode, or by a step you pressed
+// ChatGPT's answer that this job cannot be taken: the eligibility error JSON whose wording the
+// resume prompt fixes ({"error":"The position requires ..."}, eligibilityError). Nothing about
+// the job can change it, so wherever the reply is read - by Full auto, by automatic mode, or by a step you pressed
 // yourself - the job ends as Failed with the reason. Any other error JSON ("no job description
 // given") is yours to fix and is left with its own message.
-export function refusedJob(reply) {
-  return declinedResume(reply) || eligibilityError(reply) || statedIneligible(reply);
+export function refusedJob(reply, prompt = '') {
+  if (promptEcho(reply, prompt)) return '';
+  // Only the {"error": ...} JSON the prompt asks for decides it. A refusal written as prose
+  // (declinedResume, statedIneligible) is not read: a reply that only talks about onsite or
+  // hybrid work, or reasoning shown while ChatGPT is still writing, never ends a job.
+  return eligibilityError(reply);
+}
+// Text that is the resume prompt itself, read from the page in place of ChatGPT's reply (the
+// sent message taken for the reply while ChatGPT was still writing). The prompt lists the
+// eligibility errors as examples, so read as a reply it looked like a refusal: jobs whose
+// posting was fully remote ended as Failed "requires onsite or hybrid work" seconds after
+// sending, with ChatGPT still writing their resume. Known by passages of the prompt (when it is
+// given), or by both example errors written out separately, which a real refusal never does.
+const EXAMPLE_ERRORS = [/requires security clearance\.?\s*"\s*\}/i, /without a fully remote option\.?\s*"\s*\}/i];
+export function promptEcho(reply, prompt = '') {
+  const said = plainQuotes(reply);
+  if (!said.trim()) return false;
+  if (EXAMPLE_ERRORS.every(pattern => pattern.test(said)) && !/requires security clearance\.\s*The position requires onsite/i.test(said)) return true;
+  const squash = value => String(value || '').toLowerCase().replace(/\s+/g, '');
+  const whole = squash(plainQuotes(prompt)), text = squash(said);
+  if (whole.length < 400 || text.length < 200) return false;
+  let seen = 0;
+  for (let i = 1; i <= 6; i++) {
+    const at = Math.floor(whole.length * i / 7), part = whole.slice(at, at + 60);
+    if (!/error/.test(part) && text.includes(part)) seen++;
+  }
+  return seen >= 2;
 }
 // A resume that is word for word the example JSON in the prompt it answers is the prompt, not
 // a reply. Spacing is ignored; short values are left alone.
