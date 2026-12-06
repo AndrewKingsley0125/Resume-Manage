@@ -10,6 +10,7 @@ const { jdDrivenAllowed } = require('./machine');
 // The JD-driven prompt is on only for the computers listed in machine.js.
 Resume.features.jdDriven = jdDrivenAllowed();
 const { createExtensionBridge } = require('./extension-bridge');
+const { createIssueLog } = require('./issue-log');
 const { renderExtensionResume } = require('./extension-render');
 const { createDiscovery, registerDiscoveryIpc } = require('./discovery');
 const { writeFileAtomic, keepUnreadable, sealProfiles, openProfiles, hasPlainSensitive } = require('./safe-storage');
@@ -1540,6 +1541,8 @@ app.whenReady().then(async () => {
     appArea: appScreenArea,
     // Read when a job reaches a sign-in or sign-up page, and never sent with anything else.
     sitePassword,
+    // Why jobs stop, for diagnosing and fixing them: logs/issues-DAY.jsonl (see issue-log.js).
+    issueLog: createIssueLog({dir: path.join(app.getPath('userData'), 'logs'), appVersion: app.getVersion()}),
     companyTaken: (profile, company) => {
       const saveFolder = profile && profile.saveFolder;
       if (!saveFolder) return '';
@@ -1728,6 +1731,25 @@ app.whenReady().then(async () => {
   );
 
   ipcMain.handle('backup:gather', () => gatherBackup());
+  // The issue report, saved as one folder: report.md (every job by site, and why it stopped),
+  // issues.jsonl (the raw issue log) and snapshots/ (the safe copies of the pages where jobs
+  // stopped, which report.md and issues.jsonl refer to by these same paths).
+  ipcMain.handle('issues:export', async (event) => {
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const picked = await dialog.showSaveDialog(parent, {title: 'Export issue report (a folder is made with this name)', defaultPath: path.join(app.getPath('documents'), `Resume-Manager-issues-${stamp}`), buttonLabel: 'Export'});
+    if (picked.canceled || !picked.filePath) return {canceled: true};
+    const folder = picked.filePath.replace(/\.(?:md|jsonl|zip)$/i, '');
+    fs.mkdirSync(folder, {recursive: true});
+    fs.writeFileSync(path.join(folder, 'report.md'), extensionBridge.issueReport({appVersion: app.getVersion()}), 'utf8');
+    const logDir = path.join(app.getPath('userData'), 'logs');
+    let raw = '';
+    try {for (const name of fs.readdirSync(logDir).filter(n => n.endsWith('.jsonl')).sort()) raw += fs.readFileSync(path.join(logDir, name), 'utf8');} catch (_) { /* no log yet */ }
+    fs.writeFileSync(path.join(folder, 'issues.jsonl'), raw, 'utf8');
+    if (fs.existsSync(path.join(logDir, 'snapshots'))) fs.cpSync(path.join(logDir, 'snapshots'), path.join(folder, 'snapshots'), {recursive: true});
+    shell.openPath(folder);
+    return {path: folder};
+  });
   ipcMain.handle('backup:save', async (event, payload) => {
     const parent = BrowserWindow.fromWebContents(event.sender);
     return saveBackupFile(parent, payload);

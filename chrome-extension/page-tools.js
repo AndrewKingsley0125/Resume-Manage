@@ -1,5 +1,5 @@
 (() => {
-  const version=73;
+  const version=78;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -327,6 +327,8 @@
       if (!entry) continue;
       const words = `${el.getAttribute('data-automation-id') || ''} ${el.getAttribute('aria-label') || ''} ${name}`;
       const part = key === 'start' || key === 'end' ? (/month/i.test(words) ? 'month' : /\bday\b|dateSectionDay/i.test(words) ? 'day' : /year/i.test(words) ? 'year' : null) : null;
+      // A From / To is a date box: "Type to Add Skills" only shares the word "to".
+      if ((key === 'start' || key === 'end') && !part && !el.closest('[data-automation-id*="date" i]') && !/date|year|^\s*(?:from|to)\s*\*?\s*$/i.test(name || '')) continue;
       return {section, index: entry.index, key, part};
     }
     return null;
@@ -583,7 +585,7 @@
     const input=comboInput(el),target=input || el;
     // Oracle clears an already-closed selection on Escape. Only dismiss an
     // actual open popup, then blur to commit free-text combobox values.
-    if(el.getAttribute('aria-expanded')==='true' || input?.getAttribute('aria-expanded')==='true' || comboLists(el).some(visible))target.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true,cancelable:true}));
+    if(el.getAttribute('aria-expanded')==='true' || input?.getAttribute('aria-expanded')==='true' || comboLists(el).some(visible))target.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));
     // Oracle commits editable combobox text through its blur handler.
     blurControl(target);
   }
@@ -594,8 +596,11 @@
     for(let parent=list.parentElement,depth=0;parent && depth<2 && !parent.matches('body,html,form');parent=parent.parentElement,depth++)if(scrollable(parent))return parent;
     return null;
   }
+  const US_STATES={al:'alabama',ak:'alaska',az:'arizona',ar:'arkansas',ca:'california',co:'colorado',ct:'connecticut',de:'delaware',dc:'district of columbia',fl:'florida',ga:'georgia',hi:'hawaii',id:'idaho',il:'illinois',in:'indiana',ia:'iowa',ks:'kansas',ky:'kentucky',la:'louisiana',me:'maine',md:'maryland',ma:'massachusetts',mi:'michigan',mn:'minnesota',ms:'mississippi',mo:'missouri',mt:'montana',ne:'nebraska',nv:'nevada',nh:'new hampshire',nj:'new jersey',nm:'new mexico',ny:'new york',nc:'north carolina',nd:'north dakota',oh:'ohio',ok:'oklahoma',or:'oregon',pa:'pennsylvania',pr:'puerto rico',ri:'rhode island',sc:'south carolina',sd:'south dakota',tn:'tennessee',tx:'texas',ut:'utah',vt:'vermont',va:'virginia',wa:'washington',wv:'west virginia',wi:'wisconsin',wy:'wyoming'};
   function choiceKey(value,field) {
     const key=normalized(value);
+    // "CA" in a State question is California, as the list names it.
+    if(/\bstate\b|province|region/i.test(field.label) && US_STATES[key])return US_STATES[key];
     if(/country/i.test(field.label) && !/code/i.test(field.label)) {
       if(['us','usa','u s','u s a','united states','united states of america'].includes(key))return 'united states';
       if(['uk','u k','gb','gbr','united kingdom'].includes(key))return 'united kingdom';
@@ -605,6 +610,44 @@
       if(['female','woman'].includes(key))return 'female';
     }
     return key;
+  }
+  // ---------- Degrees ----------
+  // A Degree list names levels in its own words ("Bachelor's Degree", "Bachelors", "BS - Bachelor
+  // of Science") where the profile says "Bachelor of Science" or "B.S.". When no option has the
+  // profile's own wording, the option of the same level is taken: the one of the same kind
+  // (science, arts, ...) where the list has several, else the plain one ("Bachelor's Degree").
+  // Never an unfinished one ("Some college", "in progress"), and nothing when it stays unclear.
+  const isDegreeField=field=>field?.experience?.key==='degree' || /\bdegree\b/i.test(field?.label || '') && !/field of study|major|discipline|subject/i.test(field?.label || '');
+  function degreeLevel(value) {
+    const t=` ${String(value || '').toLowerCase().replace(/[.’']/g,'').replace(/[^a-z0-9]+/g,' ')} `;
+    if(/ (?:phd|doctor|doctorate|doctoral|dphil|edd|md|jd) /.test(t))return 'doctorate';
+    if(/ (?:master|masters|ms|msc|ma|mba|meng|mfa|mtech|mcs|mph|mse|mpa|llm) /.test(t))return 'master';
+    if(/ (?:bachelor|bachelors|bs|bsc|ba|beng|btech|bba|bfa|bse|bcs|baccalaureate|undergraduate degree) /.test(t))return 'bachelor';
+    if(/ (?:associate|associates|aa|aas) /.test(t))return 'associate';
+    if(/ (?:high school|ged|secondary school) /.test(t))return 'high school';
+    return '';
+  }
+  function degreeKind(value) {
+    const t=` ${String(value || '').toLowerCase().replace(/[.']/g,'').replace(/[^a-z0-9]+/g,' ')} `;
+    if(/ (?:mba|bba|business administration) /.test(t))return 'business';
+    if(/ (?:mfa|bfa|fine arts) /.test(t))return 'fine arts';
+    if(/ (?:beng|meng|of engineering) /.test(t))return 'engineering';
+    if(/ (?:btech|mtech|of technology) /.test(t))return 'technology';
+    if(/ (?:bs|bsc|ms|msc|bse|mse|of science) /.test(t))return 'science';
+    if(/ (?:ba|ma|of arts) /.test(t))return 'arts';
+    return '';
+  }
+  function degreeChoice(labels,answer) {
+    const level=degreeLevel(answer);
+    if(!level)return null;
+    const same=labels.filter(label=>degreeLevel(label)===level && !/progress|pursuing|some |incomplete|current|expected|not complete/i.test(label));
+    if(same.length===1)return same[0];
+    if(!same.length)return null;
+    const kind=degreeKind(answer);
+    const sameKind=kind?same.filter(label=>degreeKind(label)===kind):[];
+    if(sameKind.length===1)return sameKind[0];
+    const plain=same.filter(label=>!degreeKind(label));
+    return plain.length===1?plain[0]:null;
   }
   // Long lists are asked as plain text, then narrowed down on the page.
   const LONG_LIST=25;
@@ -622,10 +665,12 @@
     ];
     for(const tier of tiers) {
       const hits=named.filter(tier).map(item=>item.label);
-      if(hits.length===1)return {match:hits[0]};
+      // The same name listed twice (Workday shows "LinkedIn" under two sources) is one answer.
+      if(hits.length===1 || hits.length>1 && hits.every(hit=>normalized(hit)===normalized(hits[0])))return {match:hits[0]};
       // Several options all fit the answer: a real choice, not a weak guess.
       if(hits.length>1)return {candidates:hits,close:true};
     }
+    if(isDegreeField(field)){const degree=degreeChoice(labels,answer);if(degree)return {match:degree};}
     // Nothing fits outright: anything left is only a suggestion for ChatGPT to confirm.
     const overlap=item=>words.filter(word=>item.text.split(' ').includes(word)).length;
     return {candidates:named.filter(item=>overlap(item)>0).sort((a,b)=>overlap(b)-overlap(a)).slice(0,10).map(item=>item.label)};
@@ -1199,10 +1244,16 @@
       const lists=await waitFor(openLists,400) || (arrowDown(trigger),await waitFor(openLists,800));
       if(lists){openedLists=lists;observedLists.set(el,lists);}
     }
+    // Same-level degree options count only once the whole list was searched for the exact wording.
+    let degreeLevels=false;
     function matching(value) {
       const available=options().filter(visible);
       let matches=available.filter(option=>normalized(text(option))===normalized(value));
       if(!matches.length)matches=available.filter(option=>choiceKey(text(option),field)===choiceKey(value,field));
+      if(!matches.length && degreeLevels) {
+        const degree=degreeChoice(available.map(text),value);
+        if(degree)matches=available.filter(option=>text(option)===degree).slice(0,1);
+      }
       if(!matches.length && field.allowFreeText) {
         const street=value=>normalized(value).replace(/\bstreet\b/g,'st').replace(/\bavenue\b/g,'ave').replace(/\broad\b/g,'rd');
         matches=available.filter(option=>street(text(option)).startsWith(street(value)+' '));
@@ -1360,6 +1411,11 @@
           option=await waitFor(()=>{check();return matching(value);});
         }
         if(!option && !field.allowFreeText)option=await seek(value);
+        if(!option && !multiple && isDegreeField(field)) {
+          degreeLevels=true;
+          if(input && !input.readOnly && input.value)setValue(input,'');
+          await open();option=matching(value) || await seek(value);
+        }
         if(!option) {
           if(field.allowFreeText && !multiple && input && normalized(input.value)===normalized(value) && (field.controlKind==='oracle-free-text' || !options().some(visible)))continue;
           throw new Error('No matching dropdown option appeared. Check this field manually.');
@@ -1397,6 +1453,9 @@
       }
       dismissCombo(el);await pause(160);check();
       if(!multiple && input && !normalized(display()))throw new Error('The site cleared the selected value. Check manually.');
+    }catch(error){
+      try{dismissCombo(el);}catch(_){}
+      throw error;
     }finally{document.removeEventListener('submit',preventSubmit,true);}
   }
   // Read the control back after every field is filled: answering one question
@@ -1658,6 +1717,11 @@
   // The first page of a sign-in that asks for the email alone and a Next button, with the
   // password on the page after (iCIMS: "Email" and Next, then either its sign-in or its
   // make-an-account page). A form holding nothing else to fill, on a page about logging in.
+  // A consent box on the email step (GitHub's iCIMS: "I accept" the privacy policy), which keeps
+  // its Next button disabled until it is ticked. Consents are agreed to, as on the form itself.
+  const consentBoxes = scope => [...scope.querySelectorAll('input[type="checkbox"]')].filter(box =>
+    (visible(box) || [...(box.labels || [])].some(visible) || visible(box.parentElement)) && !box.disabled
+    && /agree|accept|terms|privacy|consent|gdpr/i.test(`${box.name} ${box.id} ${label(box)}`));
   function emailFirst() {
     const fillable = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]),select,textarea';
     for (const form of [...document.querySelectorAll('form')].filter(visible)) {
@@ -1665,7 +1729,9 @@
       if (boxes.length !== 1) continue;
       const box = boxes[0];
       if (!(box.type === 'email' || /e-?mail|login ?name|user ?name/i.test(`${box.name} ${box.id} ${box.getAttribute('autocomplete') || ''} ${label(box)}`))) continue;
-      const button = [...form.querySelectorAll('button,input[type="submit"]')].find(el => visible(el) && !el.disabled && /^(?:next|continue|submit|sign in|log ?in|go)$/i.test((text(el) || el.value || '').replace(/[\s>»›→]+$/, '').trim()));
+      // A Next still disabled counts where an unticked consent is what holds it back.
+      const waiting = consentBoxes(form).some(consent => !consent.checked);
+      const button = [...form.querySelectorAll('button,input[type="submit"]')].find(el => visible(el) && (!el.disabled || waiting) && /^(?:next|continue|submit|sign in|log ?in|go)$/i.test((text(el) || el.value || '').replace(/[\s>»›→]+$/, '').trim()));
       if (!button) continue;
       const about = `${location.pathname} ${[...document.querySelectorAll('h1,h2,h3,legend,[role="heading"]')].filter(visible).map(text).join(' ')} ${text(form)}`;
       if (!/log ?in|sign ?in|\baccount\b|returning|password/i.test(about) || /newsletter|subscri|job alert|talent (?:community|network)/i.test(about)) continue;
@@ -1734,6 +1800,10 @@
       const first = emailFirst();
       if (!first) return {done:false, message:'The email box went away.'};
       focusControl(first.box);setValue(first.box, String(values.email || ''));blurControl(first.box);
+      for (const consent of consentBoxes(first.box.form || document.body)) if (!consent.checked) clickChoice(consent);
+      // Next turns on once the consent and the email are in.
+      if (!await waitFor(() => !first.button.disabled && first.button.getAttribute('aria-disabled') !== 'true' || null, 3000))
+        return {done:false, message:'Next stayed disabled after the email and consent were filled in.'};
       setTimeout(() => pressButton(first.button), 50);
       return {done:true, kind:'email', clicked:named(first.button) || 'Next'};
     }
@@ -2165,5 +2235,74 @@
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
   }
-  globalThis.ResumeApplyPage = {version,alive,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
+  // For the issue log: what this page shows when a job stops on it, so the cause can be found
+  // later. The site this script took the page for, its headings, the error messages it shows
+  // and whether its job-description box was found. No field values.
+  function pageReport() {
+    const shown = el => visible(el) && !el.closest('header,nav,footer');
+    const clip = value => String(value || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    const errors = [...document.querySelectorAll('[role="alert"],[aria-live="assertive"],[data-automation-id="errorMessage"],[data-automation-id*="error" i],[class*="error" i]:not(input):not(select):not(textarea),[id*="error" i]:not(input)')]
+      .filter(el => shown(el) && clip(text(el)) && !el.querySelector('input,select,textarea')).map(el => clip(text(el)));
+    const invalid = [...document.querySelectorAll('[aria-invalid="true"]')].filter(visible).map(el => clip(label(el) || el.name || el.id)).filter(Boolean);
+    const jdBox = adapter[2] ? document.querySelector(adapter[2]) : null;
+    return {
+      url: location.href, title: clip(document.title), site: adapter[1] || '', frame: window !== window.top,
+      readyState: document.readyState, textLength: (document.body?.innerText || '').length,
+      headings: [...document.querySelectorAll('h1,h2,h3,[role="heading"],[data-automation-id="progressBarActiveStep"]')].filter(shown).map(el => clip(text(el))).filter(Boolean).slice(0, 12),
+      errors: [...new Set(errors)].slice(0, 12), invalidFields: [...new Set(invalid)].slice(0, 20),
+      jdSelector: adapter[2] || '', jdFound: !!jdBox, jdLength: jdBox ? (jdBox.innerText || '').length : 0,
+      forms: document.querySelectorAll('form').length, iframes: [...document.querySelectorAll('iframe')].map(frame => {try {return new URL(frame.src, location.href).host;} catch (_) {return '';}}).filter(Boolean).slice(0, 8),
+      version,
+    };
+  }
+  // For the issue log: the page's own markup where a job stopped, so the cause (a new widget, a
+  // renamed attribute, a box drawn again) can be seen later. Made safe first: every value typed
+  // into the page is emptied, scripts, styles and pictures are dropped, links lose their query
+  // strings, and only attributes that describe the page are kept. The app masks your contact
+  // facts in what is left. The area around each named field, and the form (or the page) capped.
+  const SNAPSHOT_PAGE = 400000, SNAPSHOT_FIELD = 12000;
+  const KEEP_ATTR = /^(?:id|name|type|role|for|class|title|placeholder|alt|disabled|readonly|required|checked|selected|multiple|hidden|tabindex|contenteditable|autocomplete|accept|maxlength|aria-[\w-]+|data-[\w-]+)$/i;
+  function safeMarkup(root, cap) {
+    if (!root) return '';
+    const copy = root.cloneNode(true);
+    copy.querySelectorAll('script,style,noscript,template,link,meta,svg,canvas,video,audio,picture,img,object,embed').forEach(node => node.remove());
+    for (const el of [copy, ...copy.querySelectorAll('*')]) {
+      for (const attr of [...el.attributes]) {
+        const name = attr.name.toLowerCase();
+        if (name === 'href' || name === 'src' || name === 'action') {
+          try {const url = new URL(attr.value, location.href);el.setAttribute(name, /^https?:$/.test(url.protocol) ? url.origin + url.pathname : '#');} catch (_) {el.removeAttribute(attr.name);}
+        } else if (!KEEP_ATTR.test(name) || attr.value.length > 300 || /^data:/.test(attr.value)) el.removeAttribute(attr.name);
+      }
+      // Never a value that was typed in: inputs and text boxes are emptied.
+      if (el.matches('input')) {el.removeAttribute('value');if (/^(?:checkbox|radio)$/i.test(el.getAttribute('type') || '')) {/* checked state kept */} }
+      if (el.matches('textarea')) el.textContent = '';
+      if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') el.textContent = '';
+    }
+    let html = copy.outerHTML.replace(/\s{2,}/g, ' ').replace(/>\s+</g, '><');
+    if (html.length > cap) html = html.slice(0, cap) + '<!-- cut: the rest is longer than the snapshot keeps -->';
+    return html;
+  }
+  // The block around a field: its own question and control, not the whole form.
+  function fieldBlock(el) {
+    let node = el;
+    for (let depth = 0; node.parentElement && node.parentElement !== document.body && depth < 6; depth++) {
+      node = node.parentElement;
+      if (node.matches('[data-automation-id^="formField-"],fieldset,.form-group,.field,li,[role="group"]') || node.querySelector('label') && node.outerHTML.length > 400) break;
+    }
+    return node;
+  }
+  function snapshot(fieldIds = []) {
+    const fields = {};
+    for (const id of [].concat(fieldIds).slice(0, 12)) {
+      const entry = scanned.get(id);
+      if (entry?.el?.isConnected) fields[id] = safeMarkup(fieldBlock(entry.el), SNAPSHOT_FIELD);
+    }
+    // Lists a dropdown opens outside its own block (Workday, iCIMS) are kept too, while open.
+    const lists = [...document.querySelectorAll('[role="listbox"],[role="menu"],.dropdown-container:not(.dropdown-invisible)')].filter(visible).slice(0, 4).map(list => safeMarkup(list, SNAPSHOT_FIELD));
+    const area = document.querySelector(adapter[4]) || document.querySelector('form,main,[role="main"]') || document.body;
+    let page = safeMarkup(area, SNAPSHOT_PAGE);
+    if (page.length < 2000 && area !== document.body) page = safeMarkup(document.body, SNAPSHOT_PAGE);
+    return {url:location.origin + location.pathname, title:document.title.slice(0, 200), at:new Date().toISOString(), fields, lists, page, version};
+  }
+  globalThis.ResumeApplyPage = {version,alive,pageReport,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
 })();

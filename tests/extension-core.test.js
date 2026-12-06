@@ -778,6 +778,14 @@ test('Workday: the phone goes in without +1, and work history and education come
   assert.deepEqual(splitDegree('Master of Science in Data Science'), {degree: 'Master of Science', field: 'Data Science'});
   assert.deepEqual(splitDegree('BS Computer Science'), {degree: 'BS', field: 'Computer Science'});
   assert.deepEqual(splitDegree('MBA'), {degree: 'MBA', field: ''});
+  // The forms the saved profiles use: the field in brackets, or a bracketed short form.
+  assert.deepEqual(splitDegree('Bachelor of Science (Computer Engineering)'), {degree: 'Bachelor of Science', field: 'Computer Engineering'});
+  assert.deepEqual(splitDegree("Master's degree (Computer Science and Engineering)"), {degree: "Master's degree", field: 'Computer Science and Engineering'});
+  assert.deepEqual(splitDegree('Master of Science (MS) in Computer Engineering'), {degree: 'Master of Science', field: 'Computer Engineering'});
+  assert.deepEqual(splitDegree('Bachelor of Science (BS) in Computer Engineering'), {degree: 'Bachelor of Science', field: 'Computer Engineering'});
+  assert.deepEqual(splitDegree('Bachelor of Science in Electrical Engineering and Computer Science (EECS)'), {degree: 'Bachelor of Science', field: 'Electrical Engineering and Computer Science (EECS)'});
+  assert.deepEqual(splitDegree('B.S. Computer Science'), {degree: 'B.S.', field: 'Computer Science'});
+  assert.deepEqual(splitDegree('Master of Science'), {degree: 'Master of Science', field: ''});
 
   const slot = (id, section, index, key, part = null, extra = {}) => ({id, experience: {section, index, key, part}, ...extra});
   const fields = [

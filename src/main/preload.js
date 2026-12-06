@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('api', {
   // A Windows notification for a job that needs you; clicking it brings this window back and
   // asks it to open that job (onOpenJob).
   notify: info => ipcRenderer.invoke('app:notify', info),
+  exportIssues: () => ipcRenderer.invoke('issues:export'),
   onOpenJob: callback => {
     const listener = (_event, message) => callback(message);
     ipcRenderer.on('app:open-job', listener);

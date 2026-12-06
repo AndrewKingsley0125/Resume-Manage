@@ -1534,6 +1534,18 @@
     }
   }
 
+  // Issue log: saves the issue report (by site: automated, stopped and why, JD not read) and
+  // the raw log beside it, for diagnosing and fixing automation problems.
+  const issuesBtn = document.getElementById('issues-btn');
+  if (issuesBtn) issuesBtn.addEventListener('click', async () => {
+    issuesBtn.disabled = true;
+    try {
+      const saved = await window.api.exportIssues();
+      if (saved && !saved.canceled) showBackupToast(`Issue report saved to ${saved.path}`);
+    } catch (error) {
+      showBackupToast(`Issue report failed: ${error.message}`, {kind: 'error'});
+    } finally {issuesBtn.disabled = false;}
+  });
   if (backupBtn) backupBtn.addEventListener('click', runBackup);
   if (restoreBtn) restoreBtn.addEventListener('click', startRestore);
   if (restoreConfirmBtn) restoreConfirmBtn.addEventListener('click', confirmRestore);

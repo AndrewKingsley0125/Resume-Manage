@@ -671,3 +671,24 @@ test('saved answers live in the app: the browser reads and writes its profile\'s
   assert.throws(() => s.bridge.saveSiteAnswer('p1', {site: 'not a site!', label: 'Q', answer: 'A'}), /Enter the job site/);
   assert.throws(() => s.bridge.saveSiteAnswer('p1', {site: 'lever', label: 'Q', answer: ''}), /Enter the answer/);
 });
+test('stops, extension issue reports and outcomes go to the issue log, with secrets masked', async t => {
+  const {createIssueLog} = require('../src/main/issue-log');
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(),'resume-issues-test-'));
+  t.after(() => fs.rmSync(logDir,{recursive:true,force:true}));
+  const issueLog = createIssueLog({dir:logDir, appVersion:'test'});
+  const s = await service(t, {issueLog, sitePassword:() => 'Hunter2!pass'});
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  await s.send('/v1/jobs/'+job.id+'/progress',{text:'Needs you: Needs attention: Degree (school 1) (No matching dropdown option appeared.).',level:'attention',key:'auto-fill'},one.token);
+  const sent = await s.send('/v1/jobs/'+job.id+'/issue',{kind:'field',stage:'fill',text:'Degree: no option',fields:[{label:'Degree',options:['B.S.','M.S.'],answer:'Hunter2!pass'}],detail:{page:{errors:['Required']},code:'123456'}},one.token);
+  assert.equal(sent.status,200);
+  const lines = issueLog.read();
+  assert.equal(lines.length,2);
+  assert.equal(lines[0].category,'field-fill');
+  assert.equal(lines[0].stage,'auto-fill');
+  assert.equal(lines[1].kind,'field');
+  assert.deepEqual(lines[1].fields[0].options,['B.S.','M.S.']);
+  assert.equal(lines[1].fields[0].answer,'<masked>');
+  assert.equal(lines[1].detail.code,undefined);
+  assert.match(s.bridge.issueReport({appVersion:'test'}),/# Resume Manager issue report/);
+});

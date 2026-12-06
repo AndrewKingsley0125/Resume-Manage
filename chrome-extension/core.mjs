@@ -1221,8 +1221,14 @@ const plainText=value=>String(value || '').replace(/\*\*/g,'').replace(/[ \t]+/g
 // them: "Bachelor's Degree in Computer Science" -> {degree: "Bachelor's Degree", field: "Computer
 // Science"}; "Master of Science in Data Science" -> "Master of Science" / "Data Science";
 // "BS Computer Science" -> "BS" / "Computer Science"; "MBA" -> "MBA" / "".
+// The field may also come in brackets ("Bachelor of Science (Computer Engineering)"), and a
+// bracketed short form of the degree itself ("Master of Science (MS) in ...") is left out.
 export function splitDegree(value) {
-  const text=plainText(value).replace(/\s*,\s*$/,'');
+  const text=plainText(value).replace(/\s*,\s*$/,'').replace(/\s*\((?:[A-Za-z]\.?){2,5}\)(?=\s+in\s)/,'');
+  const bracketed=/^(.*?\b(?:degree|bachelor'?s?|master'?s?|associate'?s?|doctor(?:ate)?|ph\.?\s?d\.?|diploma|of (?:science|arts|engineering|business administration|fine arts|technology|applied science)))\s*\(([^)]{3,})\)$/i.exec(text);
+  if(bracketed && !/^(?:[A-Za-z]\.?){2,5}$/.test(bracketed[2]))return {degree:bracketed[1].trim(),field:bracketed[2].trim()};
+  const named=/^((?:bachelor|master|doctor)'?s?(?: degree)? of (?:science|arts|engineering|business administration|fine arts|technology|applied science))(?:\s+(.+))?$/i.exec(text);
+  if(named && !/^in\s/i.test(named[2] || ''))return {degree:named[1].trim(),field:(named[2] || '').trim()};
   const inField=/^(.*?\b(?:degree|bachelor'?s?|master'?s?|associate'?s?|doctor(?:ate)?|ph\.?\s?d\.?|diploma|certificate|of (?:science|arts|engineering|business administration|fine arts|technology|applied science)))\s+in\s+(.+)$/i.exec(text);
   if(inField)return {degree:inField[1].trim(),field:inField[2].trim()};
   const short=/^((?:b|m)\.?\s?(?:s|a|sc|eng|tech|e)\.?|ph\.?\s?d\.?|mba|mfa|bfa|bba|ms|ma|bs|ba|beng|meng|btech|mtech|associate|bachelor'?s?|master'?s?)\s+(?:in\s+|of\s+)?(.+)$/i.exec(text);

@@ -12,6 +12,31 @@ const request = async (path, body, publicRequest = false) => {
   if (!res.ok) throw Object.assign(new Error(data.error || `App returned ${res.status}`), data.code ? {code:data.code} : {});
   return data;
 };
+// ---------- The issue log ----------
+// What the extension saw when a job stopped, sent to the app's issue log (src/main/issue-log.js)
+// so the cause can be found later: the page (pageReport in page-tools.js) and, for a field it
+// could not fill, the control, the answer tried and the options the site showed. Never waited
+// on and never allowed to fail a job.
+const fieldSnapshot = (field, result = {}) => !field ? null : {
+  label:field.label, type:field.type, controlKind:field.controlKind || '', fillMode:field.fillMode || '', answerFormat:field.answerFormat || '',
+  required:!!field.required, site:field.site || '', experience:field.experience || null, name:String(field.name || '').slice(0, 80),
+  options:(Array.isArray(field.options) ? field.options : []).slice(0, 40), optionCount:Array.isArray(field.options) ? field.options.length : 0, optionsStatus:field.optionsStatus || '',
+  answer:result.answer ?? null, error:result.error || '', candidates:(result.candidates || []).slice(0, 30), query:result.query || '', value:result.value ?? null,
+};
+// With it goes a snapshot of the page's markup, made safe on the page (see snapshot in
+// page-tools.js): the failed fields' own blocks and the form. Taken in the frame the fields
+// are in, since some forms sit in a frame of their own (iCIMS).
+async function reportIssue(id, body, tabId = null, {fields = [], frameId = null} = {}) {
+  try {
+    const frame = frameId ?? fields.find(field => field?.frameId != null)?.frameId ?? 0;
+    const shown = tabId ? await page(tabId, 'pageReport', [], frame).catch(() => null) : null;
+    const shot = tabId ? await page(tabId, 'snapshot', [fields.map(field => field?.localId).filter(Boolean)], frame).catch(() => null) : null;
+    await request(jobPath(id) + '/issue', {...body, ...(shown ? {url:shown.url, detail:{...(body.detail || {}), page:shown}} : {}), ...(shot ? {snapshot:shot} : {}),
+      versions:{extension:chrome.runtime.getManifest().version, pageTools:shown?.version ?? null}});
+  } catch (_) { /* the log never stops a job */ }
+}
+// The frame most of a job's questions are in: where its form is.
+const formFrame = run => {const counts = new Map();for (const field of run?.fields || []) counts.set(field.frameId, (counts.get(field.frameId) || 0) + 1);return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0;};
 // Jobs live in session storage, which Chrome empties when the extension reloads. When it reloads
 // itself for a new build (newerOnDisk), it first hands that storage over in local storage, and
 // it is put back here before anything reads it: the browser kept running, so every tab id and
@@ -863,6 +888,31 @@ async function fillFields(id,run,requested) {
       group.forEach((item,index)=>results.push({...filled[index],field:item.field}));
     }catch(error){group.forEach(item=>results.push({id:item.id,field:item.field,error:error.message}));}
   }
+  // A box the page drew again while others were filled (Workday redraws its address after
+  // Country, and some sites the whole step) is gone by the time its turn comes. It is the same
+  // question: the page is read again and those fields, found by question, are filled once more.
+  const lost=results.filter(result=>result.field && !result.field.manualOnly && /field changed or requires manual input|question changed|application field changed/i.test(result.error || ''));
+  if(lost.length) {
+    await page(run.jobTabId,'settled').catch(()=>{});
+    await scanQuestions(id,{auto:true}).catch(()=>{});
+    const fresh=(await getRun(id)).fields || [];
+    const sameSlot=(a,b)=>JSON.stringify(a.experience || null)===JSON.stringify(b.experience || null);
+    const again=[];
+    for(const result of lost) {
+      const item=items.find(entry=>entry.field===result.field);
+      const matches=fresh.filter(field=>field.label===result.field.label && field.type===result.field.type && sameSlot(field,result.field) && !field.manualOnly);
+      if(item && matches.length===1)again.push({result,item:{...item,...matches[0],id:matches[0].localId,answer:item.answer,field:matches[0]}});
+    }
+    for(const frameId of [...new Set(again.map(({item})=>item.frameId))]) {
+      const group=again.filter(({item})=>item.frameId===frameId);
+      const filled=await page(run.jobTabId,'fill',[group.map(({item:{field,...item}})=>item)],frameId).catch(error=>group.map(()=>({error:error.message})));
+      group.forEach(({result,item},index)=>results.splice(results.indexOf(result),1,{...filled[index],field:item.field}));
+    }
+    run={...run,autopilot:(await getRun(id)).autopilot};
+  }
+  const failedFields=results.filter(result=>result.error && result.field);
+  if(failedFields.length)reportIssue(id,{kind:'field',stage:'fill',text:failedFields.map(result=>`${result.field.label}: ${result.error}`).join('; '),
+    fields:failedFields.map(result=>fieldSnapshot(result.field,{...result,answer:items.find(item=>item.field===result.field)?.answer}))},run.jobTabId,{fields:failedFields.map(result=>result.field)});
   const answerBook=rememberAnswers(run.answerBook,run.fields || [],items.map(item=>({id:item.field.id,answer:item.answer})));
   // Saved for the site only once the site accepted it, in the wording it shows.
   const confirmed=results.filter(result=>result.filled && result.field).map(result=>({id:result.field.id,value:result.value ?? items.find(item=>item.field.id===result.field.id)?.answer}));
@@ -1248,6 +1298,8 @@ async function autoFillPage(id) {
       current=await getRun(id);
     }
     if(current.autopilot.previousPage && current.autopilot.previousPage===pageSignature(current.fields)) {
+      reportIssue(id,{kind:'page',stage:'next',category:'step-did-not-move',text:'Clicked Next, but the form did not move on.',
+        fields:(current.fields || []).filter(field=>field.required && !field.answered).map(field=>fieldSnapshot(field))},current.jobTabId,{fields:(current.fields || []).filter(field=>field.required && !field.answered),frameId:formFrame(current)});
       await saveRun(id,{autopilot:{...current.autopilot,note:'Clicked Next, but the form did not move on. Check the errors it shows.'}});
       return finishAutoFill(id,{closing:'Fix those, then click Auto-fill again.'});
     }
@@ -1545,6 +1597,7 @@ async function finishAutoFill(id,{submitted=null,closing='This is the last page 
   // Nothing read and nothing filled: no application form was reached, so it is never called filled.
   const noForm=!submitted && !autopilot.filled && !(run.fields || []).length;
   if(noForm)parts.splice(parts.length-1,0,'No application questions were found on this page. Open the application form (its Apply button), then click Auto-fill again.');
+  if(noForm)reportIssue(id,{kind:'page',stage:'form',category:'no-form',text:'No application questions were found on this page.'},run.jobTabId,{frameId:0});
   const needsYou=noForm || !!autopilot.note || autopilot.failed.length>0 || blank.length>0 || manual.length>0;
   await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Confirming the submission.`:'Form filled. Check it, then submit it yourself.',needsYou}});
   return {message:parts.join(' '),done:true};
@@ -1608,6 +1661,7 @@ async function startFullAuto(id) {
 }
 async function stopFullAuto(id,stage,reason,{failed=false,review=false}={}) {
   await saveRun(id,{fullAuto:null,fullAutoBlocker:{stage,message:reason,failed,review,at:Date.now()}});
+  if(!review){const run=await getRun(id).catch(()=>null);reportIssue(id,{kind:'page',stage,text:reason,detail:{failed}},run?.jobTabId,{frameId:formFrame(run)});}
   return {message:`Full auto stopped at ${FULL_AUTO_STEP[stage]}: ${reason} Finish this step yourself, or fix it and click Full auto again to carry on.`,blocked:stage};
 }
 async function fullAutoContinue(id) {

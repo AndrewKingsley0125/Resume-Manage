@@ -6,6 +6,7 @@ const { MAX_EXTENSIONS, parseJobLinks } = require('../shared/profile-workflow');
 const Resume = require('../shared/resume');
 const { insertJd, isJdDriven } = require('./prompt');
 const { normalize: applicationDetails } = require('../shared/application-profile');
+const { buildReport } = require('./issue-log');
 const PORT = 17373;
 const originPattern = /^chrome-extension:\/\/[a-p]{32}$/;
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -20,7 +21,7 @@ const autoPilot = profile => {const count = Math.trunc(Number(profile && profile
 const fail = (message, status = 400, code = '') => Object.assign(new Error(message), {status, ...(code ? {code} : {})});
 const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
 
-function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, sitePassword = () => '', now = Date.now}) {
+function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, sitePassword = () => '', issueLog = null, now = Date.now}) {
   let state = {connections:[], jobs:[]};
   let server = null, error = '';
   const busy = new Set();
@@ -88,6 +89,21 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (events.length && events.at(-1).text === message) return;
     events.push({at:now(), text:message.slice(0, 400), level});
     if (events.length > 40) events.splice(0, events.length - 40);
+    // A stop or an error also goes to the issue log (issue-log.js), in full and with its site.
+    if (level === 'attention' || level === 'error') logIssue(job, {kind:'event', text:message, level});
+  }
+  // The values never written to the issue log: this profile's contact facts and site password.
+  function secretsOf(job) {
+    const profile = getProfiles().find(p => p.id === job.profileId) || {};
+    const details = profile.applicationDetails || {};
+    let password = '';try {password = sitePassword(job.profileId) || '';} catch (_) { /* none saved */ }
+    const fullName = [profile.firstName, profile.lastName].filter(Boolean).join(' ');
+    return [profile.email, profile.phone, details.address1, details.address2, details.phone, profile.dob, fullName, password];
+  }
+  function logIssue(job, entry) {
+    if (!issueLog) return;
+    try {issueLog.record({jobId:job.id, company:job.company || '', title:job.title || '', url:job.url || '', stage:entry.stage || (job.progress && job.progress.key) || '', ...entry}, {secrets:secretsOf(job)});}
+    catch (_) { /* the log never stops a job */ }
   }
   const profileName = id => {const p = getProfiles().find(item => item.id === id);return p ? [p.firstName, p.lastName].filter(Boolean).join(' ') || 'Unnamed profile' : '';};
   // Each linked browser belongs to one profile and runs only that profile's jobs: the
@@ -355,6 +371,17 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       }
       persist();return {ok:true};
     }
+    // What the extension saw when something failed (a field it could not fill, a page it could
+    // not read): kept in the issue log only. Allowed at any time, an ended job's included.
+    if (kind === 'issue') {
+      logIssue(job, {kind:body.kind === 'field' ? 'field' : 'page', stage:text(body.stage, 40), category:text(body.category, 40) || undefined, level:'attention',
+        text:text(body.text, 2000), url:typeof body.url === 'string' && body.url ? body.url : job.url,
+        fields:Array.isArray(body.fields) ? body.fields.slice(0, 40) : undefined,
+        detail:body.detail && typeof body.detail === 'object' ? body.detail : undefined,
+        versions:body.versions && typeof body.versions === 'object' ? body.versions : undefined,
+        snapshot:body.snapshot && typeof body.snapshot === 'object' ? body.snapshot : undefined});
+      return {ok:true};
+    }
     // The extension finished (or could not run) a command the app sent.
     if (kind === 'command-result') {
       const command = (job.commands || []).find(c => c.id === body.commandId);
@@ -433,7 +460,10 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       const reason = text(body.reason, 300).trim();
       job.status = 'completed';job.completedAt = now();job.outcome = outcome;
       if (outcome === 'failed') job.failure = {message:reason || job.failure?.message || job.error || (job.files ? 'Marked failed' : 'No resume was exported'), at:now()};
-      logEvent(job, outcome === 'failed' ? `Marked failed: ${job.failure.message}` : reason ? `Submitted: ${reason}` : 'Marked ended');persist();return summary(job);
+      logEvent(job, outcome === 'failed' ? `Marked failed: ${job.failure.message}` : reason ? `Submitted: ${reason}` : 'Marked ended');
+      logIssue(job, {kind:'outcome', level:outcome === 'failed' ? 'error' : 'info', category:outcome, text:outcome === 'failed' ? job.failure.message : reason || 'Ended',
+        detail:{automated:(job.events || []).some(event => /Form filled and ".*" clicked|Clicked ".*"\. Confirming/.test(event.text || ''))}});
+      persist();return summary(job);
     }
     throw fail('Unknown operation.', 404);
   }
@@ -605,7 +635,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         client.lastSeen = now();
         return reply(200,clientState(client));
       }
-      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result))?$/.exec(req.url);
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result|issue))?$/.exec(req.url);
       if (!match || req.method !== (!match[2] || ['docx','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
     } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
@@ -639,6 +669,11 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   // Each exported job's resume folder and job link, so the Manage process table can show the
   // link of resumes exported before links were saved in the folder.
   const exportedLinks = () => state.jobs.filter(job => job.files && job.files.folder && job.url).map(job => ({folder:job.files.folder, url:job.url}));
-  return {start, stop, closeBrowserWindows, passwordSaved, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
+  // The issue report (issue-log.js): every job this app ran, by site, with why it stopped.
+  function issueReport({appVersion = ''} = {}) {
+    const secrets = [...new Set(state.jobs.map(job => job.profileId))].flatMap(profileId => secretsOf({profileId}));
+    return buildReport({jobs:state.jobs, issues:issueLog ? issueLog.read() : [], appVersion, generatedAt:now(), secrets});
+  }
+  return {start, stop, closeBrowserWindows, passwordSaved, issueReport, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
 }
 module.exports = { createExtensionBridge, PORT };
