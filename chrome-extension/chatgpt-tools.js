@@ -279,9 +279,25 @@
     if (!matchingRequest(receipt,expectedPrompt)) throw new Error('The response could not be matched automatically. Review it in the extension before exporting.');
     return (await readCandidate()).response;
   }
+  // Why the reply on the page could not be tied to the job's own request, for the issue log.
+  // Only facts about the page; never the request's or reply's text.
+  function unmatchedReason(receipt, expectedPrompt) {
+    if (!receipt) return 'no record of the request being sent';
+    if (receipt.conversationPath && conversationPath() && receipt.conversationPath !== conversationPath()) return 'the tab shows a different conversation than the one the request was sent in';
+    const user = userMessages().at(-1);
+    if (!user) return 'no message of yours is shown on the page';
+    const raw = requestText(user);
+    const facts = [
+      receipt.userMessageId ? `sent message id ${nodeId(user) ? 'differs from the one recorded at sending' : 'is not shown on the page'}` : 'no message id was recorded at sending',
+      receipt.marker ? 'the request reference is not in the newest message shown' : 'no request reference was sent',
+      `the newest message shown is ${raw.length} characters${typeof expectedPrompt === 'string' ? ` (the request was ${expectedPrompt.length})` : ''}`,
+    ];
+    return facts.join('; ');
+  }
   async function readForReview(receipt, expectedPrompt) {
     const result = await readCandidate();
-    return {...result,matched:!!matchingRequest(receipt,expectedPrompt)};
+    const matched = !!matchingRequest(receipt,expectedPrompt);
+    return {...result,matched,...(matched ? {} : {unmatchedReason:unmatchedReason(receipt,expectedPrompt)})};
   }
   function collectCodeBlocks() {
     if (generating()) throw new Error('ChatGPT is still generating. Wait, then read again.');

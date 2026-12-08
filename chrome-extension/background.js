@@ -22,15 +22,18 @@ const fieldSnapshot = (field, result = {}) => !field ? null : {
   required:!!field.required, site:field.site || '', experience:field.experience || null, name:String(field.name || '').slice(0, 80),
   options:(Array.isArray(field.options) ? field.options : []).slice(0, 40), optionCount:Array.isArray(field.options) ? field.options.length : 0, optionsStatus:field.optionsStatus || '',
   answer:result.answer ?? null, error:result.error || '', candidates:(result.candidates || []).slice(0, 30), query:result.query || '', value:result.value ?? null,
+  // What the site offered and showed at the moment it failed, and each try's outcome.
+  ...(Array.isArray(result.shown) ? {shown:result.shown.slice(0, 60), shownCount:result.shownCount ?? result.shown.length, display:result.display || ''} : {}),
+  ...(Array.isArray(result.attempts) ? {attempts:result.attempts.slice(0, 6)} : {}),
 };
 // With it goes a snapshot of the page's markup, made safe on the page (see snapshot in
 // page-tools.js): the failed fields' own blocks and the form. Taken in the frame the fields
 // are in, since some forms sit in a frame of their own (iCIMS).
-async function reportIssue(id, body, tabId = null, {fields = [], frameId = null} = {}) {
+async function reportIssue(id, body, tabId = null, {fields = [], frameId = null, whole = false} = {}) {
   try {
     const frame = frameId ?? fields.find(field => field?.frameId != null)?.frameId ?? 0;
     const shown = tabId ? await page(tabId, 'pageReport', [], frame).catch(() => null) : null;
-    const shot = tabId ? await page(tabId, 'snapshot', [fields.map(field => field?.localId).filter(Boolean)], frame).catch(() => null) : null;
+    const shot = tabId ? await page(tabId, 'snapshot', [fields.map(field => field?.localId).filter(Boolean), {whole}], frame).catch(() => null) : null;
     await request(jobPath(id) + '/issue', {...body, ...(shown ? {url:shown.url, detail:{...(body.detail || {}), page:shown}} : {}), ...(shot ? {snapshot:shot} : {}),
       versions:{extension:chrome.runtime.getManifest().version, pageTools:shown?.version ?? null}});
   } catch (_) { /* the log never stops a job */ }
@@ -574,7 +577,22 @@ chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
     if (run.chatTabId === removedTabId) {await saveRun(id,{chatTabId:addedTabId});keepLoaded(addedTabId);}
   }
 });
+// A page that failed to load (Chrome's own error page: a dropped connection, a site busy for a
+// moment) holds nothing to lose: it is loaded again, at most once a minute per tab, and the step
+// tried once more.
+const reloadedAt = new Map();
 async function page(tabId, method, args = [], frameId = 0) {
+  try {return await pageOnce(tabId, method, args, frameId);}
+  catch (error) {
+    if (frameId !== 0 || !/showing error page/i.test(error.message || '') || Date.now() - (reloadedAt.get(tabId) || 0) < 60000) throw error;
+    reloadedAt.set(tabId, Date.now());
+    await chrome.tabs.reload(tabId).catch(() => {});
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    await waitComplete(tabId).catch(() => {});
+    return pageOnce(tabId, method, args, frameId);
+  }
+}
+async function pageOnce(tabId, method, args = [], frameId = 0) {
   await emulateFocus(tabId);
   // Lets a fill read React's own value for a field (see page-main.js).
   if(method==='fill')await chrome.scripting.executeScript({target:{tabId,frameIds:[frameId]},world:'MAIN',files:['page-main.js']}).catch(()=>{});
@@ -645,7 +663,20 @@ async function readChatJson(run, receipt, parse, expectedPrompt, {quiet=false}={
   try {
     const result=await read(run.chatTabId,'readForReview',receipt,expectedPrompt);
     said=String(result.response || '');
-    return {...result,response:parse(result.response)};
+    const response=parse(result.response);
+    // The page does not always show the request's reference (a long message drawn shortened,
+    // an id ChatGPT changed after sending): the conversation itself is asked, and the same reply
+    // to this job's own request counts as matched.
+    if(!result.matched) {
+      let asked=null;
+      const finished=await conversationReply(run,receipt,read).catch(error=>{asked=error.message;return null;});
+      const same=value=>{try{return JSON.stringify(JSON.parse(value));}catch(_){return String(value);}};
+      if(finished)try{if(same(parse(finished.text))===same(response))return {...result,response,matched:true};}catch(_){}
+      // Why, for the issue log.
+      const conversation=asked?`the conversation could not be read (${asked})`:!receipt?.marker?'no request reference to look for in the conversation':finished?'the conversation\'s reply to the request differs from the one on the page':'the conversation has no finished reply that carries the request reference';
+      return {...result,response,unmatchedReason:[result.unmatchedReason,conversation].filter(Boolean).join('; ')};
+    }
+    return {...result,response};
   }catch(error){
     if(/still generating|still changing/.test(error.message)) {
       // The page may never finish drawing in a window that is not shown: the conversation says.
@@ -667,13 +698,13 @@ async function readChatJson(run, receipt, parse, expectedPrompt, {quiet=false}={
     await new Promise(resolve=>setTimeout(resolve,350));
     const stable=await read(run.chatTabId,'collectCodeBlocks');
     if(stable.url!==blocks.url || !stable.candidates.some(value=>{try{return JSON.stringify(JSON.parse(parse(value)))===JSON.stringify(JSON.parse(response));}catch(_){return false;}}))throw new Error('The JSON block is still changing. Wait and read again.');
-    return {response,url:blocks.url,matched:false};
+    return {response,url:blocks.url,matched:false,unmatchedReason:`read from a code block on the page, not from the reply to the request (${String(originalError?.message || '').slice(0,160)})`};
   }
   for(const token of blocks.copyTargets.slice(0,3)) {
     const result=await chrome.scripting.executeScript({target:{tabId:run.chatTabId},world:'MAIN',func:captureCodeCopy,args:[token]});
     const copied=result[0]?.result;
     response=copied?.text && fromCandidates([copied.text]);
-    if(response)return {response,url:blocks.url,matched:false};
+    if(response)return {response,url:blocks.url,matched:false,unmatchedReason:'read through a code block copy button, not from the reply to the request'};
   }
   // Nothing readable on the page, which ChatGPT leaves empty in a window that is not shown:
   // the reply is read from the conversation itself.
@@ -794,6 +825,10 @@ async function collectMonitoredResponse(message,sender) {
         // conversation, its own sent message or request reference), kept with the reply so the
         // export can record where the resume came from.
         await saveRun(message.id,{pendingResumeResponse:result.response,pendingResumeUrl:result.url,pendingResumeMatched:!!result.matched});
+        // Why it could not be tied to the request, for the issue log: facts about the page only,
+        // never the request or the reply (no snapshot of the ChatGPT tab).
+        if(!result.matched)reportIssue(message.id,{kind:'page',stage:'resume',category:'chatgpt',text:`ChatGPT's reply could not be matched to this job's request: ${result.unmatchedReason || 'no reason recorded'}`.slice(0,1500),
+          detail:{reason:result.unmatchedReason || '',conversation:/\/u?c\//.test(String(result.url || ''))}});
       }
       await saveRun(message.id,{responseMonitor:{...monitor,status:'ready'}});
       if(run.fullAuto?.active) {
@@ -982,7 +1017,7 @@ async function fillFields(id,run,requested) {
 const withoutField=results=>results.map(({field,candidates,query,...result})=>({...result,label:field?.label || ''}));
 async function finishFill(id,results) {
   const fillResults=withoutField(results);
-  await saveRun(id,{fillResults,pickFields:null,pendingFillResults:null});
+  await saveRun(id,{fillResults,pickFields:null,pendingFillResults:null,pickNested:false});
   // Answers can reveal more questions, so read the form again before reporting.
   const fillOutcomes=new Map(results.filter(r=>r.field).map(({field,filled,error})=>[outcomeKey(field),{filled:!!filled,error}]));
   let newQuestions=0;
@@ -998,12 +1033,14 @@ async function finishFill(id,results) {
 // Dropdowns that load results as you type can return several places or schools.
 // ChatGPT picks from what the site really offered, by option id.
 async function settleFill(id,run,results,{allowPicks=true}={}) {
-  const needing=allowPicks?results.filter(r=>r.candidates?.length && r.field):[];
+  // A second round only for a choice made inside a group the first one opened ("Job Sites > ...").
+  const nested=r=>r.candidates.every(value=>String(value).includes(' > '));
+  const needing=allowPicks?results.filter(r=>r.candidates?.length && r.field && (allowPicks!=='nested' || nested(r))):[];
   if(needing.length) {
     try {
       const pickFields=needing.map(({field,candidates,query})=>({id:field.id,label:field.label,type:'combobox',answerFormat:'single',options:candidates,optionsStatus:'complete',searchText:query}));
       const receipt=await chat(run.chatTabId,'send',answersPrompt(await request(jobPath(id)),pickFields,run.fields),run.answerReceipt);
-      await saveRun(id,{answerReceipt:receipt,pickFields,pendingFillResults:results.filter(r=>!r.candidates?.length)});
+      await saveRun(id,{answerReceipt:receipt,pickFields,pendingFillResults:results.filter(r=>!needing.includes(r))});
       await startResponseMonitor(id,'answers',receipt);
       return {message:`Asking ChatGPT to choose from the site's results for: ${needing.map(r=>r.field.label).join(', ')}.`,results:withoutField(results)};
     }catch(_){}
@@ -1025,7 +1062,9 @@ async function completePicks(id,run,response) {
     else unresolved.push({id:pick.id,field,error:"None of the site's results fit. Choose it manually."});
   }
   const results=[...run.pendingFillResults,...unresolved,...await fillFields(id,run,requested)];
-  return settleFill(id,await getRun(id),results,{allowPicks:false});
+  const second=!!run.pickNested;
+  if(!second)await saveRun(id,{pickNested:true});
+  return settleFill(id,await getRun(id),results,{allowPicks:second?false:'nested'});
 }
 // One resume upload box, named so the same box is never filled twice across Auto-fill passes
 // while a second box on the same page (a site with both an autofill box and a resume field)
@@ -1230,6 +1269,14 @@ async function signInToSite(id, run) {
     await page(run.jobTabId, 'settled').catch(() => {});
   };
   let page_now = await page_(run, 'authPage');
+  // The boxes come only once email is chosen (Workday: "Sign in with email").
+  if (page_now?.kind === 'reveal') {
+    const shown = await page_(run, 'fillAuth', [{}]);
+    if (!shown?.done) return {done:false};
+    await settle();
+    page_now = await page_(run, 'authPage');
+    if (page_now?.kind === 'reveal') return {done:false};
+  }
   if (!page_now) return {done:false};
   // 1. Apply as a guest, wherever the site offers it.
   if (page_now.kind === 'guest') {
@@ -1641,8 +1688,13 @@ async function lastPage(id,run,frameId) {
 async function finishAutoFill(id,{submitted=null,closing='This is the last page Auto-fill can reach. Check the form, then click Submit yourself.'}={}) {
   const run=await getRun(id),autopilot=run.autopilot || {filled:0,failed:[],note:''};
   const recalled=currentAnswers(run);
-  const blank=answerableQuestions(run.fields || []).filter(field=>!field.manualOnly && !fillOnlyRequired(field) && !answeredByYou(field) && (recalled.answers.find(item=>item.id===field.id)?.answer ?? '')==='').map(field=>field.label);
-  const manual=(run.fields || []).filter(field=>field.manualOnly).map(field=>field.noQuestionText?`${field.label} (its question text could not be read)`:field.label);
+  const blankFields=answerableQuestions(run.fields || []).filter(field=>!field.manualOnly && !fillOnlyRequired(field) && !answeredByYou(field) && (recalled.answers.find(item=>item.id===field.id)?.answer ?? '')==='');
+  const manualFields=(run.fields || []).filter(field=>field.manualOnly);
+  const blank=blankFields.map(field=>field.label);
+  const manual=manualFields.map(field=>field.noQuestionText?`${field.label} (its question text could not be read)`:field.label);
+  // Submitted with only optional boxes left empty (a cover letter, a personal website): nothing
+  // there needs you.
+  const optionalOnly=!!submitted && [...blankFields,...manualFields].every(field=>!field.required);
   const parts=[`Auto-fill finished: ${autopilot.filled} field${autopilot.filled===1?'':'s'} filled.`];
   if(autopilot.note)parts.push(autopilot.note);
   if(autopilot.failed.length)parts.push(`Needs attention: ${autopilot.failed.map(item=>`${item.label || 'Unknown field'} (${item.error})`).join('; ')}.`);
@@ -1654,7 +1706,12 @@ async function finishAutoFill(id,{submitted=null,closing='This is the last page 
   const noForm=!submitted && !autopilot.filled && !(run.fields || []).length;
   if(noForm)parts.splice(parts.length-1,0,'No application questions were found on this page. Open the application form (its Apply button), then click Auto-fill again.');
   if(noForm)reportIssue(id,{kind:'page',stage:'form',category:'no-form',text:'No application questions were found on this page.'},run.jobTabId,{frameId:0});
-  const needsYou=noForm || !!autopilot.note || autopilot.failed.length>0 || blank.length>0 || manual.length>0;
+  const needsYou=noForm || !!autopilot.note || autopilot.failed.length>0 || (blank.length>0 || manual.length>0) && !optionalOnly;
+  // Questions left with no answer, or for you, are logged with their own blocks of the page, so a
+  // question read wrong (a section title taken for one) can be seen later.
+  const gaps=[...blankFields.map(field=>[field,'No answer available']),...manualFields.map(field=>[field,'Left for you to complete'])];
+  if(gaps.length && !optionalOnly && !noForm)reportIssue(id,{kind:'field',stage:'finish',category:'field-fill',text:gaps.map(([field,why])=>`${field.label}: ${why}`).join('; ').slice(0,1500),
+    fields:gaps.slice(0,20).map(([field,why])=>fieldSnapshot(field,{error:why}))},run.jobTabId,{fields:gaps.map(([field])=>field)});
   await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Confirming the submission.`:'Form filled. Check it, then submit it yourself.',needsYou}});
   return {message:parts.join(' '),done:true};
 }
@@ -1717,7 +1774,9 @@ async function startFullAuto(id) {
 }
 async function stopFullAuto(id,stage,reason,{failed=false,review=false}={}) {
   await saveRun(id,{fullAuto:null,fullAutoBlocker:{stage,message:reason,failed,review,at:Date.now()}});
-  if(!review){const run=await getRun(id).catch(()=>null);reportIssue(id,{kind:'page',stage,text:reason,detail:{failed}},run?.jobTabId,{frameId:formFrame(run)});}
+  // Stopped on the job page (its description not read, a page that would not load): the whole
+  // page is kept, since the description is not in the form.
+  if(!review){const run=await getRun(id).catch(()=>null);reportIssue(id,{kind:'page',stage,text:reason,detail:{failed}},run?.jobTabId,{frameId:stage==='pages'?0:formFrame(run),whole:stage==='pages'});}
   return {message:`Full auto stopped at ${FULL_AUTO_STEP[stage]}: ${reason} Finish this step yourself, or fix it and click Full auto again to carry on.`,blocked:stage};
 }
 async function fullAutoContinue(id) {

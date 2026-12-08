@@ -1,5 +1,5 @@
 (() => {
-  const version=80;
+  const version=81;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -54,6 +54,12 @@
     // section with its own header. Its posting data holds only the description.
     [/oraclecloud\.com$/, 'oracle', '.job-details__section:has(> .job-details__description-header)', '.job-details__title, h1', 'form', true],
     [/deel\.com$/, 'deel', '[class*="richTextDisplay"]', 'h1', 'form'],
+    // ADP's career sites (myjobs.adp.com): Job Description and its other sections, each a
+    // cx-job-details-section; the page has no article or main to fall back on.
+    // JobDiva's candidate portal (www1.jobdiva.com/portal): the description follows its "Job
+    // Description" title; the page has no article or main.
+    [/(?:^|\.)jobdiva\.com$/, 'jobdiva', '.row:has(.jd-desc-title) .notranslate, .jd-desc-title ~ .notranslate', '.jd-job-title', 'form, .modal-content', true],
+    [/(?:^|\.)adp\.com$/, 'adp', 'cx-job-details-section .section-content, #cx-job-details-page .section-content', '.title-content .text-4xl, .title-content .font-bold, h1', 'form', true],
   ];
   const adapter = sites.find(([pattern]) => pattern.test(location.hostname)) || [null, 'generic', 'article, main', 'h1', 'form'];
   // The user's own last click or key press. Everything the extension does is
@@ -192,7 +198,8 @@
     const company = posting && posting.hiringOrganization && posting.hiringOrganization.name || (/ at (.+)$/.exec(document.title) || [])[1] || '';
     // Form fields on the page and links back to the posting: the background uses them to
     // tell an application form from a posting and to find the posting.
-    return {title:posting && posting.title || text(document.querySelector(adapter[3])) || document.title, company, description:description.slice(0,200000), source:adapter[1], found, url:location.href, fields:fieldCount(document), postingLinks:postingLinks()};
+    // A posting's reference number drawn inside its title (JobDiva: "Data Engineer #26-08585") is not part of it.
+    return {title:posting && posting.title || text(document.querySelector(adapter[3])).replace(/\s*#\s*[\w-]*\d[\w-]*$/, '') || document.title, company, description:description.slice(0,200000), source:adapter[1], found, url:location.href, fields:fieldCount(document), postingLinks:postingLinks()};
   }
   // Text fields nobody can see or reach are bot traps, even when they have a
   // layout box. Choice and file inputs are often visually hidden on purpose.
@@ -263,11 +270,19 @@
     const block = el.closest('[data-automation-id^="formField-"], .ashby-application-form-field-entry, .application-question, .form-group, fieldset, [role="group"], [role="radiogroup"]');
     const blockLabel = block && text(block.querySelector('legend, .ashby-application-form-question-title, .application-label, .question-title, label'));
     const labelled = [...(el.labels || [])].map(ownText).join(' ');
+    // A block holding other questions too (Pinpoint's "1. Personal Details" fieldset, Recruitee's
+    // "My information") is a section: its legend is the section's title, not this question.
+    const crowded = !!block && block.matches('fieldset,[role="group"]') && [...block.querySelectorAll(questionControls)].some(other => other !== el && !el.contains(other) && !other.contains(el) && !['radio','checkbox','hidden'].includes(other.type) && visible(other) && !(el.name && other.name === el.name) && !(other.matches('input') && validationOnly(other)));
     // A dropdown button's own name repeats its current choice (Workday: "Country United States
     // of America Required"), so the question is its <label>: the same text before and after a choice.
     const shadow = el.matches('button[aria-haspopup],[role="button"][aria-haspopup]') && shadowSelectOf(el);
-    const menu = el.matches('button[aria-haspopup],[role="button"][aria-haspopup]') && (labelled || shadow && [...(shadow.labels || [])].map(ownText).join(' ') || blockLabel);
-    const direct = menu || ariaName(el) || labelled;
+    const menu = el.matches('button[aria-haspopup],[role="button"][aria-haspopup]') && (labelled || shadow && [...(shadow.labels || [])].map(ownText).join(' ') || (crowded ? '' : blockLabel));
+    // A name that ends with the control's current choice ("Select country calling code: United
+    // Kingdom") is named without it, so the question reads the same after a choice.
+    const shown = el.matches('button,[role="button"],[role="combobox"]') ? text(el) : '';
+    let aria = ariaName(el);
+    if (shown && aria.length > shown.length && aria.endsWith(shown)) aria = aria.slice(0, -shown.length).replace(/[\s:,–—-]+$/, '') || aria;
+    const direct = menu || aria || labelled;
     // A date split into parts (Workday: Month / Day / Year) names only the part; the question is on its block.
     if(direct && blockLabel && el.getAttribute('role')==='spinbutton' && !normalized(direct).includes(normalized(cleanLabel(blockLabel)))) {
       const head=cleanLabel(blockLabel),starred=labelStarred,result=cleanLabel(`${head} - ${direct}`);
@@ -275,7 +290,27 @@
     }
     const zoho = !direct && zohoLabel(el);
     if(zoho){const starred=zoho.required,result=cleanLabel(zoho.name);labelStarred=starred || labelStarred;return result;}
-    return cleanLabel(direct || blockLabel || precedingText(el) || el.placeholder || el.name || el.id || 'Unlabelled field');
+    // In a section, the question is the <label> just above the control.
+    let own = !direct && (!block || crowded) ? looseLabel(el) : '';
+    // Still nothing, in a section: the text just above the control. A phone number's country
+    // picker sits under the phone's own label (Recruitee): it is named as that number's code.
+    if (!own && crowded) {
+      const near = precedingText(el);
+      if (near && near.length <= 120) own = /country|dial|calling ?code|flag/i.test(`${el.id} ${el.getAttribute('name') || ''} ${el.className || ''}`) && /phone|mobile/i.test(near) ? `${near.replace(/\s*[*]\s*$/, '')} - country code` : near;
+    }
+    return cleanLabel(direct || own || blockLabel || precedingText(el) || el.placeholder || el.name || el.id || 'Unlabelled field');
+  }
+  // A <label> not tied to its control (no "for"), just above it: the control's question.
+  function looseLabel(el) {
+    for(let node=el,depth=0;node && depth<6 && !node.matches('form,body,fieldset');node=node.parentElement,depth++) {
+      for(let prev=node.previousElementSibling;prev;prev=prev.previousElementSibling) {
+        if(prev.matches('label') && !prev.htmlFor && !prev.querySelector(questionControls)){const value=ownText(prev);if(value)return value.length<=500?value:'';}
+        // The same question drawn twice (Pinpoint: a styled dropdown, then a plain one sharing its id).
+        if(el.id && prev.querySelector(`[id="${CSS.escape(el.id)}"]`))continue;
+        if(prev.matches(questionControls) || prev.querySelector(questionControls))return '';
+      }
+    }
+    return '';
   }
   // ---------- Workday's work experience and education ----------
   // Workday's My Experience step repeats one block per job (Job Title, Company, Location, I
@@ -362,6 +397,33 @@
   // in its calendar: typed parts alone leave the field incomplete. Once every part has a value, the
   // calendar is opened, moved to that year (or month), and its month (or day) card clicked.
   const MONTH_ABBR = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+  // ---------- Date boxes ----------
+  // A whole date in one box, in the order its placeholder shows ("MM/DD/YYYY", "yyyy-mm-dd"),
+  // or the browser's own date box. Workday's Month / Day / Year parts are not.
+  function dateBoxFormat(el) {
+    if (el.type === 'date') return 'YYYY-MM-DD';
+    if (el.getAttribute('role') === 'spinbutton') return null;
+    const shape = String(el.getAttribute('placeholder') || '').trim().toUpperCase();
+    return /^(?:MM([\/.-])DD\1YYYY|DD([\/.-])MM\2YYYY|YYYY([\/.-])MM\3DD)$/.test(shape) ? shape : null;
+  }
+  const startOfDay = date => new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const formatDate = (date, shape) => shape.replace('YYYY', String(date.getFullYear())).replace('MM', String(date.getMonth() + 1).padStart(2, '0')).replace('DD', String(date.getDate()).padStart(2, '0'));
+  // The answer as a date: written in any common way, or as "Immediately" (today) or "2 weeks"
+  // (that long from today). Nothing it cannot read as a date.
+  function dateAnswer(answer, shape) {
+    const value = answer.trim(), today = startOfDay(new Date());
+    let date = null, found;
+    const counts = {one:1,two:2,three:3,four:4,five:5,six:6};
+    if (/^(?:immediately|asap|as soon as possible|now|today|right away|any ?time|upon offer)\b/i.test(value)) date = today;
+    else if ((found = value.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) date = new Date(+found[1], +found[2] - 1, +found[3]);
+    else if ((found = value.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/))) {
+      // Month first, as US forms write it, unless the first number cannot be a month.
+      const [first, second] = [+found[1], +found[2]], dayFirst = first > 12 || /^DD/.test(shape) && second <= 12;
+      date = new Date(+found[3], (dayFirst ? second : first) - 1, dayFirst ? first : second);
+    } else if ((found = value.match(/^(\d+|one|two|three|four|five|six)\s*weeks?\b/i))) date = new Date(today.getTime() + (counts[found[1].toLowerCase()] || +found[1]) * 7 * 86400000);
+    else if (/\b\d{4}\b/.test(value) && /[a-z]{3}/i.test(value) && !Number.isNaN(Date.parse(value))) date = startOfDay(new Date(Date.parse(value)));
+    return date && !Number.isNaN(date.getTime()) ? {date, text: formatDate(date, shape)} : null;
+  }
   const dateHint = box => `${box.getAttribute('data-automation-id') || ''} ${box.getAttribute('aria-label') || ''} ${box.id || ''}`;
   async function commitWorkdayDate(el) {
     if (!onWorkday()) return;
@@ -656,6 +718,7 @@
     const plain=same.filter(label=>!degreeKind(label));
     return plain.length===1?plain[0]:null;
   }
+  const CAPTCHA_FRAME=/(?:^|\.)(?:recaptcha\.net|hcaptcha\.com|arkoselabs\.com|funcaptcha\.com|challenges\.cloudflare\.com)\b|google\.com\/recaptcha|gstatic\.com\/recaptcha/i;
   // Long lists are asked as plain text, then narrowed down on the page.
   const LONG_LIST=25;
   // A dropdown with this many choices or fewer, all shown at once, is a fixed list (discoverOptions).
@@ -663,6 +726,22 @@
   function closestOption(labels,answer,field) {
     const key=choiceKey(answer,field),words=key.split(' ').filter(Boolean);
     const named=labels.map(label=>({label,text:normalized(label)}));
+    const dialed=dialCodeOptions(labels,answer,String);
+    if(dialed.length===1)return {match:dialed[0]};
+    // "No, I have no conflicts of interest." against a plain Yes / No.
+    const lead=String(answer || '').trim().match(/^(yes|no)\s*[,.;:!–—-]/i)?.[1].toLowerCase();
+    if(lead){const plain=labels.filter(label=>normalized(label)===lead);if(plain.length===1)return {match:plain[0]};}
+    // Not a veteran: the "not a protected veteran" choice, never "a veteran, but not protected".
+    if(/veteran/i.test(field?.label || '') && /^(?:i am )?not (?:a )?(?:protected )?veteran$|^no$|^none$/i.test(normalized(answer))) {
+      const not=labels.filter(label=>/\bnot\b/i.test(label) && /veteran/i.test(label) && !/\b(?:am|is) a veteran\b|\bbut\b|identify as (?:one|a)/i.test(label));
+      if(not.length===1)return {match:not[0]};
+    }
+    // An amount against bands ("$140,000" is "$130,000 - $150,000").
+    const amount=moneyAmounts(answer)[0];
+    if(amount!=null && !/%/.test(String(answer)) && (/[$€£]/.test(String(answer)) || /salary|compensation|\bpay\b|wage|income|rate/i.test(field?.label || ''))) {
+      const bands=labels.filter(label=>{const band=moneyBand(label);return band && amount>=band[0] && amount<=band[1];});
+      if(bands.length===1)return {match:bands[0]};
+    }
     const tiers=[
       item=>item.text===key || choiceKey(item.label,field)===key,
       // "United States" should settle on "United States +1", not its longer neighbours.
@@ -670,6 +749,15 @@
       item=>item.text.startsWith(key+' '),
       item=>words.length>0 && words.every(word=>item.text.split(' ').includes(word)),
     ];
+    // A place answer against a list of places, or of the states or countries in it
+    // ("Kirkland, Washington, United States" is "Washington" in a list of states).
+    if(String(answer || '').includes(',') && /locat|resid|live|where|city|state|province|region|country|address/i.test(field?.label || '')) {
+      const places=labels.filter(label=>samePlace(label,answer));
+      if(places.length===1)return {match:places[0]};
+      const parts=placeParts(answer).slice(1);
+      const regions=labels.filter(label=>parts.includes(placeParts(label).join(' ')));
+      if(!places.length && regions.length===1)return {match:regions[0]};
+    }
     for(const tier of tiers) {
       const hits=named.filter(tier).map(item=>item.label);
       // The same name listed twice (Workday shows "LinkedIn" under two sources) is one answer.
@@ -681,6 +769,53 @@
     // Nothing fits outright: anything left is only a suggestion for ChatGPT to confirm.
     const overlap=item=>words.filter(word=>item.text.split(' ').includes(word)).length;
     return {candidates:named.filter(item=>overlap(item)>0).sort((a,b)=>overlap(b)-overlap(a)).slice(0,10).map(item=>item.label)};
+  }
+  // A phone country code answer ("+1") against a list naming countries with their codes
+  // ("United States +1", "Canada (+1)"): the one option with that code, else the United States
+  // among those sharing +1.
+  function dialCodeOptions(available,value,read=text) {
+    const code=String(value || '').trim().match(/^\+\s?(\d{1,4})$/)?.[1];
+    if(!code)return [];
+    const pattern=new RegExp(`\\+\\s?${code}(?!\\d)`);
+    const hits=available.filter(option=>pattern.test(read(option)));
+    // A list naming the countries only (Recruitee's calling codes): +1 is the United States.
+    if(!hits.length && code==='1') {
+      const named=available.filter(option=>['united states','united states of america','usa','us'].includes(normalized(read(option))));
+      return named.length===1?named:[];
+    }
+    if(hits.length<=1)return hits;
+    const us=hits.filter(option=>['united states','united states of america','usa','us'].includes(normalized(read(option).replace(pattern,''))));
+    return code==='1' && us.length===1?us:[];
+  }
+  // Money in a text: "$140,000", "140k", "$120K - $150K". Only sums of 1,000 or more count, so
+  // "0 - 10%" or "Option 2" are never read as money.
+  function moneyAmounts(value) {
+    return [...String(value || '').matchAll(/(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(k\b)?/gi)]
+      .map(found=>parseFloat(found[1].replace(/,/g,''))*(found[2]?1000:1)).filter(amount=>amount>=1000);
+  }
+  function moneyBand(label) {
+    if(/%/.test(label))return null;
+    const amounts=moneyAmounts(label);
+    if(amounts.length===2)return amounts[0]<=amounts[1]?amounts:[amounts[1],amounts[0]];
+    if(amounts.length!==1)return null;
+    if(/\+|or more|and above|above|over|greater|at least|minimum/i.test(label))return [amounts[0],Infinity];
+    if(/less than|under|below|up to|or less|maximum/i.test(label))return [0,amounts[0]];
+    return null;
+  }
+  // A place written in parts ("Kirkland, WA, USA"), each in one wording: states and the
+  // United States named in full, so "Kirkland, Washington, United States" is the same place.
+  const placeParts=value=>String(value || '').split(',').map(part=>normalized(part)).filter(Boolean)
+    .map(part=>US_STATES[part] || (['us','usa','u s','u s a','united states of america'].includes(part)?'united states':part));
+  function samePlace(a,b) {
+    const x=placeParts(a),y=placeParts(b);
+    if(x.length<2 || y.length<2 || x[0]!==y[0])return false;
+    for(let i=1;i<Math.min(x.length,y.length);i++)if(x[i]!==y[i])return false;
+    return true;
+  }
+  // "Job Sites > LinkedIn", "Social Media: LinkedIn", "Internet - LinkedIn": a group and its choice.
+  function workdayPath(value) {
+    const parts=String(value || '').split(/\s+>\s+|\s*›\s*|:\s+|\s+[-–—]\s+/).map(part=>part.trim()).filter(Boolean);
+    return parts.length===2?{parent:parts[0],child:parts[1]}:null;
   }
   // A dropdown is server-backed if opening it or typing in it makes a request.
   const notOptionData=/google-analytics|googletagmanager|segment\.(?:io|com)|sentry|datadog|hotjar|doubleclick|amplitude|mixpanel|newrelic|nr-data/i;
@@ -737,6 +872,9 @@
   }
   function scan() {
     scanned = new Map();scanUrl = location.href;scanId = crypto.randomUUID();
+    // A CAPTCHA's own frame ("I'm not a robot", hCaptcha's language menu) holds no application
+    // questions: the CAPTCHA is left for you.
+    if (CAPTCHA_FRAME.test(location.hostname + location.pathname)) return {scanId,url:scanUrl,adapter:adapter[1],site:location.hostname.replace(/^www\./,''),fields:[],missed:[]};
     // Workday's Job Title boxes, read once: each job entry is found from them (experienceSlot).
     const historyAnchors = onWorkday() ? {work: anchorBoxes('work'), education: anchorBoxes('education')} : null;
     const countable = el => !el.disabled && !['hidden','button','submit','reset','image'].includes(el.type) && (el.type === 'file' || visible(el)) && !el.closest(popupSelector);
@@ -758,6 +896,9 @@
     function add(el, type, members, options) {
       const id = crypto.randomUUID();
       const field = {id, scanId, type, name:el.name || '', label:label(el), required:labelStarred || !!el.required || el.getAttribute('aria-required') === 'true', options:options || [], value:type === 'password' ? '' : fieldText(el) || ''};
+      // A phone number's own country-code picker (Greenhouse's "Country" beside Phone): the number
+      // then goes in without its +1.
+      if (type !== 'tel' && !el.matches('input[type="tel"]') && el.closest('[class*="phone-input__country" i],[class*="phoneinput" i]:not(input),.iti__country-container,[class*="phone-country" i],[class*="phonecountry" i],[class*="country-code" i],[class*="countrycode" i]')) field.phoneCode = true;
       const input=el.matches('input,textarea')?el:comboInput(el);
       if(input)field.inputHints=Object.fromEntries(Object.entries({placeholder:input.getAttribute('placeholder'),autocomplete:input.getAttribute('autocomplete'),inputMode:input.getAttribute('inputmode'),pattern:input.getAttribute('pattern'),maxLength:input.maxLength>0?input.maxLength:null}).filter(([,value])=>value!=null && value!==''));
       if ((type === 'radio' || type === 'checkbox') && members.length > 1) {field.label = groupLabel(members) || el.name || field.label;if(labelStarred)field.required=true;}
@@ -1218,6 +1359,39 @@
     }
     return {scanId:currentScan,url:scanUrl,fields:entries.map(entry=>entry.field)};
   }
+  // Lever's Current location is a search box: the place counts only once picked from the
+  // site's own results (it keeps that choice in a hidden field). The result naming the same
+  // place is picked ("Kirkland, WA, USA" is "Kirkland, Washington, United States").
+  async function fillPlaceSearch(el,answer,ensure) {
+    const area=el.closest('.application-field') || el.parentElement;
+    const chosen=area.querySelector('input[type="hidden"]');
+    const results=()=>[...area.querySelectorAll('.dropdown-results > *')].filter(visible);
+    const loading=()=>[...area.querySelectorAll('.dropdown-loading-results')].some(visible);
+    const city=answer.split(',')[0].trim();
+    let seen=[];
+    for(const query of [...new Set([answer,answer.split(',').slice(0,2).join(',').trim(),city])]) {
+      ensure();focusControl(el);setValue(el,query);
+      await pause(400);
+      // Results come from the site: wait until they stop loading and stop changing.
+      let last='',since=Date.now();
+      const until=Date.now()+5000;
+      while(Date.now()<until) {
+        ensure();const now=results().map(text).join('|');
+        if(now!==last){last=now;since=Date.now();}
+        if(!loading() && now && Date.now()-since>=400)break;
+        await pause(80);
+      }
+      const shown=results();seen=shown.map(text);
+      const hit=shown.filter(node=>samePlace(text(node),answer) || normalized(text(node))===normalized(answer));
+      if(hit.length!==1)continue;
+      const node=hit[0],place=text(node);
+      pressChoice(node);node.click();
+      const taken=()=>{ensure();return (!chosen || !!chosen.value) && (normalized(el.value)===normalized(place) || samePlace(el.value,place));};
+      if(await waitFor(taken,1500))return;
+    }
+    setValue(el,'');blurControl(el);
+    throw choiceError(seen.length?'Several results could match. Choose it manually.':'The site found no results for this answer. Choose it manually.',seen,city);
+  }
   async function fillCombo(entry,answer,ensure,item={}) {
     const {el,field}=entry,input=comboInput(el);
     const multiple=field.answerFormat==='multiple',answers=[...new Set([].concat(answer))];
@@ -1257,6 +1431,16 @@
       const available=options().filter(visible);
       let matches=available.filter(option=>normalized(text(option))===normalized(value));
       if(!matches.length)matches=available.filter(option=>choiceKey(text(option),field)===choiceKey(value,field));
+      if(!matches.length)matches=dialCodeOptions(available,value);
+      // An answer naming a group and its choice ("Job Sites: LinkedIn") against a flat list:
+      // the choice when the list has it, else the group.
+      if(!matches.length && workdayPath(value)) {
+        const {parent,child}=workdayPath(value);
+        for(const part of [child,parent]) {
+          const named=available.filter(option=>normalized(text(option))===normalized(part));
+          if(named.length===1){matches=named;break;}
+        }
+      }
       if(!matches.length && degreeLevels) {
         const degree=degreeChoice(available.map(text),value);
         if(degree)matches=available.filter(option=>text(option)===degree).slice(0,1);
@@ -1284,12 +1468,42 @@
       }
       return null;
     }
+    // Inside an opened Workday group: the choice that fits one of the wanted answers is taken.
+    // None fits: every choice of the group, named with it ("Job Sites > LinkedIn"), goes back
+    // to ChatGPT to choose from.
+    async function pickInGroup(group,wants,query) {
+      const children=new Set(options().filter(visible).map(text).filter(Boolean));
+      for(const list of comboLists(el).filter(visible)) {
+        const scroller=optionScroller(list);if(!scroller)continue;
+        for(let step=0;step<60;step++) {
+          const next=Math.min(scroller.scrollTop+Math.max(1,Math.floor(scroller.clientHeight*0.8)),scroller.scrollHeight-scroller.clientHeight);
+          if(next<=scroller.scrollTop)break;
+          scroller.scrollTop=next;scroller.dispatchEvent(new Event('scroll',{bubbles:true}));await pause(80);check();
+          options().filter(visible).forEach(option=>children.add(text(option)));
+        }
+      }
+      const labels=[...children].filter(Boolean);
+      const fit=wants.map(want=>closestOption(labels,want,field).match).find(Boolean);
+      const option=fit && (options().filter(visible).find(node=>text(node)===fit) || await seek(fit));
+      if(!option) {
+        setValue(input,'');dismissCombo(el);
+        throw choiceError('Several results could match. Choose it manually.',labels.map(label=>`${group} > ${label}`),query);
+      }
+      const target=option.querySelector('[data-automation-id="promptOption"]') || option;
+      const chosen=()=>{check();return workdayChosen(el).length>0 || option.isConnected && selected(option);};
+      click(target);
+      if(await waitFor(chosen))return;
+      if(target.isConnected){pressChoice(target);if(await waitFor(chosen))return;}
+      throw new Error('The site did not confirm the search result. Check manually.');
+    }
     const selected=option=>option.getAttribute('aria-selected')==='true' || option.getAttribute('aria-checked')==='true';
     const display=()=>{
       if(input?.value)return input.value;
       if(singleValue(el))return singleValue(el);
       if(input)return '';
       if(el.getAttribute('data-value'))return el.getAttribute('data-value');
+      // Read as shown: a detached copy also reads text the page hides (a flag's own name).
+      if(!el.querySelector(popupSelector+','+optionSelector))return text(el);
       const copy=el.cloneNode(true);copy.querySelectorAll(popupSelector+','+optionSelector).forEach(node=>node.remove());return text(copy);
     };
     try {
@@ -1298,7 +1512,7 @@
       // +1") could only fail.
       if(!multiple) {
         const shown=normalized(display());
-        if(shown && (shown===normalized(answers[0]) || choiceKey(display(),field)===choiceKey(answers[0],field))){dismissCombo(el);return;}
+        if(shown && (shown===normalized(answers[0]) || choiceKey(display(),field)===choiceKey(answers[0],field) || dialCodeOptions([display()],answers[0],String).length)){dismissCombo(el);return;}
       }
       if(field.fillMode==='text') {
         if(!input || input.disabled || input.readOnly)throw new Error('This grid control has no editable text input. Complete it manually.');
@@ -1307,18 +1521,36 @@
         setValue(input,key!==normalized(value)?key:value);
         // Typing may produce a filtered suggestion. Commit only a unique match;
         // never open the complete grid, enumerate it, or scroll through choices.
-        const suggestion=await waitFor(()=>{
-          check();const matches=options().filter(visible).filter(option=>choiceKey(text(option),field)===key);
-          return matches.length===1?matches[0]:null;
-        },1200);
+        // The site's rows can word it their own way ("98034 Kirkland", "$130,000 - $150,000"):
+        // the one closest row counts, as in any other list.
+        let picked=null;
+        const closest=()=>{
+          check();const shown=options().filter(visible);
+          const matches=shown.filter(option=>choiceKey(text(option),field)===key);
+          if(matches.length===1)return matches[0];
+          if(matches.length>1)return null;
+          const found=closestOption(shown.map(text),value,field).match;
+          return found?shown.find(option=>text(option)===found):null;
+        };
+        let suggestion=await waitFor(closest,2500);
+        // Typing filtered every row out ("$140,000" against ranges): the list as it opens, read
+        // as far as it shows (a short list such as Veteran Status or salary bands).
+        if(!suggestion && !options().some(visible)) {
+          setValue(input,'');await pause(200);
+          const toggle=el.querySelector('button[aria-controls],button[aria-label*="drop-down" i]');
+          if(toggle)click(toggle);else arrowDown(input);
+          suggestion=await waitFor(closest,2000);
+        }
+        const accepted=()=>choiceKey(input.value,field)===key || !!picked && normalized(input.value)===normalized(picked);
         if(suggestion) {
+          picked=text(suggestion);
           click(suggestion);
           // The same three ways: a grid cell that decides on the press is not clicked into place.
-          const landed=()=>{check();return choiceKey(input.value,field)===key;};
+          const landed=()=>{check();return accepted();};
           if(!await waitFor(landed,600) && suggestion.isConnected){pressChoice(suggestion);await waitFor(landed,600);}
         }
         dismissCombo(el);await pause(160);check();
-        if(choiceKey(input.value,field)!==key || input.getAttribute('aria-invalid')==='true')throw new Error('The site rejected the typed value. Review this field manually.');
+        if(!accepted() || input.getAttribute('aria-invalid')==='true')throw new Error('The site rejected the typed value. Review this field manually.');
         return;
       }
       // A dropdown with no search box is chosen from its list, whatever mode it was saved with:
@@ -1358,18 +1590,27 @@
         // M.B.A.) may be hiding the right one, so keep searching; several
         // options that all fit are a real choice and go to ChatGPT as they are.
         let suggestion=null,candidates=[],query='',close=false;
-        const queries=[...new Set([...(item.searchText?[item.searchText]:[]),...narrowingQueries(typed)])];
+        // Workday lists sources in groups ("Job Sites" holds LinkedIn, Indeed, ...). Its first list,
+        // before anything is typed, names the groups: offered when the search finds nothing.
+        const prompt=field.controlKind==='workday-prompt';
+        const topLevel=prompt?options().filter(visible).map(text).filter(Boolean):[];
+        // An answer naming a group and its choice ("Job Sites > LinkedIn", "Social Media: LinkedIn").
+        const path=prompt?workdayPath(wanted):null;
+        const searches=[...(item.searchText?[{value:item.searchText,target:typed}]:[]),{value:typed,target:typed},
+          ...(path?[{value:path.parent,target:path.parent},{value:path.child,target:path.child}]:[]),
+          ...narrowingQueries(typed).map(value=>({value,target:typed}))];
+        const queries=searches.filter((search,index)=>searches.findIndex(other=>other.value===search.value)===index);
         const enter=()=>{for(const type of ['keydown','keypress','keyup'])input.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true,composed:true}));};
         // Workday picks the answer itself when the search finds exactly one result: the choice
         // appears as a selected item and no list opens. That is the answer taken, not "no results".
         const takenByWorkday=()=>field.controlKind==='workday-prompt' && workdayChosen(el).some(chosen=>normalized(chosen)===normalized(typed) || normalized(chosen)===normalized(wanted) || closestOption([chosen],typed,field).match);
-        for(const value of queries) {
+        for(const {value,target:aim} of queries) {
           setValue(input,value);
           if(field.controlKind==='workday-prompt')enter();
           const shown=await results();
           if(takenByWorkday())return;
           if(!shown.length)continue;
-          const found=closestOption(shown,typed,field);
+          const found=closestOption(shown,aim,field);
           if(found.match){query=value;suggestion=options().filter(visible).find(option=>text(option)===found.match);break;}
           if(!query)query=value;
           candidates=[...new Set([...candidates,...(found.candidates.length?found.candidates:shown)])];
@@ -1381,19 +1622,30 @@
           const listed=entry.fullOptions?.length?closestOption(entry.fullOptions,typed,field):null;
           if(listed?.match)candidates=[...new Set([listed.match,...candidates])];
           else if(listed && !close)candidates=[...new Set([...candidates,...listed.candidates])];
+          // Nothing found at all ("LinkedIn" sits inside a group the search does not open): the
+          // groups themselves are the choice, and the answer goes along to pick inside one.
+          if(!candidates.length && topLevel.length){candidates=topLevel;query=query || wanted;}
           throw choiceError(candidates.length?'Several results could match. Choose it manually.':'The site found no results for this answer. Choose it manually.',candidates,query);
         }
         const target=suggestion.querySelector('[data-automation-id="promptOption"]') || suggestion;
         // Typed text alone proves nothing: the site must also accept the result.
+        // Workday shows a choice as a selected item; the text still typed in its box is not one.
         const took=()=>{
           check();
+          if(prompt)return workdayChosen(el).length>0 || suggestion.isConnected && selected(suggestion);
           return suggestion.isConnected && selected(suggestion) || !!normalized(display()) && (!suggestion.isConnected || !visible(suggestion) || el.getAttribute('aria-expanded')==='false');
         };
         // The result is taken the way this control listens for it, as a choice from an open list
         // is: a click first, then the press itself for the menus that decide on it and cancel the
         // click after (which is how a searched country stayed unchosen), then the keyboard.
+        const parentLabel=text(suggestion),before=options().filter(visible).map(text).join('|');
         click(target);
         let committed=await waitFor(took);
+        // A Workday group opens its own list in place of the results instead of being chosen.
+        if(!committed && prompt) {
+          const opened=await waitFor(()=>{check();const now=options().filter(visible).map(text);return now.length && now.join('|')!==before && !workdayChosen(el).length?now:null;},1200);
+          if(opened)return await pickInGroup(parentLabel,[...(path && normalized(path.parent)===normalized(parentLabel)?[path.child]:[]),wanted,item.searchText,workdayPath(item.searchText)?.child].filter(Boolean),query);
+        }
         if(!committed && target.isConnected){check();pressChoice(target);committed=await waitFor(took);}
         if(!committed && suggestion.isConnected){await keyChoice(input,suggestion,check);committed=await waitFor(took);}
         if(!committed)throw new Error('The site did not confirm the search result. Check manually.');
@@ -1470,6 +1722,12 @@
       dismissCombo(el);await pause(160);check();
       if(!multiple && input && !normalized(display()))throw new Error('The site cleared the selected value. Check manually.');
     }catch(error){
+      // For the issue log: what the site offered at the moment it failed, and what the control
+      // showed, read before the list is closed.
+      try{
+        const offered=[...new Set([...options(),...listOptions(pageLists().filter(visible))].map(text).filter(Boolean))];
+        error.shown=offered.slice(0,60);error.shownCount=offered.length;error.display=String(display() || '').slice(0,200);
+      }catch(_){}
       try{dismissCombo(el);}catch(_){}
       throw error;
     }finally{document.removeEventListener('submit',preventSubmit,true);}
@@ -1537,7 +1795,23 @@
     entry.el = again;
     if (entry.members?.length === 1) entry.members = [again];
   }
+  // A question the page drew again, or read again since the answers were asked for (Workday
+  // redraws a step's boxes; Greenhouse its education block), is the same question: it is found
+  // in the current reading by its label (and job or school entry), the page read once more if
+  // need be. Only one match counts.
+  let rescannedFor=null;
+  function relocate(item) {
+    const current=scanned.get(item.id);
+    if(current){reattach(current);if(item.scanId===scanId && current.el.isConnected)return;}
+    if(!item.label)return;
+    const find=()=>[...scanned].filter(([,other])=>other.el.isConnected && !other.field.manualOnly && other.field.type===item.type
+      && sameQuestion(other.label,item.label) && JSON.stringify(other.field.experience || null)===JSON.stringify(item.experience || null));
+    let same=find();
+    if(!same.length && rescannedFor!==item.scanId){rescannedFor=item.scanId;try{scan();}catch(_){}same=find();}
+    if(same.length===1){item.id=same[0][0];item.scanId=scanId;}
+  }
   async function fillOne(item) {
+      relocate(item);
       const entry = scanned.get(item.id);
       if (entry) reattach(entry);
       if (!entry || item.scanId !== scanId || !entry.el.isConnected || entry.field.manualOnly) throw new Error('Field changed or requires manual input. Rescan.');
@@ -1591,16 +1865,26 @@
           }
           blurControl(el);
           if(normalized(text(el))!==normalized(item.answer))throw new Error('Site reformatted or rejected the value. Check manually.');
+        } else if (el.matches('input.location-input,input[data-qa="location-input"]')) {
+          await fillPlaceSearch(el,String(item.answer),()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');});
         } else {
           // A numeric month box (Workday's MM spinbutton) takes "12", not "December".
           const monthName=el.getAttribute('role')==='spinbutton' && el.getAttribute('aria-valuemax')==='12'?MONTH_ABBR.indexOf(String(item.answer).trim().slice(0,3).toLowerCase()):-1;
-          const typed=monthName>=0 && /^[a-z]/i.test(String(item.answer).trim())?String(monthName+1):String(item.answer);
+          // A date box takes the date in the way it shows it (its mm/dd/yyyy placeholder).
+          const dated=dateBoxFormat(el)?dateAnswer(String(item.answer),dateBoxFormat(el)):null;
+          let typed=monthName>=0 && /^[a-z]/i.test(String(item.answer).trim())?String(monthName+1):dated?dated.text:String(item.answer);
           focusControl(el);setValue(el,typed);blurControl(el);
           if(el.getAttribute('role')==='spinbutton')await commitWorkdayDate(el);
           // Input masks restyle values such as phone numbers; losing the content is the failure.
           const compact=value=>String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g,'');
-          const wanted=compact(typed);
+          let wanted=compact(typed);
           const holds=value=>{const kept=compact(value);return !wanted || !!kept && (kept.includes(wanted) || wanted.includes(kept));};
+          // A start date of today, where the site wants one still to come: the next day is.
+          if(dated && !holds(el.value) && dated.date<=startOfDay(new Date()) && /avail|start|join/i.test(field.label)) {
+            await pause(150);
+            typed=formatDate(new Date(startOfDay(new Date()).getTime()+86400000),dateBoxFormat(el));wanted=compact(typed);
+            focusControl(el);setValue(el,typed);blurControl(el);await pause(150);
+          }
           if(!holds(el.value))throw new Error('Site reformatted or rejected the value. Check manually.');
           // A React field can show the text while its state never changed (it ignored
           // the synthetic events). Compare React's own value once it has re-rendered;
@@ -1617,8 +1901,14 @@
   }
   async function fill(items) {
     if (!samePage()) throw new Error('The application page changed. Scan and review again.');
-    const errors=new Map();
-    const attempt=async item=>{try{await fillOne(item);errors.delete(item);}catch(error){errors.set(item,error);}};
+    const errors=new Map(),tries=new Map(),lastShown=new Map();
+    // Each try's outcome is kept for the issue log: a first try that worked and a second that
+    // failed reads very differently from two failures.
+    const attempt=async item=>{
+      const log=tries.get(item) || [];tries.set(item,log);
+      try{await fillOne(item);errors.delete(item);log.push('filled');}
+      catch(error){errors.set(item,error);log.push(String(error.message || error).slice(0,200));if(error.shown)lastShown.set(item,error);}
+    };
     for(const item of items)await attempt(item);
     // A moment for the form to react (a site may clear or reformat what went in) before checking.
     await pause(300);
@@ -1634,9 +1924,15 @@
     }
     return items.map(item=>{
       const failed=errors.get(item);
-      if(failed)return {id:item.id,error:failed.message,...(failed.candidates?.length?{candidates:failed.candidates,query:failed.query}:{})};
+      const log=tries.get(item) || [];
+      const trace=log.length>1?{attempts:log}:{};
+      if(failed) {
+        const seen=failed.shown?failed:lastShown.get(item);
+        return {id:item.id,error:failed.message,...(failed.candidates?.length?{candidates:failed.candidates,query:failed.query}:{}),
+          ...(seen?{shown:seen.shown,shownCount:seen.shownCount,display:seen.display}:{}),...trace};
+      }
       const shown=item.file?null:currentValue(scanned.get(item.id));
-      return {id:item.id,filled:true,...(shown!=null?{value:shown}:{})};
+      return {id:item.id,filled:true,...(shown!=null?{value:shown}:{}),...trace};
     });
   }
   // An upload the site hides behind a button ("Import resume from": your device, Dropbox,
@@ -1724,7 +2020,7 @@
   // preferred: it leaves no account behind. Otherwise an account is made, and only a site that
   // already has one is signed in to. Nothing here is ever logged or sent anywhere: the page is
   // told what to do, and the answer says only what was done.
-  const GUEST = /\b(?:continue|apply|proceed|carry on)\b[^.]{0,20}\bas (?:a )?guest\b|\bguest (?:apply|application|checkout)\b|\bapply without (?:an )?account\b|\bwithout (?:creating|an) account\b|\bskip (?:sign|creating|account)/i;
+  const GUEST = /\b(?:continue|apply|proceed|carry on)\b[^.]{0,20}\bas (?:a )?guest\b|\bguest (?:apply|application|checkout)\b|\bapply without (?:an )?account\b|\bwithout (?:creating|an) account\b|\bskip (?:sign|creating|account)|\bquick apply\b[^.]{0,6}\bno account\b|\bapply (?:without|with no) (?:an )?account\b/i;
   const SIGN_UP = /\b(?:create|make|set up)\s+(?:a\s+|an\s+|your\s+)?account\b|\bsign\s?up\b|\bregister\b|\bjoin now\b|\bnew (?:user|account)\b/i;
   const SIGN_IN = /\bsign\s?in\b|\blog\s?in\b|\blogin\b|\bcontinue with (?:your )?(?:email|account)\b/i;
   const boxFor = (root, kinds) => [...root.querySelectorAll('input:not([type="hidden"])')].find(input => {
@@ -1741,6 +2037,22 @@
   const consentBoxes = scope => [...scope.querySelectorAll('input[type="checkbox"]')].filter(box =>
     (visible(box) || [...(box.labels || [])].some(visible) || visible(box.parentElement)) && !box.disabled
     && /agree|accept|terms|privacy|consent|gdpr/i.test(`${box.name} ${box.id} ${label(box)}`));
+  // A sign-in screen that shows its boxes only once you choose email (Workday: "Sign in with
+  // Google" or "Sign in with email").
+  function revealSignIn() {
+    const own = document.querySelector('[data-automation-id="SignInWithEmailButton"]');
+    if (own && visible(own)) return own;
+    return [...document.querySelectorAll('button,[role="button"]')].find(el => visible(el) && /^(?:sign|log) ?in with (?:your )?e-?mail(?: address)?$/i.test(text(el))) || null;
+  }
+  // A choice of how to apply that offers a way without an account (JobDiva: Sign Into My
+  // Account / Create an Account + Apply / Quick Apply (No Account)), with nothing yet to fill in.
+  function guestOnly() {
+    const named = el => (text(el) || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const guest = [...document.querySelectorAll('button,[role="button"],a[href]')].find(el => visible(el) && !el.disabled && GUEST.test(named(el)));
+    if (!guest) return null;
+    const boxes = [...document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]),select,textarea')].filter(el => visible(el) && !el.closest('header,nav,footer,[role="search"]'));
+    return boxes.length <= 1 ? guest : null;
+  }
   function emailFirst() {
     const fillable = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]),select,textarea';
     for (const form of [...document.querySelectorAll('form')].filter(visible)) {
@@ -1768,6 +2080,7 @@
     const guest = controls.find(el => GUEST.test(named(el)));
     if (guest) return {kind:'guest', action:named(guest) || 'Continue as guest'};
     const password = boxFor(scope, /password/i);
+    if (!password && revealSignIn()) return {kind:'reveal', action:named(revealSignIn())};
     if (!password) return emailFirst() ? {kind:'email', action:named(emailFirst().button)} : null;
     const confirm = [...scope.querySelectorAll('input[type="password"]')].filter(visible)[1] || null;
     const email = boxFor(scope, /email|user ?name/i);
@@ -1814,6 +2127,12 @@
       if (!guest) return {done:false, message:'The guest option went away.'};
       setTimeout(() => clickChoice(guest), 50);
       return {done:true, kind:'guest', clicked:named(guest)};
+    }
+    if (page.kind === 'reveal') {
+      const reveal = revealSignIn();
+      if (!reveal) return {done:false, message:'The sign-in choice went away.'};
+      setTimeout(() => pressButton(reveal), 50);
+      return {done:true, kind:'reveal', clicked:named(reveal)};
     }
     if (page.kind === 'email') {
       const first = emailFirst();
@@ -1931,7 +2250,8 @@
       if(others.length<=3)return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
     }
     // A sign-in that asks for the email first and the password on the next page (iCIMS).
-    if(emailFirst())return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
+    if(guestOnly())return {kind:'login',message:'This site asks how to apply. Auto-fill takes the way without an account.'};
+    if(emailFirst() || revealSignIn())return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
     if(codeBoxes().length)return {kind:'verification-code',message:'Enter the code the site sent you. Auto-fill will continue by itself.'};
     return null;
   }
@@ -2316,7 +2636,7 @@
     }
     return node;
   }
-  function snapshot(fieldIds = []) {
+  function snapshot(fieldIds = [], {whole = false} = {}) {
     const fields = {};
     for (const id of [].concat(fieldIds).slice(0, 12)) {
       const entry = scanned.get(id);
@@ -2324,7 +2644,8 @@
     }
     // Lists a dropdown opens outside its own block (Workday, iCIMS) are kept too, while open.
     const lists = [...document.querySelectorAll('[role="listbox"],[role="menu"],.dropdown-container:not(.dropdown-invisible)')].filter(visible).slice(0, 4).map(list => safeMarkup(list, SNAPSHOT_FIELD));
-    const area = document.querySelector(adapter[4]) || document.querySelector('form,main,[role="main"]') || document.body;
+    // The whole page where the job description could not be read: the description is not in the form.
+    const area = whole ? document.body : document.querySelector(adapter[4]) || document.querySelector('form,main,[role="main"]') || document.body;
     let page = safeMarkup(area, SNAPSHOT_PAGE);
     if (page.length < 2000 && area !== document.body) page = safeMarkup(document.body, SNAPSHOT_PAGE);
     return {url:location.origin + location.pathname, title:document.title.slice(0, 200), at:new Date().toISOString(), fields, lists, page, version};
