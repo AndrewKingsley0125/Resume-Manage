@@ -1,5 +1,5 @@
 (() => {
-  const version=79;
+  const version=80;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -469,6 +469,13 @@
   // not listbox options. Restrict grid support to its selection-menu markup.
   // Menus opened from a plain button (Gem's "Please select") list menu items instead.
   const popupSelector='[role="listbox"],[role="menu"],menu,.cx-select__list';
+  // Workday shows a chosen answer (the phone code's "United States of America (+1)") as a pill in a
+  // listbox of its own that stays on the page. It lists what was chosen, never what can be: taking it
+  // for the menu that just opened left State and Phone Device Type unanswered.
+  const choiceList=list=>!list.matches('[data-automation-id="selectedItemList"]');
+  const pageLists=()=>[...document.querySelectorAll(popupSelector)].filter(choiceList);
+  // Of the lists that appeared on opening, the one holding choices; one alone is the menu.
+  const newList=created=>{const full=created.filter(list=>listOptions([list]).length);return full.length===1?full:created.length===1?created:null;};
   // Workday's searchable prompts list their choices as multiselectlistitem rows.
   const optionSelector='[role="option"],[role="menuitem"],[role="menuitemradio"],[role="gridcell"].cx-select__list-item,[data-uxi-widget-type="multiselectlistitem"]';
   // Workday: a searchable prompt ("How did you hear about us?", school) is a text box whose
@@ -512,7 +519,7 @@
     const ids=[el,input].filter(Boolean).flatMap(node=>[node.getAttribute('aria-controls'),node.getAttribute('aria-owns')]).filter(Boolean).join(' ').split(/\s+/);
     const prompt=workdayPrompt(input) && input.getAttribute('data-uxi-multiselect-id');
     const promptLists=prompt?[...document.querySelectorAll(`[data-uxi-widget-type="multiselectlistitem"][data-uxi-multiselect-id="${CSS.escape(prompt)}"]`)].map(item=>item.parentElement).filter(Boolean):[];
-    return [...new Set([...ids.map(id=>document.getElementById(id)).filter(Boolean),...el.querySelectorAll(popupSelector),...promptLists,...(observedLists.get(el) || []).filter(list=>list.isConnected)])];
+    return [...new Set([...ids.map(id=>document.getElementById(id)).filter(Boolean),...el.querySelectorAll(popupSelector),...promptLists,...(observedLists.get(el) || []).filter(list=>list.isConnected)])].filter(choiceList);
   }
   // A listbox whose rows carry no role (Workday's "Select One" menus) lists its <li> rows.
   const listOptions=lists=>[...new Set(lists.flatMap(list=>{
@@ -1112,7 +1119,7 @@
       document.addEventListener('submit',preventSubmit,true);
       const watch=watchRequests();
       try {
-        const before=new Set([...document.querySelectorAll(popupSelector)].filter(visible));
+        const before=new Set(pageLists().filter(visible));
         let lists=comboLists(el);
         if(!lists.some(visible)) {
           if(trigger.matches('button,input[type="submit"],input[type="image"]') && ['submit','image'].includes(trigger.type) && trigger.form)throw new Error('This dropdown trigger could submit the form.');
@@ -1123,8 +1130,8 @@
           ensure();if(attemptedSubmit)throw new Error('This dropdown tried to submit the form.');
           const owned=comboLists(el).filter(visible);
           if(owned.length && owned.some(list=>listOptions([list]).length))return owned;
-          const created=[...document.querySelectorAll(popupSelector)].filter(list=>visible(list) && !before.has(list));
-          return created.length===1 && listOptions(created).length?created:null;
+          const created=pageLists().filter(list=>visible(list) && !before.has(list)),found=newList(created);
+          return found && listOptions(found).length?found:null;
         };
         // Open but empty, with nothing being fetched: a dropdown that lists choices only once
         // something is typed (a city, a school). Waiting the full time for choices that never
@@ -1132,7 +1139,7 @@
         const openedAt=Date.now();
         const emptyOpen=()=>{
           if(Date.now()-openedAt<600 || watch.seen.length)return null;
-          const shown=[...comboLists(el),...document.querySelectorAll(popupSelector)].filter(list=>visible(list) && !before.has(list));
+          const shown=[...comboLists(el),...pageLists()].filter(list=>visible(list) && !before.has(list));
           return shown.length?shown:null;
         };
         // A dropdown you can type in is filled by typing and choosing from what the site finds,
@@ -1231,15 +1238,15 @@
       check();
       const linked=[...comboLists(el),...openedLists.filter(list=>list.isConnected)];
       if(linked.some(list=>visible(list) && listOptions([list]).some(visible)))return;
-      const before=new Set([...document.querySelectorAll(popupSelector)].filter(visible));
+      const before=new Set(pageLists().filter(visible));
       const trigger=input || el.querySelector('button[aria-haspopup="listbox"],button[aria-expanded]') || el;
       el.scrollIntoView({block:'center'});focusControl(trigger);if(!comboLists(el).some(visible)){pressControl(trigger);click(trigger);}
       const openLists=()=>{
         check();
         const owned=comboLists(el).filter(visible);
-        if(owned.length)return owned;
-        const created=[...document.querySelectorAll(popupSelector)].filter(list=>visible(list) && !before.has(list));
-        return created.length===1?created:null;
+        if(owned.some(list=>listOptions([list]).length))return owned;
+        const created=pageLists().filter(list=>visible(list) && !before.has(list));
+        return newList(created) || (owned.length?owned:null);
       };
       const lists=await waitFor(openLists,400) || (arrowDown(trigger),await waitFor(openLists,800));
       if(lists){openedLists=lists;observedLists.set(el,lists);}
@@ -1286,6 +1293,13 @@
       const copy=el.cloneNode(true);copy.querySelectorAll(popupSelector+','+optionSelector).forEach(node=>node.remove());return text(copy);
     };
     try {
+      // Already showing the answer (a site's default, such as Greenhouse's phone country "+1"):
+      // left as it is. Picking it again from a list that words it differently ("United States
+      // +1") could only fail.
+      if(!multiple) {
+        const shown=normalized(display());
+        if(shown && (shown===normalized(answers[0]) || choiceKey(display(),field)===choiceKey(answers[0],field))){dismissCombo(el);return;}
+      }
       if(field.fillMode==='text') {
         if(!input || input.disabled || input.readOnly)throw new Error('This grid control has no editable text input. Complete it manually.');
         check();el.scrollIntoView({block:'center'});focusControl(input);
@@ -1307,8 +1321,10 @@
         if(choiceKey(input.value,field)!==key || input.getAttribute('aria-invalid')==='true')throw new Error('The site rejected the typed value. Review this field manually.');
         return;
       }
-      if(field.fillMode==='search') {
-        if(!input || input.disabled || input.readOnly)throw new Error('This dropdown has no search box. Choose it manually.');
+      // A dropdown with no search box is chosen from its list, whatever mode it was saved with:
+      // a saved answer's mode comes from the site, and one employer's search box is another's
+      // plain menu (Workday's How Did You Hear About Us?).
+      if(field.fillMode==='search' && input && !input.disabled && !input.readOnly) {
         check();el.scrollIntoView({block:'center'});
         // These menus only open for a control that was pressed before typing - and the list that
         // appears has to be kept hold of: a menu a site draws outside its own control, with
@@ -1576,11 +1592,14 @@
           blurControl(el);
           if(normalized(text(el))!==normalized(item.answer))throw new Error('Site reformatted or rejected the value. Check manually.');
         } else {
-          focusControl(el);setValue(el,String(item.answer));blurControl(el);
+          // A numeric month box (Workday's MM spinbutton) takes "12", not "December".
+          const monthName=el.getAttribute('role')==='spinbutton' && el.getAttribute('aria-valuemax')==='12'?MONTH_ABBR.indexOf(String(item.answer).trim().slice(0,3).toLowerCase()):-1;
+          const typed=monthName>=0 && /^[a-z]/i.test(String(item.answer).trim())?String(monthName+1):String(item.answer);
+          focusControl(el);setValue(el,typed);blurControl(el);
           if(el.getAttribute('role')==='spinbutton')await commitWorkdayDate(el);
           // Input masks restyle values such as phone numbers; losing the content is the failure.
           const compact=value=>String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g,'');
-          const wanted=compact(item.answer);
+          const wanted=compact(typed);
           const holds=value=>{const kept=compact(value);return !wanted || !!kept && (kept.includes(wanted) || wanted.includes(kept));};
           if(!holds(el.value))throw new Error('Site reformatted or rejected the value. Check manually.');
           // A React field can show the text while its state never changed (it ignored
@@ -1590,7 +1609,7 @@
             const registered=async()=>{await pause(50);const held=reactValue(el);return held===undefined || holds(held);};
             if(!await registered()) {
               const notTaken=new Error('The page shows this answer but the site did not register it. Retype it manually.');
-              if(!typeInto(el,String(item.answer)))throw notTaken;
+              if(!typeInto(el,typed))throw notTaken;
               if(!holds(el.value) || !await registered())throw notTaken;
             }
           }
@@ -1631,7 +1650,7 @@
   async function revealUpload(entry) {
     const uploads=()=>[...document.querySelectorAll('input[type="file"]')].filter(input=>!input.disabled);
     const before=new Set(uploads());
-    const openMenu=()=>[...document.querySelectorAll(popupSelector)].filter(visible).at(-1);
+    const openMenu=()=>pageLists().filter(visible).at(-1);
     const revealed=()=>{
       const menu=openMenu();
       return menu && uploads().find(input=>menu.contains(input))

@@ -367,4 +367,52 @@ function buildReport({jobs = [], issues = [], appVersion = '', generatedAt = Dat
   return lines.join('\n');
 }
 
-module.exports = {createIssueLog, buildReport, siteOf, categorize, fieldsIn, masker, jobResult, jobStops, CATEGORY_NAMES};
+// ---------- Site results ----------
+// How well each site runs, for the app's Site results table: over the last `days` days, the
+// jobs that ended there and how (automated end to end, finished by you, failed), the share
+// automated this week against the weeks before, and the reason it stops most. A site that ran
+// on its own before and has stopped doing so this week is flagged: the site most likely changed,
+// and it is the first thing to look at in the issue log.
+const DAY_MS = 86400000;
+function siteStats(jobs = [], {now = Date.now(), days = 30} = {}) {
+  const since = now - days * DAY_MS, weekStart = now - 7 * DAY_MS;
+  const sites = new Map();
+  for (const job of jobs) {
+    const at = job.completedAt || job.createdAt || 0;
+    if (at < since) continue;
+    const result = jobResult(job);
+    const site = siteOf(job.url || '');
+    if (!sites.has(site.key)) sites.set(site.key, {site:site.key, ats:site.ats, jobs:0, automated:0, byYou:0, failed:0, open:0, week:{ended:0, automated:0}, before:{ended:0, automated:0}, reasons:new Map(), last:0});
+    const entry = sites.get(site.key);
+    entry.jobs++;entry.last = Math.max(entry.last, at);
+    if (result === 'auto-submitted') entry.automated++;
+    else if (result === 'submitted-by-you') entry.byYou++;
+    else if (result === 'failed') entry.failed++;
+    else entry.open++;
+    // Only jobs that went through count towards how often a site runs on its own: a job you
+    // marked failed (expired, not for you) says nothing about the automation.
+    if (result === 'auto-submitted' || result === 'submitted-by-you') {
+      const window = at >= weekStart ? entry.week : entry.before;
+      window.ended++;if (result === 'auto-submitted') window.automated++;
+    }
+    if (result !== 'auto-submitted') for (const category of new Set(jobStops(job).map(stop => stop.category)))
+      if (!['resume-review', 'marked-failed', 'stopped-by-you', 'already-ended'].includes(category)) count(entry.reasons, category);
+  }
+  const share = window => window.ended ? Math.round(100 * window.automated / window.ended) : null;
+  return [...sites.values()].map(entry => {
+    const submitted = entry.automated + entry.byYou;
+    const top = [...entry.reasons.entries()].sort((a, b) => b[1] - a[1])[0];
+    const before = share(entry.before), week = share(entry.week);
+    return {
+      site:entry.site, ats:entry.ats, jobs:entry.jobs, automated:entry.automated, byYou:entry.byYou, failed:entry.failed, open:entry.open,
+      rate:submitted ? Math.round(100 * entry.automated / submitted) : null, week, before,
+      topReason:top ? {category:top[0], name:CATEGORY_NAMES[top[0]], count:top[1]} : null,
+      // Ran on its own at least twice before, and this week at least two went through and none
+      // (or far fewer) on their own.
+      changed:entry.before.automated >= 2 && before >= 30 && entry.week.ended >= 2 && week <= before / 3,
+      last:entry.last,
+    };
+  }).sort((a, b) => (b.changed - a.changed) || (b.jobs - a.jobs));
+}
+
+module.exports = {createIssueLog, buildReport, siteStats, siteOf, categorize, fieldsIn, masker, jobResult, jobStops, CATEGORY_NAMES};

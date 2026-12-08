@@ -6,7 +6,7 @@ const { MAX_EXTENSIONS, parseJobLinks } = require('../shared/profile-workflow');
 const Resume = require('../shared/resume');
 const { insertJd, isJdDriven } = require('./prompt');
 const { normalize: applicationDetails } = require('../shared/application-profile');
-const { buildReport } = require('./issue-log');
+const { buildReport, siteStats } = require('./issue-log');
 const PORT = 17373;
 const originPattern = /^chrome-extension:\/\/[a-p]{32}$/;
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -708,6 +708,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     const secrets = [...new Set(state.jobs.map(job => job.profileId))].flatMap(profileId => secretsOf({profileId}));
     return buildReport({jobs:state.jobs, issues:issueLog ? issueLog.read() : [], appVersion, generatedAt:now(), secrets});
   }
-  return {start, stop, closeBrowserWindows, passwordSaved, issueReport, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
+  // How well each site runs (issue-log.js siteStats), for the app's Site results window.
+  function siteResults(options = {}) {return siteStats(state.jobs, {now:now(), ...options});}
+  return {start, stop, closeBrowserWindows, passwordSaved, issueReport, siteResults, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
 }
 module.exports = { createExtensionBridge, PORT };

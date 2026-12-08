@@ -89,3 +89,32 @@ test('a page snapshot is saved as its own HTML file, masked, and linked from the
   assert.doesNotMatch(html, /derek@example\.com|Ocean Ave/);
   assert.equal(log.read()[0].snapshot, line.snapshot);
 });
+
+test('site results: how often each site runs on its own, and a site that stopped doing so is flagged', () => {
+  const {siteStats} = require('../src/main/issue-log');
+  const now = Date.parse('2026-12-08T12:00:00Z'), day = 86400000;
+  const auto = {text:'Form filled and "Submit" clicked. Confirming the submission.', level:'info'};
+  const stop = {text:'Needs you: Needs attention: Degree (school 1) (No matching dropdown option appeared.).', level:'attention'};
+  const job = (url, ago, outcome, events) => ({url, createdAt:now - ago * day, completedAt:now - ago * day, status:'completed', outcome, events});
+  const jobs = [
+    // Workday: ran on its own before, not this week.
+    job('https://a.wd1.myworkdayjobs.com/x', 20, 'submitted', [auto]),
+    job('https://a.wd1.myworkdayjobs.com/x', 15, 'submitted', [auto]),
+    job('https://a.wd1.myworkdayjobs.com/x', 12, 'submitted', [auto]),
+    job('https://a.wd1.myworkdayjobs.com/x', 2, 'submitted', [stop]),
+    job('https://a.wd1.myworkdayjobs.com/x', 1, 'submitted', [stop]),
+    // Greenhouse: steady, one marked failed by you (not counted against it).
+    job('https://boards.greenhouse.io/x', 3, 'submitted', [auto]),
+    job('https://boards.greenhouse.io/x', 2, 'failed', [{text:'Marked failed: Marked failed', level:'error'}]),
+    // Too old to count.
+    job('https://boards.greenhouse.io/x', 40, 'submitted', [auto]),
+  ];
+  const [workday, greenhouse] = siteStats(jobs, {now});
+  assert.equal(workday.site, 'Workday');
+  assert.equal(workday.changed, true);
+  assert.deepEqual([workday.jobs, workday.automated, workday.byYou, workday.rate, workday.before, workday.week], [5, 3, 2, 60, 100, 0]);
+  assert.equal(workday.topReason.name, 'Fields not filled');
+  assert.equal(greenhouse.site, 'Greenhouse');
+  assert.deepEqual([greenhouse.jobs, greenhouse.automated, greenhouse.failed, greenhouse.rate, greenhouse.changed], [2, 1, 1, 100, false]);
+  assert.equal(greenhouse.topReason, null);
+});

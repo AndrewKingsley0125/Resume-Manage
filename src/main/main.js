@@ -1734,6 +1734,7 @@ app.whenReady().then(async () => {
   // The issue report, saved as one folder: report.md (every job by site, and why it stopped),
   // issues.jsonl (the raw issue log) and snapshots/ (the safe copies of the pages where jobs
   // stopped, which report.md and issues.jsonl refer to by these same paths).
+  ipcMain.handle('issues:sites', () => extensionBridge.siteResults());
   ipcMain.handle('issues:export', async (event) => {
     const parent = BrowserWindow.fromWebContents(event.sender);
     const stamp = new Date().toISOString().slice(0, 10);

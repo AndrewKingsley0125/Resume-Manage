@@ -42,6 +42,7 @@ contextBridge.exposeInMainWorld('api', {
   // asks it to open that job (onOpenJob).
   notify: info => ipcRenderer.invoke('app:notify', info),
   exportIssues: () => ipcRenderer.invoke('issues:export'),
+  siteResults: () => ipcRenderer.invoke('issues:sites'),
   onOpenJob: callback => {
     const listener = (_event, message) => callback(message);
     ipcRenderer.on('app:open-job', listener);

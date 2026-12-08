@@ -1537,14 +1537,62 @@
   // Issue log: saves the issue report (by site: automated, stopped and why, JD not read) and
   // the raw log beside it, for diagnosing and fixing automation problems.
   const issuesBtn = document.getElementById('issues-btn');
-  if (issuesBtn) issuesBtn.addEventListener('click', async () => {
-    issuesBtn.disabled = true;
+  const sitesModal = document.getElementById('sites-modal');
+  const sitesBody = document.getElementById('sites-body');
+  const sitesStatus = document.getElementById('sites-status');
+  const percent = value => (value == null ? '-' : `${value}%`);
+  function renderSites(rows) {
+    sitesBody.textContent = '';
+    if (!rows.length) {sitesBody.append(Object.assign(document.createElement('p'), {className: 'muted p-4 text-sm', textContent: 'No jobs ended in the last 30 days.'}));return;}
+    const table = document.createElement('table');
+    table.className = 'w-full border-collapse text-[13px]';
+    const head = ['Site', 'Jobs', 'Automated', 'By you', 'Failed', 'Rate', 'This week', 'Before', 'Stops most at'];
+    const thead = table.createTHead().insertRow();
+    for (const name of head) {const th = document.createElement('th');th.className = 'sticky top-0 bg-elev px-2.5 py-2 text-left font-semibold text-muted';th.textContent = name;thead.append(th);}
+    const tbody = table.createTBody();
+    for (const row of rows) {
+      const tr = tbody.insertRow();
+      tr.className = 'border-t border-line';
+      const trend = row.week != null && row.before != null ? (row.week > row.before ? ' ▲' : row.week < row.before ? ' ▼' : '') : '';
+      const cells = [row.site, row.jobs, row.automated, row.byYou, row.failed, percent(row.rate), percent(row.week) + trend, percent(row.before), row.topReason ? `${row.topReason.name} (${row.topReason.count})` : '-'];
+      cells.forEach((value, index) => {
+        const td = tr.insertCell();
+        td.className = 'px-2.5 py-1.5 ' + (index > 0 && index < 8 ? 'tabular-nums' : '');
+        td.textContent = String(value);
+        if (index === 0 && row.changed) {
+          const flag = document.createElement('span');
+          flag.className = 'ml-2 rounded-full bg-lz-danger-bg px-2 py-0.5 text-[11px] font-semibold text-lz-danger';
+          flag.textContent = 'Site changed?';
+          flag.title = `Ran on its own ${row.before}% of the time before, ${row.week}% this week. The site most likely changed: see the issue report.`;
+          td.append(flag);
+        }
+      });
+    }
+    sitesBody.append(table);
+  }
+  async function openSites() {
+    if (!sitesModal) return;
+    sitesModal.classList.remove('hidden');
+    sitesStatus.textContent = 'Loading…';
+    try {
+      const rows = await window.api.siteResults();
+      renderSites(rows);
+      const changed = rows.filter(row => row.changed).length;
+      sitesStatus.textContent = `${rows.length} site${rows.length === 1 ? '' : 's'}${changed ? ` · ${changed} may have changed` : ''}`;
+    } catch (error) {sitesStatus.textContent = `Could not load: ${error.message}`;}
+  }
+  if (issuesBtn) issuesBtn.addEventListener('click', openSites);
+  if (sitesModal) sitesModal.querySelectorAll('[data-sites-close]').forEach(el => el.addEventListener('click', () => sitesModal.classList.add('hidden')));
+  document.addEventListener('keydown', event => {if (event.key === 'Escape' && sitesModal && !sitesModal.classList.contains('hidden')) sitesModal.classList.add('hidden');});
+  const sitesExport = document.getElementById('sites-export');
+  if (sitesExport) sitesExport.addEventListener('click', async () => {
+    sitesExport.disabled = true;
     try {
       const saved = await window.api.exportIssues();
-      if (saved && !saved.canceled) showBackupToast(`Issue report saved to ${saved.path}`);
+      if (saved && !saved.canceled) sitesStatus.textContent = `Issue report saved to ${saved.path}`;
     } catch (error) {
-      showBackupToast(`Issue report failed: ${error.message}`, {kind: 'error'});
-    } finally {issuesBtn.disabled = false;}
+      sitesStatus.textContent = `Issue report failed: ${error.message}`;
+    } finally {sitesExport.disabled = false;}
   });
   if (backupBtn) backupBtn.addEventListener('click', runBackup);
   if (restoreBtn) restoreBtn.addEventListener('click', startRestore);
