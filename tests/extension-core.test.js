@@ -933,3 +933,25 @@ test('the resume prompt read in place of the reply is never a refusal', async ()
     assert.match(refusedJob('{"error":"The position requires security clearance. The position requires onsite or hybrid work without a fully remote option."}', prompt), /security clearance/);
   }
 });
+
+test('a choice you fixed on a site is learned as that site\'s wording, per host and question', async () => {
+  const {learnAlias, aliasFor, aliasCount} = await import('../chrome-extension/core.mjs');
+  const degree = {type:'combobox', label:'Degree (school 1)', pageUrl:'https://taxwell.wd1.myworkdayjobs.com/en-US/taxwell/job/x/apply'};
+  let {book, learned} = learnAlias(null, degree, 'Master of Science', 'M.S.');
+  assert.equal(learned, true);
+  // The same question on another entry, on the same employer's site.
+  assert.equal(aliasFor(book, {...degree, label:'Degree (school 2)'}, 'master of science'), 'M.S.');
+  // Another employer on Workday words its list its own way: nothing carried over.
+  assert.equal(aliasFor(book, {...degree, pageUrl:'https://amgen.wd1.myworkdayjobs.com/careers/job/y'}, 'Master of Science'), null);
+  // Another question, or another answer: nothing.
+  assert.equal(aliasFor(book, {...degree, label:'Field of Study'}, 'Master of Science'), null);
+  assert.equal(aliasFor(book, degree, 'Bachelor of Science'), null);
+  // Not learned: a placeholder, the same answer, free text, no page.
+  assert.equal(learnAlias(book, degree, 'Bachelor of Science', 'Select One').learned, false);
+  assert.equal(learnAlias(book, degree, 'M.S.', 'M.S.').learned, false);
+  assert.equal(learnAlias(book, {...degree, type:'text'}, 'a', 'b').learned, false);
+  assert.equal(learnAlias(book, {...degree, pageUrl:''}, 'a', 'b').learned, false);
+  ({book} = learnAlias(book, {type:'combobox', label:'How Did You Hear About Us?', pageUrl:degree.pageUrl}, 'LinkedIn', 'Job Board - LinkedIn'));
+  assert.equal(aliasCount(book), 2);
+  assert.ok(book.answers && book.seen);
+});

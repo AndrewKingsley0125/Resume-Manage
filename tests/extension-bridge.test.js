@@ -692,3 +692,22 @@ test('stops, extension issue reports and outcomes go to the issue log, with secr
   assert.equal(lines[1].detail.code,undefined);
   assert.match(s.bridge.issueReport({appVersion:'test'}),/# Resume Manager issue report/);
 });
+test('learned site wording is kept with the site\'s answers, listed, and can be changed or deleted', async t => {
+  const s = await service(t);
+  const one = await s.pair('One');
+  const aliases = {'taxwell.wd1.myworkdayjobs.com':{'combobox|degree':{'master of science':{answer:'M.S.', label:'Degree', savedAt:5}}}};
+  assert.equal((await s.send('/v1/site-answers',{site:'workday',book:{basis:'', answers:{}, seen:{}, aliases}},one.token)).status,200);
+  // A later save from the same browser without the wording keeps it.
+  assert.equal((await s.send('/v1/site-answers',{site:'workday',book:{basis:'', answers:{}, seen:{}}},one.token)).status,200);
+  let list = s.bridge.siteAnswers('p1');
+  let item = list.find(entry => entry.site === 'workday').answers.find(entry => entry.wording);
+  assert.equal(item.answer,'M.S.');
+  assert.match(item.label,/"master of science" in Degree \(taxwell\.wd1\.myworkdayjobs\.com\)/);
+  list = s.bridge.saveSiteAnswer('p1',{site:'workday', key:item.key, label:item.label, answer:'MS'});
+  item = list.find(entry => entry.site === 'workday').answers.find(entry => entry.wording);
+  assert.equal(item.answer,'MS');assert.equal(item.manual,true);
+  const books = (await s.send('/v1/site-answers',undefined,one.token)).body.books;
+  assert.equal(books.workday.aliases['taxwell.wd1.myworkdayjobs.com']['combobox|degree']['master of science'].answer,'MS');
+  list = s.bridge.deleteSiteAnswer('p1',{site:'workday', key:item.key});
+  assert.equal(list.find(entry => entry.site === 'workday').answers.filter(entry => entry.wording).length,0);
+});

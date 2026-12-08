@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, mailCode, pickCodeMail, jobInFlight, experienceAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {APP_URL, mailCode, pickCodeMail, jobInFlight, experienceAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -225,6 +225,55 @@ function rememberSite(job,fields,values) {
   siteWrites=write.catch(()=>{});
   return write;
 }
+// ---------- Learning from your fixes ----------
+// A choice that could not be set is remembered with the answer tried (failedFills). When you
+// then set it yourself and move the page on (its Next, Save and Continue or Submit), your choice
+// is learned as the site's wording for that answer (core.mjs learnAlias), and used the next time
+// that answer is filled on that site. Matched by question, since a field's id changes per scan.
+const CHOICE_FIELD=new Set(['combobox','select','radio','multiselect']);
+const sameSlot=(a,b)=>JSON.stringify(a?.experience || null)===JSON.stringify(b?.experience || null);
+async function siteBooksForJob(id) {
+  try {const job=await request(jobPath(id));return job?.profileId?await siteBooksOf(job.profileId):{};} catch (_) {return {};}
+}
+// The answer in the site's own wording, where one was learned and the field offers it.
+function inSiteWording(books,field,answer) {
+  const alias=aliasFor(books[field.site],field,answer);
+  if(alias==null)return answer;
+  return optionAnswer(field,alias)!=null?alias:answer;
+}
+function withFailedFills(run,failures) {
+  const kept=(run.failedFills || []).filter(entry=>Date.now()-entry.at<12*3600000);
+  for(const {field,answer} of failures) {
+    if(!field || !CHOICE_FIELD.has(field.type) || answer==null || answer==='')continue;
+    kept.push({label:field.label,type:field.type,site:field.site || '',pageUrl:field.pageUrl || '',experience:field.experience || null,answer,at:Date.now()});
+  }
+  return kept.slice(-60);
+}
+function learnFromFixes(id,job,run,fields,values) {
+  const attempts=run?.failedFills || [];
+  if(!attempts.length || !job?.profileId)return Promise.resolve(0);
+  const valueOf=new Map(values.map(item=>[item.id,item.value]));
+  const write=siteWrites.then(async()=>{
+    const books=await siteBooksOf(job.profileId),changed=new Map(),used=new Set(),learned=[];
+    for(const attempt of attempts) {
+      const field=fields.find(item=>item.label===attempt.label && item.type===attempt.type && sameSlot(item,attempt) && valueOf.has(item.id));
+      const site=field?.site || attempt.site;
+      if(!field || !site)continue;
+      const chosen=valueOf.get(field.id);
+      const result=learnAlias(changed.get(site) || books[site],{...field,pageUrl:field.pageUrl || attempt.pageUrl},attempt.answer,chosen);
+      if(!result.learned)continue;
+      changed.set(site,result.book);used.add(attempt);learned.push(`"${attempt.answer}" is "${chosen}" for ${field.label}`);
+    }
+    for(const [site,book] of changed)await request('/v1/site-answers',{site,book});
+    if(used.size) {
+      await saveRun(id,{failedFills:attempts.filter(attempt=>!used.has(attempt))});
+      chrome.runtime.sendMessage({event:'fill-progress',id,message:`Learned from your fix: on this site ${learned.join('; ')}.`}).catch(()=>{});
+    }
+    return used.size;
+  });
+  siteWrites=write.catch(()=>{});
+  return write;
+}
 // Answers that need no ChatGPT: saved site answers in the site's wording, then
 // profile facts. Contact fields are "fixed": they come from the profile or stay blank.
 async function knownAnswers(job,fields) {
@@ -259,7 +308,9 @@ async function rememberSubmitted(message,sender) {
   const [id,run]=Object.entries(await runs()).find(([,item])=>item.jobTabId===tabId) || [];
   const fields=run?.fields || [];
   if(!id || !Array.isArray(message.values) || fields.find(field=>field.frameId===frameId)?.scanId!==message.scanId)return;
-  await rememberSite(await request(jobPath(id)),fields,message.values.map(item=>({id:`${frameId}:${item.id}`,value:item.value})));
+  const job=await request(jobPath(id)),values=message.values.map(item=>({id:`${frameId}:${item.id}`,value:item.value}));
+  await rememberSite(job,fields,values);
+  await learnFromFixes(id,job,run,fields,values);
 }
 // ---------- Submission tracking ----------
 // A final Submit was clicked on the job page, by you or by Auto-click Submit. For half a minute
@@ -875,9 +926,10 @@ const AUTO_ROUNDS=4,AUTO_PAGES=15;
 async function fillFields(id,run,requested) {
   await requireReady(run);
   const items=[],results=[];
+  const books=requested.length?await siteBooksForJob(id):{};
   for(const item of requested) {
     const field=(run.fields || []).find(f=>f.id===item.id);
-    const answer=field && !field.manualOnly && field.type!=='file'?optionAnswer(field,item.answer):null;
+    const answer=field && !field.manualOnly && field.type!=='file'?optionAnswer(field,inSiteWording(books,field,item.answer)):null;
     if(answer==null)results.push({id:item.id,field,error:field?'Choose an exact answer or complete it manually.':'Field changed. Rescan.'});
     else items.push({...field,id:field.localId,answer,field,...(item.searchText?{searchText:item.searchText}:{})});
   }
@@ -918,6 +970,8 @@ async function fillFields(id,run,requested) {
   const confirmed=results.filter(result=>result.filled && result.field).map(result=>({id:result.field.id,value:result.value ?? items.find(item=>item.field.id===result.field.id)?.answer}));
   if(confirmed.length)try {await rememberSite(await request(jobPath(id)),run.fields || [],confirmed);}catch(_){ /* saving must never fail a fill */ }
   const patch={answerBook};
+  const failedChoices=results.filter(result=>result.error && result.field).map(result=>({field:result.field,answer:items.find(item=>item.field===result.field)?.answer}));
+  if(failedChoices.length)patch.failedFills=withFailedFills(await getRun(id).catch(()=>run),failedChoices);
   if(run.autopilot?.active) {
     const keys=items.map(item=>`${item.pageUrl}|${outcomeKey(item.field)}`);
     patch.autopilot={...run.autopilot,attempted:[...new Set([...run.autopilot.attempted,...keys])]};
@@ -1369,17 +1423,19 @@ async function correctExperience(id) {
   }
   const wanted=field=>field.required || field.answered || field.experience.key==='current';
   const answers=experienceAnswers(run.fields.filter(field=>field.experience && wanted(field)),lists.work,lists.education);
-  const items=answers.map(item=>{const field=run.fields.find(f=>f.id===item.id);return {field,item:{...field,id:field.localId,answer:item.answer}};});
-  const failed=[];
+  const books=await siteBooksForJob(id);
+  const items=answers.map(item=>{const field=run.fields.find(f=>f.id===item.id);return {field,item:{...field,id:field.localId,answer:inSiteWording(books,field,item.answer)}};});
+  const failed=[],failedChoices=[];
   for(const frame of [...new Set(items.map(({field})=>field.frameId))]) {
     const group=items.filter(({field})=>field.frameId===frame);
     const results=await page(run.jobTabId,'fill',[group.map(({item})=>item)],frame).catch(error=>group.map(()=>({error:error.message})));
     results.forEach((result,index)=>{
       const field=group[index].field;
       if(result?.error)failed.push({label:`${field.label} (${field.experience.section==='work'?'job':'school'} ${field.experience.index+1})`,error:result.error});
+      if(result?.error)failedChoices.push({field,answer:group[index].item.answer});
     });
   }
-  await saveRun(id,{experienceSetOn:pageKeyOf(run)});
+  await saveRun(id,{experienceSetOn:pageKeyOf(run),...(failedChoices.length?{failedFills:withFailedFills(await getRun(id),failedChoices)}:{})});
   const current=await getRun(id);
   if(failed.length && current.autopilot?.active)await saveRun(id,{autopilot:{...current.autopilot,failed:[...current.autopilot.failed,...failed]}});
   const counted=[lists.work.length && `${lists.work.length} job${lists.work.length===1?'':'s'}`,lists.education.length && `${lists.education.length} school${lists.education.length===1?'':'s'}`].filter(Boolean).join(' and ');

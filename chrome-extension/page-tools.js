@@ -1,5 +1,5 @@
 (() => {
-  const version=78;
+  const version=79;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -2230,6 +2230,12 @@
       if(!name)return;
       // Save this page's answers when the user acts on a submit/apply control.
       if(/\b(?:submit|send application|finish|complete application)\b/i.test(name) || /\bapply\b/i.test(name))globalThis.ResumeApplyReport?.();
+      // And when you move a step on yourself (Next, Save and Continue): what you chose for a
+      // question Auto-fill could not answer is learned there (background.js learnFromFixes).
+      else {
+        let step=null;try {step=nextButton();} catch (_) { /* no step button */ }
+        if(step && (step===button || step.contains(button) || button.contains(step)))globalThis.ResumeApplyReport?.();
+      }
       // The job is reported submitted only when the clicked control is the form's own final
       // button (the same one Auto-fill would click), never a look-alike elsewhere on the page.
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);

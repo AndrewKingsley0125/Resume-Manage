@@ -1772,14 +1772,14 @@
         box.addEventListener('change', save);
         box.addEventListener('keydown', event => {if (event.key === 'Enter') {event.preventDefault();box.blur();} else if (event.key === 'Escape') {box.value = answerText(item.answer);box.blur();event.stopPropagation();}});
         const badge = el('span', `justify-self-start whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${item.manual ? 'bg-accent-ring text-accent' : 'bg-sunken text-muted'}`,
-          item.manual ? 'Yours' : `Learned · ${item.jobs} job${item.jobs === 1 ? '' : 's'}`);
-        badge.title = item.manual ? 'Added or changed by you: used on every new job on this site.' : 'Learned from forms this profile filled on this site.';
+          item.wording ? 'Site wording' : item.manual ? 'Yours' : `Learned · ${item.jobs} job${item.jobs === 1 ? '' : 's'}`);
+        badge.title = item.wording ? 'Learned from a choice you made after Auto-fill could not: the option this site uses for that answer, used the next time it is filled here.' : item.manual ? 'Added or changed by you: used on every new job on this site.' : 'Learned from forms this profile filled on this site.';
         const remove = el('button', 'btn btn-ghost btn-sm text-[15px] leading-none', '×');remove.type = 'button';
         remove.title = 'Delete this saved answer';remove.setAttribute('aria-label', `Delete the saved answer to ${item.label}`);
         remove.addEventListener('click', async () => {
           try {
             siteAnswerList = await window.api.extensionDeleteSiteAnswer({profileId:currentProfile.id, site, key:item.key});
-            siteAnswersStatus(`Deleted: "${item.label}". It is learned again only after the site asks it on two more jobs.`);
+            siteAnswersStatus(item.wording ? `Deleted: ${item.label}. It is learned again if you fix that choice again.` : `Deleted: "${item.label}". It is learned again only after the site asks it on two more jobs.`);
             renderSiteAnswers();
           } catch (error) {siteAnswersStatus(cleanError(error), true);}
         });

@@ -503,7 +503,9 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // (the site kept asking it), it is saved again.
     const deleted = plainObject(saved.deleted) ? saved.deleted : {};
     for (const [key, at] of Object.entries(deleted)) if (answers[key] && !answers[key].manual && (answers[key].savedAt || 0) <= at) delete answers[key];
-    books[name] = {basis:String(book.basis || ''), answers, seen:book.seen || {}, ...(Object.keys(deleted).length ? {deleted} : {})};
+    // The site's wording learned from choices you fixed (core.mjs learnAlias): kept as sent, or as it was.
+    const aliases = plainObject(book.aliases) && JSON.stringify(book.aliases).length < 200000 ? book.aliases : saved.aliases;
+    books[name] = {basis:String(book.basis || ''), answers, seen:book.seen || {}, ...(Object.keys(deleted).length ? {deleted} : {}), ...(aliases ? {aliases} : {})};
     persist();
     return {ok:true};
   }
@@ -520,10 +522,27 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     return {ok:true};
   }
   // For the app's Saved answers window: every site with its answers, newest first.
+  // The site's wording learned from choices you fixed (book.aliases, by host, question and the
+  // answer tried), listed beside the answers under keys of their own so it can be changed or
+  // deleted there too.
+  const WORDING = 'wording:', SEP = '\u0001';
+  function wordingEntries(book) {
+    const out = [];
+    for (const [host, questions] of Object.entries((book && plainObject(book.aliases) && book.aliases) || {}))
+      for (const [question, entries] of Object.entries(questions || {}))
+        for (const [from, entry] of Object.entries(entries || {}))
+          out.push({key:WORDING + [host, question, from].join(SEP), label:`"${from}" in ${String(entry.label || question.split('|').slice(1).join('|'))} (${host})`, answer:entry.answer, wording:true, manual:!!entry.manual, jobs:0, savedAt:entry.editedAt || entry.savedAt || 0});
+    return out;
+  }
+  function wordingSlot(book, key) {
+    const [host, question, from] = String(key).slice(WORDING.length).split(SEP);
+    const entries = book && book.aliases && book.aliases[host] && book.aliases[host][question];
+    return entries && entries[from] ? {host, question, from, entries} : null;
+  }
   function siteAnswers(profileId) {
     return Object.entries(profileBooks(profileId)).map(([site, book]) => ({site,
-      answers:Object.entries((book && book.answers) || {}).map(([key, entry]) => ({key, label:String(entry.label || ''), answer:entry.answer,
-        manual:!!entry.manual, jobs:entry.jobs || Object.keys((book.seen || {})[key] || {}).length, savedAt:entry.editedAt || entry.savedAt || 0}))
+      answers:[...Object.entries((book && book.answers) || {}).map(([key, entry]) => ({key, label:String(entry.label || ''), answer:entry.answer,
+        manual:!!entry.manual, jobs:entry.jobs || Object.keys((book.seen || {})[key] || {}).length, savedAt:entry.editedAt || entry.savedAt || 0})), ...wordingEntries(book)]
         .sort((a, b) => b.savedAt - a.savedAt)}))
       .sort((a, b) => a.site.localeCompare(b.site));
   }
@@ -536,6 +555,14 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (!question) throw fail('Enter the question.');
     if (value === null || value === '' || Array.isArray(value) && !value.length) throw fail('Enter the answer.');
     const books = booksFor(profileId);
+    if (String(key || '').startsWith(WORDING)) {
+      const slot = wordingSlot(books[name], key);
+      if (!slot) throw fail('That wording is no longer saved.', 404);
+      if (typeof value !== 'string') throw fail('Enter the wording the site uses, as one choice.');
+      slot.entries[slot.from] = {...slot.entries[slot.from], answer:value, manual:true, editedAt:now()};
+      persist();
+      return siteAnswers(profileId);
+    }
     const book = books[name] || (books[name] = {basis:'', answers:{}, seen:{}});
     if (!book.answers) book.answers = {};
     const same = Object.entries(book.answers).find(([k, entry]) => k.startsWith('*|') && String(entry.label || '').trim().toLowerCase() === question.toLowerCase());
@@ -550,6 +577,13 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   // more jobs before an answer is saved for it again.
   function deleteSiteAnswer(profileId, {site, key} = {}) {
     const book = profileBooks(profileId)[siteName(site)];
+    if (String(key || '').startsWith(WORDING)) {
+      const slot = wordingSlot(book, key);
+      if (!slot) throw fail('That wording is no longer saved.', 404);
+      delete slot.entries[slot.from];
+      persist();
+      return siteAnswers(profileId);
+    }
     if (!book || !book.answers || !book.answers[key]) throw fail('That answer is no longer saved.', 404);
     delete book.answers[key];
     if (book.seen) delete book.seen[key];

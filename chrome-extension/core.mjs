@@ -510,6 +510,36 @@ export function recallSiteAnswers(fields,book,basis) {
 }
 export function siteAnswerCount(book,basis) {return book?Object.entries(book.answers || {}).filter(([key,entry])=>entryUsable(book,key,entry,basis)).length:0;}
 
+// ---------- Learned wording (aliases) ----------
+// When a choice could not be set ("Master of Science" in a Degree list that says "M.S.", "CA"
+// in a State list, "LinkedIn" where the site says "Job Board - LinkedIn") and you then chose it
+// yourself, your choice is the site's wording for that answer. It is kept in the site's book,
+// per host (two employers on one system can word their lists differently) and per question,
+// and used the next time that answer is filled there. Only failures you fixed teach it, so a
+// choice that suits one job is never made a rule.
+const aliasQuestion=field=>`${field.type}|${norm(field.label).replace(/\b(?:school|job) \d+\b/g,'').trim()}`;
+const hostOf=url=>{try {return new URL(url).hostname.toLowerCase();} catch (_) {return '';}};
+const CHOICE_TYPES=new Set(['combobox','select','radio','multiselect']);
+export function learnAlias(book,field,attempted,chosen,{url='',now=Date.now()}={}) {
+  const host=hostOf(url || field.pageUrl || '');
+  const from=norm(Array.isArray(attempted)?attempted.join(', '):attempted);
+  const to=Array.isArray(chosen)?(chosen.length===1?chosen[0]:null):chosen;
+  if(!host || !from || typeof to!=='string' || !to.trim() || !CHOICE_TYPES.has(field.type) || norm(to)===from)return {book,learned:false};
+  // A choice a site makes for you (Select One, a blank) is not an answer.
+  if(/^(?:select(?: one)?|choose(?: one)?|please select|--.*|none)$/i.test(to.trim()))return {book,learned:false};
+  const aliases={...(book?.aliases || {})},forHost={...(aliases[host] || {})},question=aliasQuestion(field);
+  forHost[question]={...(forHost[question] || {}),[from]:{answer:to.trim(),label:field.label,savedAt:now}};
+  aliases[host]=forHost;
+  return {book:{...(book || {answers:{},seen:{}}),aliases},learned:true};
+}
+// This site's wording for an answer, or null when nothing was learned for it.
+export function aliasFor(book,field,answer,url='') {
+  const host=hostOf(url || field.pageUrl || '');
+  if(!host || answer==null || Array.isArray(answer) || !CHOICE_TYPES.has(field.type))return null;
+  return book?.aliases?.[host]?.[aliasQuestion(field)]?.[norm(answer)]?.answer ?? null;
+}
+export const aliasCount=book=>Object.values(book?.aliases || {}).reduce((sum,questions)=>sum+Object.values(questions).reduce((n,entries)=>n+Object.keys(entries).length,0),0);
+
 // pay: this job's expected pay ({year, hour}, from expectedPay), for a pay question ChatGPT
 // answered with no figure.
 export function mergeGeneratedAnswers(fields,generated,{pay=null}={}) {
