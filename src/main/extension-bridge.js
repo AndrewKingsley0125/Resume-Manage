@@ -75,7 +75,26 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (!profile) throw fail('Profile no longer exists.', 404);
     return profile;
   }
-  const safeConnection = c => ({id:c.id, name:c.name, connected:c.lastSeen > 0 && now() - c.lastSeen < 90000, lastSeen:c.lastSeen, pairedAt:c.pairedAt || null, profileId:c.profileId || null});
+  // Each browser's step runner, as it last reported it (what runs now, what is queued, what waits
+  // for ChatGPT or for you). Kept in memory only: it describes this moment.
+  const runners = new Map();
+  const RUNNER_STALE_MS = 120000;
+  const safeConnection = c => {
+    const runner = runners.get(c.id);
+    return {id:c.id, name:c.name, connected:c.lastSeen > 0 && now() - c.lastSeen < 90000, lastSeen:c.lastSeen, pairedAt:c.pairedAt || null, profileId:c.profileId || null,
+      runner:runner && now() - runner.at < RUNNER_STALE_MS ? runner : null};
+  };
+  function runnerReport(body) {
+    const list = (value, max = 60) => Array.isArray(value) ? value.slice(0, max) : [];
+    const id = value => /^[a-f0-9-]{8,64}$/.test(String(value || '')) ? String(value) : '';
+    const item = entry => ({id:id(entry && entry.id), step:text(entry && entry.step, 40), name:text(entry && entry.name, 80), why:text(entry && entry.why, 200),
+      since:Number(entry && entry.since) || 0, at:Number(entry && entry.at) || 0, for:text(entry && entry.for, 40)});
+    const slots = {}, limits = {};
+    for (const key of ['page', 'export']) {slots[key] = Math.max(0, Number(body.slots && body.slots[key]) || 0);limits[key] = Math.max(0, Number(body.limits && body.limits[key]) || 0);}
+    return {at:now(), running:list(body.running).map(item).filter(entry => entry.id), queued:list(body.queued).map(id).filter(Boolean),
+      later:list(body.later).map(item).filter(entry => entry.id), slot:list(body.slot).map(id).filter(Boolean),
+      resting:list(body.resting, 200).map(item).filter(entry => entry.id), slots, limits};
+  }
   const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, needsCompany:!!job.needsCompany, needsPassword:!!job.needsPassword, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], steps:job.steps || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null});
   // Steps the app can start for a job; its extension runs them and reports back.
   const COMMANDS = ['open','fullAuto','prepare','confirmResume','replaceResume','auto','scan','ask','fill','complete','fail','focus','details','stop'];
@@ -661,6 +680,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       if (req.url === '/v1/pair' && req.method === 'POST') return reply(200, pair(body, origin));
       const client = authenticate(req, origin);
       if (req.url === '/v1/state' && req.method === 'GET') return reply(200, clientState(client));
+      // The step runner's queue right now, for the app's Queue panel.
+      if (req.url === '/v1/runner' && req.method === 'POST') {runners.set(client.id, runnerReport(body || {}));return reply(200, {ok:true});}
       // The browser has closed the windows this app had it open, and is done.
       if (req.url === '/v1/closed' && req.method === 'POST') {
         if (closedWaiters) {

@@ -530,6 +530,16 @@
           <p id="extension-links-status" class="ext-status muted small mb-2 mt-0 empty:hidden" role="status" aria-live="polite"></p>
           <p id="extension-dispatch-status" class="ext-status muted small mb-2 mt-0 empty:hidden [&:not(:empty)]:fixed [&:not(:empty)]:bottom-6 [&:not(:empty)]:right-6 [&:not(:empty)]:z-40 [&:not(:empty)]:m-0 [&:not(:empty)]:max-w-[min(440px,80vw)] [&:not(:empty)]:rounded-[10px] [&:not(:empty)]:border [&:not(:empty)]:border-l-4 [&:not(:empty)]:border-line [&:not(:empty)]:border-l-accent [&:not(:empty)]:bg-elev [&:not(:empty)]:px-3.5 [&:not(:empty)]:py-2.5 [&:not(:empty)]:text-[13px] [&:not(:empty)]:text-ink [&:not(:empty)]:shadow-soft" role="status"></p>
 
+          <!-- The step runner's queue, live: what runs now, what waits for ChatGPT or for you, and the
+               latest steps of every job. -->
+          <details id="extension-queue" class="ext-queue mb-3 rounded-card border border-line bg-elev px-3 py-2" hidden>
+            <summary class="flex cursor-pointer list-none items-center gap-2 text-[13px] [&::-webkit-details-marker]:hidden" title="What Full auto and Auto-fill are doing right now, and the latest steps of every job">
+              <span class="font-semibold text-ink">Queue</span>
+              <span id="extension-queue-summary" class="min-w-0 flex-1 truncate text-muted"></span>
+              <span class="whitespace-nowrap text-[11px] text-muted">Show the log &#9662;</span>
+            </summary>
+            <div id="extension-queue-body" class="mt-2 grid gap-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]"></div>
+          </details>
           <!-- The jobs: a board with one column per state (To do, In Progress, Need Manual, Done, Failed). -->
           <div id="extension-job-list" class="ext-groups flex flex-col gap-4" aria-label="Jobs"></div>
           <p id="extension-jobs-empty" class="ext-empty my-2 rounded-card border border-dashed border-line-strong p-[18px] text-center text-muted" hidden>No job links yet. Click + Add links to start.</p>

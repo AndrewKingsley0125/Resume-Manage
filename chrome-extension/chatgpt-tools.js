@@ -1,5 +1,5 @@
 (() => {
-  const version = 33;
+  const version = 34;
   // A copy left in this tab by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive = () => {try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -231,12 +231,34 @@
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(composer,body);
         composer.dispatchEvent(new Event('input',{bubbles:true}));
       } else {
-        const selection = window.getSelection(), range = document.createRange();
-        range.selectNodeContents(composer);selection.removeAllRanges();selection.addRange(range);
-        // Use a native editing command, never paste: ChatGPT turns long paste
-        // events into file attachments. insertText keeps the whole prompt inline
-        // and emits the editor's normal input transaction.
-        document.execCommand('insertText',false,body);
+        // Written at once, one paragraph per line: ChatGPT's editor reads it back as a single
+        // change. Inserted as typed text, it took each line of a resume prompt as its own edit and
+        // redrew after each, blocking the ChatGPT tab for about 30 seconds (12-10, every send:
+        // "insert 29.4 s"). Taken only when ChatGPT enables its Send button for it - proof that its
+        // editor holds the text, not only the page - otherwise the box is emptied and the prompt
+        // typed in as before. Never pasted: ChatGPT turns long pastes into file attachments.
+        const written = Date.now();
+        const escape = text => text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        composer.innerHTML = body.split('\n').map(line => `<p>${line ? escape(line) : '<br>'}</p>`).join('');
+        composer.dispatchEvent(new Event('input',{bubbles:true}));
+        let taken = false;
+        const takenUntil = Date.now() + 1500;
+        do {
+          await pause(50);
+          composer = findComposer(body) || composer;
+          taken = composerMatches(composer,body) && !!findSend(composer);
+        } while (!taken && Date.now() < takenUntil);
+        phases.method = taken ? 'written at once' : 'typed';
+        phases.written = Date.now() - written;
+        if (!taken) {
+          // Everything in the box is selected and replaced by the prompt typed in: a native editing
+          // command keeps the whole prompt inline and emits the editor's normal input transaction.
+          composer = findComposer() || composer;
+          composer.focus();
+          const selection = window.getSelection(), range = document.createRange();
+          range.selectNodeContents(composer);selection.removeAllRanges();selection.addRange(range);
+          document.execCommand('insertText',false,body);
+        }
       }
       const insertedUntil = Date.now() + 3000;
       do {

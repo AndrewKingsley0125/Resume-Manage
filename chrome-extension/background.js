@@ -1991,6 +1991,25 @@ const flowTimers = new Map();
 const flowSlots = {page:0, export:0};
 const slotWaiters = new Set();
 const flowTold = new Map();
+// What each running job is doing right now, and when a paused job is due: for the Queue panel.
+const flowCurrent = new Map(), flowDue = new Map();
+// The queue as it is now, sent to the app when it changes (a little after, so a burst of changes
+// is one report), and on the heartbeat so the app knows it is still current.
+let runnerTimer = null;
+function reportRunner() {
+  clearTimeout(runnerTimer);
+  runnerTimer = setTimeout(async () => {
+    try {
+      const all = await runs();
+      const running = [...flowRunning].map(id => ({id, ...(flowCurrent.get(id) || {step:'look', name:'Looking at the job', since:Date.now()})}));
+      const later = [...flowTimers.keys()].map(id => ({id, at:flowDue.get(id) || 0, step:all[id]?.flow?.dueStep || '', name:FLOW_STEP_NAMES[all[id]?.flow?.dueStep] || 'Try again'}));
+      const busy = id => flowRunning.has(id) || flowQueue.includes(id) || flowTimers.has(id) || slotWaiters.has(id);
+      const resting = Object.entries(all).filter(([id, run]) => (run?.fullAuto?.active || run?.autopilot?.active || run?.submitWatch) && !busy(id))
+        .map(([id, run]) => ({id, for:run.autopilot?.waiting ? 'you' : run.flow?.waitingFor || 'next look', why:run.autopilot?.waitingText || ''}));
+      await request('/v1/runner',{running, queued:flowQueue.filter(id => !flowRunning.has(id)), later, slot:[...slotWaiters], resting, slots:{...flowSlots}, limits:FLOW_LIMITS});
+    } catch (_) { /* the app may be closed: the next change reports again */ }
+  }, 400);
+}
 // The same step on the same page with nothing changing: a loop, not progress.
 const FLOW_SAME_STEP_LIMIT = 5;
 // A step that failed is tried again after these gaps before the job is handed to you.
@@ -2019,9 +2038,11 @@ async function flowNewEntry(id) {
 }
 // Puts a job in the queue for its next step (now, or after `delay` ms).
 function flowKick(id, delay = 0) {
+  reportRunner();
   if (delay > 0) {
     clearTimeout(flowTimers.get(id));
-    flowTimers.set(id, setTimeout(() => {flowTimers.delete(id);flowKick(id);}, delay));
+    flowDue.set(id, Date.now() + delay);
+    flowTimers.set(id, setTimeout(() => {flowTimers.delete(id);flowDue.delete(id);flowKick(id);}, delay));
     return;
   }
   if (!flowQueue.includes(id)) flowQueue.push(id);
@@ -2034,14 +2055,16 @@ function flowPump() {
     if (flowRunning.has(id)) continue;
     flowQueue.splice(i--, 1);
     flowRunning.add(id);
-    flowStep(id).catch(() => {}).finally(() => {flowRunning.delete(id);setTimeout(flowPump, 0);});
+    reportRunner();
+    flowStep(id).catch(() => {}).finally(() => {flowRunning.delete(id);flowCurrent.delete(id);reportRunner();setTimeout(flowPump, 0);});
   }
 }
 function flowDrop(id) {
   const at = flowQueue.indexOf(id);
   if (at >= 0) flowQueue.splice(at, 1);
-  clearTimeout(flowTimers.get(id));flowTimers.delete(id);
+  clearTimeout(flowTimers.get(id));flowTimers.delete(id);flowDue.delete(id);
   slotWaiters.delete(id);
+  reportRunner();
 }
 function releaseSlot(kind) {
   flowSlots[kind]--;
@@ -2172,7 +2195,7 @@ const FLOW_STEPS = {
     const timing = receipt.sendMs ? ` in ${(receipt.sendMs / 1000).toFixed(1)} s` : '';
     const parts = receipt.phases ? Object.entries({'message box':receipt.phases.messageBox, insert:receipt.phases.insert, 'Send button':receipt.phases.sendButton, confirm:receipt.phases.confirm})
       .filter(([, ms]) => Number.isFinite(ms)).map(([name, ms]) => `${name} ${(ms / 1000).toFixed(1)} s`).join(', ') : '';
-    const detail = parts ? ` (${parts})` : '';
+    const detail = parts ? ` (${parts}${receipt.phases?.method ? `; prompt ${receipt.phases.method}` : ''})` : '';
     return {note:(receipt.confirmedBy === 'request' ? `sent${timing}, confirmed by ChatGPT's request` : receipt.confirmedBy === 'page' ? `sent${timing}, confirmed on the page`
       : receipt.sendUnconfirmed ? `inserted${timing}; sending not confirmed - press Send in ChatGPT if it has not gone` : `sent${timing}`) + detail};
   },
@@ -2434,6 +2457,8 @@ async function flowStep(id) {
     }
     const attempts = Object.fromEntries(Object.entries(seen.flow.attempts || {}).filter(([name]) => name.endsWith(`|${seen.s.entry || 0}`)));
     await saveFlow(id,{attempts:{...attempts, [key]:tries}, dueStep:null, dueAt:0, waitingFor:null});
+    flowCurrent.set(id,{step:decision.step, name:FLOW_STEP_NAMES[decision.step] || decision.step, why:decision.why, since:Date.now()});
+    reportRunner();
     if (kind) flowSlots[kind]++;
     let result;
     try {result = await FLOW_STEPS[decision.step](id, seen.s, decision) || {};}
@@ -2488,6 +2513,7 @@ async function flowGiveUp(id, s, decision, reason) {
 // middle of picks up where it was.
 async function flowHeartbeat() {
   await restoreFlows().catch(() => {});
+  reportRunner();
   for (const [id, run] of Object.entries(await runs())) {
     if (!(run?.fullAuto?.active || run?.autopilot?.active || run?.submitWatch)) continue;
     if (flowRunning.has(id) || flowQueue.includes(id) || flowTimers.has(id) || slotWaiters.has(id)) continue;
