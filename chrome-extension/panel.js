@@ -45,7 +45,10 @@ $('workflow-step').addEventListener('change',event=>setStep(event.target.value))
 $('workflow-back').addEventListener('click',()=>setStep(workflowSteps[workflowSteps.indexOf(activeStep)-1]));
 $('workflow-next').addEventListener('click',()=>setStep(workflowSteps[workflowSteps.indexOf(activeStep)+1]));
 $('connection-settings').addEventListener('click',()=>setStep('connection'));
-const status = (text,error = false) => { $('status').textContent = text; $('status').classList.toggle('error',error); };
+const status = (text,error = false) => { $('status').textContent = text; $('status').classList.toggle('error',error); if(error){stepFailed=true;showDebugTools();} };
+// Scan job site (debugging) is offered once something went wrong: a step failed here, or the job needs you.
+let stepFailed=false;
+function showDebugTools(){$('debug-tools').hidden=!(selected && selected.status!=='completed' && (stepFailed || jobPhase(selected,run || {})[1]==='attention'));}
 async function call(action, extra = {}) {
   const result = await chrome.runtime.sendMessage({action,id:selected && selected.id,...extra});
   if (!result || result.error) throw new Error(result && result.error || 'Extension worker did not respond. Reload the extension.');
@@ -184,6 +187,7 @@ $('clear-site-answers').addEventListener('click',()=>perform(async()=>{
 async function loadDetail() {
   const id = $('jobs').value;
   const changedJob=id!==stepJobId;
+  if(changedJob)stepFailed=false;
   selected = state && state.jobs.find(job => job.id === id) || null;
   run = {};rows = [];showResumeReview(null);showSiteMemory([]);$('questions').replaceChildren();$('files').textContent = '';$('local-facts').textContent = '';
   if (!selected) {$('job-summary').textContent = '';$('company').value = '';$('job-title').value = '';$('jd').value = '';stepJobId=null;setStep(state?.client?'job':'connection');
@@ -193,12 +197,13 @@ async function loadDetail() {
   // A job's own tab is named after its job, in the panel and on the Chrome tab.
   if (LOCKED_JOB) {const name = jobName(selected);document.title = `${name} · Resume Apply`;$('job-heading').textContent = name;$('job-heading').hidden = false;}
   showSiteMemory(result.siteMemory);
-  $('job-summary').textContent = `${selected.url} | ${selected.status}${run.layout === 'split' ? ' | Side by side, ChatGPT hidden' : ''}${run.needsSiteAccess ? ' | Grant site access to scan' : ''}${run.autoOpenError ? ' | '+run.autoOpenError : ''}${run.layoutNotice ? ' | '+run.layoutNotice : ''}`;
+  $('job-summary').textContent = `${selected.url} | ${selected.status}${run.layout === 'split' ? ' | Side by side, ChatGPT hidden' : ''}${run.needsSiteAccess ? ' | Grant site access to scan' : ''}${run.autoOpenError ? ' | '+run.autoOpenError : ''}${run.humanTrace?.active ? ' | Recording your steps on the job site for the issue log (never what you type)' : ''}${run.layoutNotice ? ' | '+run.layoutNotice : ''}`;
   const facts = {...selected.profile.applicationDetails};delete facts.answerPrompt;
   $('local-facts').textContent = Object.entries(facts).filter(([,value]) => value !== '').map(([key,value]) => `${key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, letter => letter.toUpperCase())}: ${value}`).join('\n');
   $('company').value = selected.company || '';$('job-title').value = selected.title || '';$('jd').value = selected.jd || '';
   $('files').textContent = selected.files ? Object.entries(selected.files).map(([kind,path]) => `${kind.toUpperCase()}: ${path || 'Not written'}`).join('\n') : '';
   $('stop-full-auto').hidden=!(run.fullAuto?.active || run.autopilot?.active);
+  showDebugTools();
   $('replace-resume-tools').hidden=!selected.files || selected.status==='completed';
   preview();
   if(changedJob || activeStep==='connection')setStep(recommendedStep());
@@ -280,7 +285,8 @@ for (const button of document.querySelectorAll('[data-step]')) button.addEventLi
     if (!selected) throw new Error('Select an assigned job.');
     let extra = {};
     if (action === 'readResume') status('Reading the completed resume from ChatGPT...');
-    if (action === 'fullAuto') status('Full auto is running: reading the JD and sending the resume prompt...');
+    if (action === 'fullAuto') status('Full auto is starting...');
+    if (action === 'debugScan') status('Scanning the job site: every frame, its buttons and questions, the JD reader and this job state...');
     if (action === 'sendAnswers') status('Reading dropdown choices and sending questions with their exact options to ChatGPT...');
     if (action === 'sendResume') {
       extra.job = {company:$('company').value.trim(),title:$('job-title').value.trim(),description:$('jd').value.trim()};
@@ -332,7 +338,7 @@ if (chrome.runtime.onMessage) chrome.runtime.onMessage.addListener(message => {
     return false;
   }
   if(message.event==='fill-progress'){
-    if(selected?.id===message.id)perform(async()=>{await loadDetail();setStep(blockedStep() || 'questions');const blocked=!!run.fullAutoBlocker;if(blocked)status(message.message,true);return blocked?null:{message:message.message};});
+    if(selected?.id===message.id)perform(async()=>{await loadDetail();setStep(blockedStep() || (selected?.files?'questions':'resume'));const blocked=!!run.fullAutoBlocker;if(blocked)status(message.message,true);return blocked?null:{message:message.message};});
     return false;
   }
   if(message.event==='response-ready'){handleCollectedResponse(message);return false;}

@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {APP_URL, mailCode, pickCodeMail, jobInFlight, experienceAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {decideNext, FLOW_STEP_KIND, FLOW_LIMITS, FLOW_DRAW_TRIES, APP_URL, mailCode, pickCodeMail, pickLinkMails, asksForEmailLink, pickVerifyLink, jobInFlight, experienceAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -29,15 +29,186 @@ const fieldSnapshot = (field, result = {}) => !field ? null : {
 // With it goes a snapshot of the page's markup, made safe on the page (see snapshot in
 // page-tools.js): the failed fields' own blocks and the form. Taken in the frame the fields
 // are in, since some forms sit in a frame of their own (iCIMS).
+// Whether Resume Manager keeps debug logging (page snapshots, your steps after a stop): on
+// unless it was turned off there. Asked again at most once a minute.
+let debugFlag = {on:true, at:0};
+async function debugLogging(id) {
+  if (Date.now() - debugFlag.at < 60000) return debugFlag.on;
+  const job = await request(jobPath(id)).catch(() => null);
+  if (job) debugFlag = {on:job.debugLog !== false, at:Date.now()};
+  return debugFlag.on;
+}
 async function reportIssue(id, body, tabId = null, {fields = [], frameId = null, whole = false} = {}) {
   try {
     const frame = frameId ?? fields.find(field => field?.frameId != null)?.frameId ?? 0;
     const shown = tabId ? await page(tabId, 'pageReport', [], frame).catch(() => null) : null;
-    const shot = tabId ? await page(tabId, 'snapshot', [fields.map(field => field?.localId).filter(Boolean), {whole}], frame).catch(() => null) : null;
+    // Debug logging off in Resume Manager: no copy of the page.
+    const debug = await debugLogging(id);
+    const shot = tabId && debug ? await page(tabId, 'snapshot', [fields.map(field => field?.localId).filter(Boolean), {whole}], frame).catch(() => null) : null;
     await request(jobPath(id) + '/issue', {...body, ...(shown ? {url:shown.url, detail:{...(body.detail || {}), page:shown}} : {}), ...(shot ? {snapshot:shot} : {}),
       versions:{extension:chrome.runtime.getManifest().version, pageTools:shown?.version ?? null}});
   } catch (_) { /* the log never stops a job */ }
 }
+// ---------- ChatGPT finished its reply: an event, not a poll ----------
+// ChatGPT streams each reply as the response to the prompt's POST to its backend-api
+// (".../conversation"). That stream closes the moment the reply is finished, or fails, and
+// Chrome reports it here with the tab it came from. The job waiting on that tab is checked
+// then, and its reply collected the usual way (checkResponse -> chat-response-ready). A few
+// checks follow it, since the page draws the finished reply a moment after the stream ends.
+// The in-page watch keeps a slow check (every 10 seconds) only in case this signal never comes.
+const CHAT_STREAM = {urls:['https://chatgpt.com/backend-api/*'], types:['xmlhttprequest']};
+const lastStreamEnd = new Map();
+function chatStreamEnded(details) {
+  if (details.method !== 'POST' || details.tabId < 0 || !/conversation/i.test(details.url)) return;
+  const at = Date.now();
+  lastStreamEnd.set(details.tabId, at);
+  replyFinishedOn(details.tabId, at).catch(() => {});
+}
+async function replyFinishedOn(tabId, at) {
+  const run = Object.values(await runs()).find(item => item.chatTabId === tabId && item.responseMonitor?.status === 'waiting');
+  if (!run) return;
+  for (const delay of [300, 1500, 4000]) setTimeout(() => {
+    // A newer reply on the same tab has its own checks.
+    if (lastStreamEnd.get(tabId) === at) quietChat(tabId, 'checkResponse').catch(() => {});
+  }, delay);
+}
+if (chrome.webRequest) {
+  chrome.webRequest.onCompleted.addListener(chatStreamEnded, CHAT_STREAM);
+  chrome.webRequest.onErrorOccurred.addListener(chatStreamEnded, CHAT_STREAM);
+}
+// Scan job site (the panel's debug button, offered when a site was not read or Full auto
+// stopped): everything the extension can see about this job, in one issue-log record for
+// debugging. Each frame's debugReport (page-tools.js), what the JD reader takes, the job
+// window's tabs, the job's own state (Full auto, the ChatGPT replies it waited for and what
+// came of them, the answers and fill results) and the app's recent events, with a whole-page
+// snapshot. Nothing on the page is clicked or filled. No snapshot is taken of ChatGPT's tab.
+const SECRET_KEY = /password|secret|token|cookie|credential|base64|docx/i;
+function plainState(value, depth = 0) {
+  if (typeof value === 'string') return value.length > 1500 ? value.slice(0, 1500) + ` ... (${value.length} characters)` : value;
+  if (value === null || typeof value !== 'object') return typeof value === 'function' ? null : value;
+  // The issue log keeps 6 levels: what is deeper is kept as text.
+  if (depth >= 3) {const json = JSON.stringify(value) || '';return json.length > 1500 ? json.slice(0, 1500) + ' ...' : json;}
+  if (Array.isArray(value)) return value.slice(0, 60).map(item => plainState(item, depth + 1));
+  const out = {};
+  for (const [key, item] of Object.entries(value)) if (!SECRET_KEY.test(key)) out[key] = plainState(item, depth + 1);
+  return out;
+}
+const plainUrl = url => {try {const parsed = new URL(url);return parsed.origin + parsed.pathname;} catch (_) {return String(url || '').slice(0, 80);}};
+async function debugScan(id) {
+  const run = (await runs())[id] || {};
+  const job = await request(jobPath(id)).catch(() => null);
+  const tab = run.jobTabId ? await chrome.tabs.get(run.jobTabId).catch(() => null) : null;
+  if (!tab) throw new Error("This job's site tab is not open. Choose Check pages, then scan again.");
+  if (!/^https?:/.test(tab.url || '')) throw new Error('The job tab is not showing a web page yet. Open the job site in it, then scan again.');
+  const tabId = tab.id;
+  let frames = [], frameError = '';
+  try {
+    await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['page-tools.js']});
+    const results = await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:async () => {try {return await globalThis.ResumeApplyPage.debugReport();} catch (error) {return {error:error.message};}}});
+    frames = results.map(item => ({frameId:item.frameId, ...(item.result || {error:'This frame returned nothing.'})}));
+  } catch (error) {frameError = error.message;}
+  // Every frame Chrome knows of, read or not (a frame the extension has no access to).
+  const known = await chrome.webNavigation?.getAllFrames({tabId}).catch(() => null) || null;
+  const reader = await pageJob(tabId).catch(error => ({error:error.message}));
+  const windowTabs = await chrome.tabs.query({windowId:tab.windowId}).catch(() => []);
+  // The questions go in the record's field list, each with its frame; the frames without them.
+  const fields = frames.flatMap(frame => (frame.questions?.fields || []).map(field => ({...fieldSnapshot(field), frameId:frame.frameId, id:String(field.id || '').slice(0, 40)}))).slice(0, 40);
+  const frameDetail = frames.map(({questions, ...frame}) => ({...frame, questions:questions?.error ? questions : {count:questions?.count ?? 0, adapter:questions?.adapter || '', missed:questions?.missed || []}}));
+  const formFrameId = [...frames].sort((a, b) => (b.questions?.count || 0) - (a.questions?.count || 0))[0]?.frameId ?? 0;
+  const shot = await page(tabId, 'snapshot', [[], {whole:true}], 0).catch(() => null);
+  const formShot = formFrameId ? await page(tabId, 'snapshot', [[], {}], formFrameId).catch(() => null) : null;
+  const top = frames.find(frame => frame.frameId === 0) || {};
+  const questionCount = frames.reduce((sum, frame) => sum + (frame.questions?.count || 0), 0);
+  const jdLength = String(reader?.description || '').length;
+  const summary = [`${frames.length} frame${frames.length === 1 ? '' : 's'} read${known ? ` of ${known.length}` : ''}`, `site reader: ${top.adapter?.name || 'unknown'}`,
+    `JD: ${jdLength ? `${jdLength} characters (${reader.found || 'page'})` : 'not found'}`, `${questionCount} question${questionCount === 1 ? '' : 's'}`,
+    ...(top.blocker && !top.blocker.error ? [`blocker: ${top.blocker.kind}`] : []), ...(run.fullAutoBlocker ? [`Full auto stopped: ${run.fullAutoBlocker.message}`] : [])].join('; ');
+  const detail = {
+    scan:{at:new Date().toISOString(), tab:{url:plainUrl(tab.url), title:tab.title || '', status:tab.status}, frameError,
+      knownFrames:(known || []).slice(0, 20).map(frame => ({frameId:frame.frameId, parent:frame.parentFrameId, url:plainUrl(frame.url), read:frames.some(item => item.frameId === frame.frameId)})),
+      windowTabs:windowTabs.map(item => ({url:plainUrl(item.url || item.pendingUrl), title:(item.title || '').slice(0, 120), active:item.active,
+        role:item.id === run.jobTabId ? 'job' : item.id === run.chatTabId ? 'chatgpt' : ''}))},
+    frames:frameDetail.slice(0, 8),
+    jdReader:reader?.error ? reader : {title:reader?.title || '', company:reader?.company || '', source:reader?.source || '', found:reader?.found || '', length:jdLength,
+      start:String(reader?.description || '').slice(0, 1500), solid:solid(reader)},
+    // ChatGPT's part: the replies this job waited for and what came of them, not the page.
+    run:plainState({...run, humanTrace:undefined}), humanSteps:run.humanTrace ? {since:new Date(run.humanTrace.since).toISOString(), steps:(run.humanTrace.steps || []).slice(-60).map(stepLine)} : null,
+    app:job ? {progress:job.progress || null, status:job.status || '', company:job.company || '', title:job.title || '', resumeExported:job.exported ?? !!job.files, error:job.error || '', failure:job.failure || null, lastCommand:job.lastCommand || null,
+      events:(job.events || []).slice(-40).map(event => `${event.at ? new Date(event.at).toISOString().slice(11, 19) : ''} ${event.level || ''} ${event.text || ''}`.trim())} : null,
+  };
+  await request(jobPath(id) + '/issue', {kind:'page', stage:'debug', category:'debug-scan', text:`Site scan you asked for: ${summary}`.slice(0, 1900), url:tab.url, fields, detail,
+    ...(shot ? {snapshot:{...shot, fields:formShot ? {'form frame':formShot.page} : {}}} : {}),
+    versions:{extension:chrome.runtime.getManifest().version, pageTools:top.report?.version ?? null}});
+  const tracing = await debugLogging(id);
+  if (tracing) await startHumanTrace(id,'you scanned the job site').catch(()=>{});
+  return {message:`Site scan saved to Resume Manager's issue log: ${summary}. ${tracing ? 'From now on your own steps on the job site are recorded too (never what you type), and saved when the job ends. ' : ''}Export it from the app with Export issue report.`};
+}
+// ---------- What you did after automation stopped ----------
+// When Full auto stops for you, or you scan the job site, the job tab records your own steps
+// (traceStep in page-tools.js: real clicks, choices and pages, never what you type) until
+// the job ends, Full auto runs again, the tab closes, 3 hours pass or 300 steps are kept.
+// Then they go to the issue log as one record, so the next build can learn how you got
+// through: the button you pressed, the dialog choice, the page that followed.
+const TRACE_STEPS = 300, TRACE_MS = 3 * 60 * 60 * 1000;
+let traceWrites = Promise.resolve();
+async function traceTab(tabId, method) {
+  await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['page-tools.js']}).catch(() => {});
+  await chrome.scripting.executeScript({target:{tabId,allFrames:true},func:name => {try {return globalThis.ResumeApplyPage[name]();} catch (_) {return null;}},args:[method]}).catch(() => {});
+}
+async function startHumanTrace(id, because) {
+  const run = (await runs())[id];
+  if (!run?.jobTabId || !(await debugLogging(id))) return;
+  if (!run.humanTrace?.active) await saveRun(id, {humanTrace:{active:true, since:Date.now(), because:String(because || '').slice(0, 400), steps:[]}});
+  await traceTab(run.jobTabId, 'traceStart');
+}
+const sameStep = (a, b) => a && b && ['type','text','question','chose','option','page','href'].every(key => (a[key] ?? '') === (b[key] ?? '')) && b.at - a.at < 1500;
+function addHumanStep(step, tabId) {
+  if (!tabId || !step || typeof step !== 'object') return;
+  traceWrites = traceWrites.then(async () => {
+    const run = Object.values(await runs()).find(item => item.jobTabId === tabId && item.humanTrace?.active);
+    if (!run) return;
+    const trace = run.humanTrace, at = Number(step.at) || Date.now();
+    if (at - trace.since > TRACE_MS) {await flushHumanTrace(run.id, 'it ran for 3 hours');return;}
+    const clean = plainState({...step, at, ...(locks.has(run.id) ? {whileExtensionWorked:true} : {})});
+    if (sameStep(trace.steps.at(-1), clean)) return;
+    const steps = [...trace.steps, clean];
+    await saveRun(run.id, {humanTrace:{...trace, steps}});
+    if (steps.length >= TRACE_STEPS) await flushHumanTrace(run.id, `${TRACE_STEPS} steps were recorded`);
+  }).catch(() => {});
+}
+const stepLine = step => {
+  const what = step.type === 'page' ? `page ${step.page || ''}${step.headings?.length ? ` "${step.headings[0]}"` : ''}`
+    : step.type === 'click' ? `click ${step.control || ''} "${step.text || step.question || ''}"${step.question && step.text ? ` (${step.question})` : ''}`
+    : step.type === 'choose' ? `choose "${step.chose}" for "${step.question}"`
+    : step.type === 'check' || step.type === 'uncheck' ? `${step.type} "${step.option || step.question}"`
+    : step.type === 'type' ? `type ${step.characters} characters in "${step.question}"`
+    : step.type === 'upload' ? `upload ${step.files || 'a file'} to "${step.question}"`
+    : `${step.type} ${step.text || step.url || ''}`;
+  return `${what}${step.inDialog ? ' [dialog]' : ''}`.replace(/\s+/g, ' ').trim();
+};
+async function flushHumanTrace(id, why) {
+  const run = (await runs())[id], trace = run?.humanTrace;
+  if (!trace) return;
+  await saveRun(id, {humanTrace:null});
+  if (run.jobTabId) traceTab(run.jobTabId, 'traceStop').catch(() => {});
+  const steps = (trace.steps || []).map(step => ({...step, after:`${Math.max(0, Math.round((step.at - trace.since) / 1000))}s`}));
+  if (!steps.some(step => step.type !== 'page')) return;
+  // The issue log keeps 60 items to a list: the steps go in lists of 60.
+  const groups = [];for (let start = 0; start < steps.length; start += 60) groups.push(steps.slice(start, start + 60));
+  await request(jobPath(id) + '/issue', {kind:'page', stage:'human', category:'human-steps',
+    text:`What you did after automation stopped (${steps.length} steps; ended because ${why}): ${steps.map(stepLine).join(' > ')}`.slice(0, 1990),
+    url:steps.find(step => step.page)?.page || '', detail:{startedBecause:trace.because, endedBecause:why, started:new Date(trace.since).toISOString(), steps:groups},
+    versions:{extension:chrome.runtime.getManifest().version}}).catch(() => {});
+}
+chrome.tabs.onUpdated.addListener(async (tabId, change) => {
+  if (change.status !== 'complete') return;
+  if (Object.values(await runs()).some(run => run.jobTabId === tabId && run.humanTrace?.active)) traceTab(tabId, 'traceStart').catch(() => {});
+});
+chrome.tabs.onCreated.addListener(tab => {if (tab.openerTabId) addHumanStep({type:'new tab', url:(tab.pendingUrl || tab.url || '').replace(/[?#].*$/, ''), at:Date.now()}, tab.openerTabId);});
+chrome.tabs.onRemoved.addListener(async tabId => {
+  const run = Object.values(await runs()).find(item => item.jobTabId === tabId && item.humanTrace?.active);
+  if (run) traceWrites = traceWrites.then(() => flushHumanTrace(run.id, 'the job tab was closed')).catch(() => {});
+});
 // The frame most of a job's questions are in: where its form is.
 const formFrame = run => {const counts = new Map();for (const field of run?.fields || []) counts.set(field.frameId, (counts.get(field.frameId) || 0) + 1);return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0;};
 // Jobs live in session storage, which Chrome empties when the extension reloads. When it reloads
@@ -409,7 +580,7 @@ const SUBMIT_CODE_WAIT_MS = 10 * 60000;
 async function codeAfterSubmit(id,run,watch) {
   const say=message=>chrome.runtime.sendMessage({event:'fill-progress',id,message}).catch(()=>{});
   await saveRun(id,{submitWatch:{...watch,code:'asked'}});
-  const typed=await fillEmailedCode(id,run,{since:watch.at-60000});
+  const typed=await fillEmailedCode(id,run,{since:watch.at-60000,afterSubmit:true});
   if(!typed.filled) {
     await saveRun(id,{submitWatch:{...watch,code:'yours',at:Date.now(),waitMs:SUBMIT_CODE_WAIT_MS},
       autoSummary:{text:'Needs you: the site emailed a security code. Enter it on the page and submit; the job moves to Done once the site confirms it.',needsYou:true}});
@@ -490,6 +661,7 @@ async function failDuplicateCompany(id,error) {
 // ChatGPT reply, the watch on a Submit it clicked - and leaves it where it stands. Its windows
 // stay open and every step stays available, so you can carry on by hand or start it again.
 async function stopRun(id) {
+  flowDrop(id);
   const run=(await runs())[id] || {};
   if(run.chatTabId)await chat(run.chatTabId,'stopResponseWatch').catch(()=>{});
   const stopped=[run.fullAuto?.active&&'Full auto',run.autopilot?.active&&'auto-fill',
@@ -602,41 +774,127 @@ async function pageOnce(tabId, method, args = [], frameId = 0) {
   if (!output || output.error) throw new Error(output && output.error || 'The page could not run this step. Reload it and retry.');
   return output.value;
 }
-const chat = (tabId, method, ...args) => runChat(tabId, method, args, true);
+// Each job's prompt goes to its own ChatGPT tab at once: sends do not take turns. A send used to
+// hold every other job until its page showed the sent message, and a ChatGPT page behind other
+// windows draws nothing, so each one held the rest for 40 seconds or more (12-10: four jobs,
+// every send 40-45 seconds, each "not confirmed", although ChatGPT had the prompt). Starts are
+// only spaced a little, so several pages are not filled in the same instant.
+const SEND_SPACING_MS = 700;
+let nextSendAt = 0;
+const chat = async (tabId, method, ...args) => {
+  if (method !== 'send') return runChat(tabId, method, args, true);
+  const now = Date.now(), at = Math.max(now, nextSendAt);
+  nextSendAt = at + SEND_SPACING_MS;
+  if (at > now) await new Promise(resolve => setTimeout(resolve, at - now));
+  // A tab that never answers gives up after 3 minutes; no other job waits on it.
+  let timer;
+  try {
+    return await Promise.race([sendWhenReady(tabId, args), new Promise((_, reject) => {timer = setTimeout(() => reject(new Error('ChatGPT composer not found: the ChatGPT page has not drawn its message box yet (it did not answer for 3 minutes).')), 180000);})]);
+  } finally {clearTimeout(timer);}
+};
+// ---------- The prompt left the tab: confirmed by ChatGPT's own request ----------
+// Sending a prompt is ChatGPT's POST to backend-api/conversation (or f/conversation). Chrome
+// reports it the moment it leaves the tab, whether or not the page has drawn anything, so a send
+// is confirmed by it at once. Its preparation requests (".../conversation/prepare", ".../init")
+// are other paths and do not count. When it is not seen (ChatGPT changed that address, say), the
+// page is asked as before.
+const PROMPT_POST = /^\/backend-api\/(?:f\/)?conversation\/?$/;
+const promptPosts = new Map();
+function chatPromptLeft(details) {
+  if (details.method !== 'POST' || details.tabId < 0) return;
+  try {if (!PROMPT_POST.test(new URL(details.url).pathname)) return;} catch (_) {return;}
+  for (const watch of promptPosts.get(details.tabId) || []) watch(Date.now());
+}
+// Starts listening before the send, so the request is caught however fast it goes.
+function watchPromptPost(tabId) {
+  let seenAt = 0, wake = null;
+  const watch = at => {if (!seenAt) {seenAt = at;wake?.();}};
+  promptPosts.set(tabId, [...(promptPosts.get(tabId) || []), watch]);
+  return {
+    seen: () => seenAt,
+    wait: ms => seenAt ? Promise.resolve(seenAt) : new Promise(resolve => {
+      const timer = setTimeout(() => {wake = null;resolve(0);}, ms);
+      wake = () => {clearTimeout(timer);wake = null;resolve(seenAt);};
+    }),
+    stop: () => {const left = (promptPosts.get(tabId) || []).filter(item => item !== watch);if (left.length) promptPosts.set(tabId, left);else promptPosts.delete(tabId);},
+  };
+}
+if (chrome.webRequest) chrome.webRequest.onBeforeRequest.addListener(chatPromptLeft, CHAT_STREAM);
+// The prompt is put in and Send pressed; the send counts as done when ChatGPT's request leaves the
+// tab. Only when that is not seen within a few seconds does the page check whether it went (and
+// press Enter once if the draft is still there), while the request is still listened for.
+async function sendAndConfirm(tabId, args, sendPrompt) {
+  const [prompt, previousReceipt, options] = args;
+  const watch = watchPromptPost(tabId);
+  const startedAt = Date.now();
+  try {
+    const receipt = await sendPrompt([prompt, previousReceipt, {...(options || {}), confirm:false}]);
+    if (!receipt?.pendingConfirm) return receipt;
+    const {pendingConfirm, clickedSend, phases = {}, ...sent} = receipt;
+    const clickedAt = Date.now();
+    // The send's parts: the page's own (message box, insert, Send button), then the confirmation.
+    const done = (by, value = sent) => ({...value, confirmedBy:by, sendMs:Date.now() - startedAt, phases:{...phases, confirm:Date.now() - clickedAt}});
+    if (await watch.wait(2500)) return done('request');
+    const fromPage = runChatScript(tabId, 'confirmSend', [prompt, receipt, {fallbackAttempted:!clickedSend, waitMs:12500, fallbackMs:500}]).catch(error => ({...sent, sendUnconfirmed:true, confirmError:error.message}));
+    const result = await Promise.race([fromPage, watch.wait(13000).then(at => at ? 'request' : null)]);
+    if (result === 'request') {
+      // The page's own check is still running: it is told the prompt went, so it presses nothing.
+      chrome.scripting.executeScript({target:{tabId},world:'MAIN',func:marker => {if (globalThis.ResumeApplyChat) globalThis.ResumeApplyChat.confirmedMarker = marker;},args:[sent.marker]}).catch(() => {});
+      return done('request');
+    }
+    // The page did not see it either: one last look at the requests that left meanwhile.
+    const page = result || await fromPage;
+    if (watch.seen()) {const {sendUnconfirmed, confirmError, ...ok} = page;return done('request', ok);}
+    return done(page.sendUnconfirmed ? null : 'page', page);
+  } finally {watch.stop();}
+}
+// A ChatGPT page that has not drawn its message box yet (busy, or still loading) is given
+// another try, then reloaded and tried once more. All in the background.
+const NOT_DRAWN = /has not drawn its message box/;
+async function sendWhenReady(tabId, args) {
+  for (let attempt = 0; ; attempt++) {
+    try {return await runChat(tabId, 'send', args, true);}
+    catch (error) {if (!NOT_DRAWN.test(error.message || '') || attempt >= 2) throw error;}
+    if (attempt === 1) {
+      await chrome.tabs.reload(tabId).catch(() => {});
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      await waitComplete(tabId);
+    } else await new Promise(resolve => setTimeout(resolve, 3000));
+  }
+}
 // Used while watching for a reply, so the user can keep working in other tabs.
 const quietChat = (tabId, method, ...args) => runChat(tabId, method, args, false);
+// ChatGPT's window is never brought to the front: that took the keyboard from whatever you
+// were typing in, and your keys went into ChatGPT's message box. Everything runs in its tab
+// behind your windows, with Chrome's focus emulation telling the page it has the focus.
 async function runChat(tabId, method, args, takeFocus) {
   const tab = await chrome.tabs.get(tabId);
   if (!tab.url || new URL(tab.url).hostname !== 'chatgpt.com') throw new Error('The assigned ChatGPT tab is no longer on chatgpt.com.');
-  const focusing = takeFocus && (method === 'send' || method === 'collectCodeBlocks');
-  // With focus emulation the ChatGPT tab works behind other windows; without it, its window
-  // is brought to the front as before.
-  const emulating = focusing ? await emulateFocus(tabId) : false;
-  if (focusing) await chrome.tabs.update(tabId,{active:true});
-  const step = async () => {
-    if (method === 'send' || method === 'collectCodeBlocks') await waitComplete(tabId);
-    return runChatScript(tabId, method, args);
-  };
-  try {return focusing && !emulating ? await inFront(tab.windowId, step) : await step();}
+  const working = takeFocus && (method === 'send' || method === 'collectCodeBlocks');
+  const emulating = working ? await emulateFocus(tabId) : false;
+  // The tab is made the shown one inside its own window only; no window takes the focus.
+  if (working) await chrome.tabs.update(tabId,{active:true});
+  if (method === 'send' || method === 'collectCodeBlocks') await waitComplete(tabId);
+  try {return method === 'send' ? await sendAndConfirm(tabId, args, values => runChatScript(tabId, 'send', values)) : await runChatScript(tabId, method, args);}
   catch (error) {
-    // The editor ignored the prompt while its window was in the background: once more in front.
-    if (!emulating || method !== 'send' || !/editor is empty after insertion/.test(error.message || '')) throw error;
-    return inFront(tab.windowId, () => runChatScript(tabId, method, args));
+    if (method !== 'send' || !/editor is empty after insertion/.test(error.message || '')) throw error;
+    // The editor ignored the inserted prompt: it is typed into this tab directly instead.
+    if (!emulating) throw new Error("ChatGPT ignored the prompt, and it cannot be typed in without taking your keyboard: Chrome's debugging bar for Resume Manager Apply was closed with Cancel. Restart Chrome, then click Full auto again.");
+    return typePrompt(tabId, args);
   }
 }
-// A step that needs its window in front: brought forward for the step only, then minimized
-// again if it was minimized before, so a job working in the background never stays in front of
-// what you are doing.
-async function inFront(windowId, step) {
-  const before = await chrome.windows.get(windowId).catch(() => null);
-  const working = await chrome.windows.getLastFocused().catch(() => null);
-  await chrome.windows.update(windowId,{focused:true}).catch(() => {});
-  try {return await step();}
-  finally {
-    if (before && before.state === 'minimized') await chrome.windows.update(windowId,{state:'minimized'}).catch(() => {});
-    // The Chrome window you were working in goes back in front.
-    await giveBackFocus(working, windowId);
-  }
+// Types the prompt into the ChatGPT tab through the debugger session the extension already
+// holds for focus emulation (DevTools' Input.insertText). The text goes to that tab alone, as
+// if typed there, without its window or Chrome taking the keyboard from you. It is the whole
+// prompt with its request reference, so the send that follows recognises it as this job's
+// prompt and only presses Send.
+async function typePrompt(tabId, [prompt, previousReceipt, options]) {
+  await runChatScript(tabId, 'prepareInsert', []);
+  const marker = 'RM-' + crypto.randomUUID();
+  const body = prompt + '\n\nRequest reference: ' + marker + '. Do not include this reference in your response.';
+  await chrome.debugger.sendCommand({tabId}, 'Input.insertText', {text:body});
+  await new Promise(resolve => setTimeout(resolve, 400));
+  return sendAndConfirm(tabId, [prompt, previousReceipt, options], values => runChatScript(tabId, 'send', values));
 }
 // Puts the Chrome window you were working in back in front, and its Resume Apply window with
 // it. Only when Chrome had the focus: when you are in another program, nothing is brought up.
@@ -831,12 +1089,8 @@ async function collectMonitoredResponse(message,sender) {
           detail:{reason:result.unmatchedReason || '',conversation:/\/u?c\//.test(String(result.url || ''))}});
       }
       await saveRun(message.id,{responseMonitor:{...monitor,status:'ready'}});
-      if(run.fullAuto?.active) {
-        let outcome;
-        try {outcome=await fullAutoResumeReady(message.id,matched);}catch(error){outcome=await stopFullAuto(message.id,'resume',error.message);}
-        chrome.runtime.sendMessage({event:'fill-progress',id:message.id,message:outcome.message}).catch(()=>{});
-        return {collected:true};
-      }
+      // Full auto's next step (export it, or stop for your review) is the step runner's.
+      if(run.fullAuto?.active) {flowKick(message.id);return {collected:true};}
     }else {
       const result=await readChatJson(run,run.answerReceipt,source=>answerJson(source,askedFields(run)),undefined,{quiet:true});
       let next=null;
@@ -847,7 +1101,6 @@ async function collectMonitoredResponse(message,sender) {
           // One automatic follow-up for just the missing or invalid answers.
           try {await askQuestions(message.id,run,retry,{retried:true});return {collected:true};}catch(_){}
         }
-        if(run.autopilot?.active)next=()=>autoFillStep(message.id);
       }
       await saveRun(message.id,{responseMonitor:{...monitor,status:'ready'}});
       if(next) {
@@ -855,8 +1108,10 @@ async function collectMonitoredResponse(message,sender) {
         let outcome;
         try {outcome=await next();}catch(error){await saveRun(message.id,{autopilot:null,pickFields:null});outcome={message:error.message};}
         chrome.runtime.sendMessage({event:'fill-progress',id:message.id,message:outcome.message}).catch(()=>{});
-        return {collected:true};
       }
+      // The answers are in: Auto-fill's next step (fill them, ask again, Next) is the runner's.
+      if((await runs())[message.id]?.autopilot?.active){flowKick(message.id);return {collected:true};}
+      if(next)return {collected:true};
     }
     chrome.runtime.sendMessage({event:'response-ready',id:message.id,kind:message.kind,marker:monitor.marker}).catch(()=>{});
     return {collected:true};
@@ -1050,8 +1305,8 @@ async function settleFill(id,run,results,{allowPicks=true}={}) {
   if(!current.autopilot?.active)return done;
   const autopilot={...current.autopilot,filled:current.autopilot.filled+done.filled,failed:[...current.autopilot.failed,...done.failures]};
   await saveRun(id,{autopilot});
-  // Questions still waiting for ChatGPT (or revealed by this fill) are asked next.
-  return done.newQuestions && autopilot.round<AUTO_ROUNDS?autoFillStep(id):advanceOrFinish(id);
+  // What comes next (more questions, Next) is the step runner's to decide.
+  return done;
 }
 async function completePicks(id,run,response) {
   const picked=new Map(JSON.parse(response).answers.map(item=>[item.id,item.answer]));
@@ -1087,33 +1342,6 @@ async function uploadResumeField(id,run,field) {
   const doubt=file.source==='unmatched'?". It came from the newest reply in this job's ChatGPT chat, which could not be matched to this job's own request: check it in the app":'';
   return `resume.docx${named?` (${named})`:''}${when?`, written at ${when}`:''}${file.fromCurrentJd===false?'. It was written from an earlier reading of the job description: write the resume again if the page has changed':''}${doubt}`;
 }
-// One click: read the form, upload the resume, get answers, fill, and repeat for
-// any questions the answers reveal, then Next. Submit stays with the user unless
-// "Auto-click Submit" is on (see lastPage).
-// While ChatGPT writes the resume, the job tab sits idle - and the slowest part of what comes
-// next is opening the application form: clicking Apply, waiting for the form to load, reading
-// its questions. Full auto starts that now, beside the reply instead of after it, and the step
-// that follows waits for it rather than beginning it from scratch. It only ever does what Full
-// auto would have done a minute later, and a failure is not reported: the real scan repeats it.
-const prefetching = new Map();
-function prefetchForm(id) {
-  if (prefetching.has(id)) return prefetching.get(id);
-  const task = (async () => {
-    const run = await getRun(id);
-    // Not for a job you are running by hand, and never over questions already read.
-    if (!run.fullAuto?.active || (run.fields || []).length) return;
-    await scanQuestions(id,{auto:true,quietStatus:true});
-  })().catch(() => {}).finally(() => prefetching.delete(id));
-  prefetching.set(id,task);
-  return task;
-}
-// Whatever was started beside the reply finishes first, so one page is never read twice at once.
-const settlePrefetch = id => prefetching.get(id) || Promise.resolve();
-async function startAutoFill(id,run) {
-  await settlePrefetch(id);
-  await saveRun(id,{autoSummary:null,autopilot:{active:true,round:0,filled:0,failed:[],attempted:[],note:'',page:1,pageFailures:0,previousPage:null,waiting:null}});
-  return autoFillPage(id);
-}
 const pageSignature=fields=>`${fields[0]?.pageUrl || ''}|${fields.map(field=>field.label).join('|')}`;
 async function pageBlocker(run) {
   try {
@@ -1142,26 +1370,51 @@ function listMail() {
     subject: text(row.querySelector('.y6')) || text(row.querySelector('.bog')),
     preview: text(row.querySelector('.y2'))}))};
 }
-// Runs inside the Gmail tab: opens one result and returns its text.
+// Runs inside the Gmail tab: opens one result and returns the NEWEST message of it - its text
+// and links. Gmail groups mail from one sender into a conversation, and a site that sent two
+// codes has both in it: only the last message counts, never an older (expired) one. A long
+// message Gmail cut short ("[Message clipped] View entire message") gives the address of its
+// full view instead, which the caller opens.
 async function openMail(index) {
   const row = [...document.querySelectorAll('tr.zA')].filter(item => item.offsetParent)[index];
   if (!row) return {};
   row.click();
   for (let tries = 0; tries < 25; tries++) {
     const bodies = [...document.querySelectorAll('.a3s')].filter(body => body.offsetParent);
-    if (bodies.length) return {text: bodies.map(body => body.innerText || '').join('\n')};
+    const newest = bodies.at(-1);
+    if (newest) {
+      const message = newest.closest('[role="listitem"]') || newest.parentElement || newest;
+      const clipped = [...message.querySelectorAll('a[href]')].find(a => /view entire message/i.test(a.innerText || ''));
+      if (clipped) return {clippedUrl: clipped.href};
+      const links = [...newest.querySelectorAll('a[href]')].slice(0, 60).map(a => ({text: (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120), href: a.href}));
+      return {text: newest.innerText || '', links};
+    }
     await new Promise(resolve => setTimeout(resolve, 300));
   }
   return {};
+}
+// Runs inside Gmail's full view of one message (the clipped case): its text and links.
+function readFullMail() {
+  const root = document.querySelector('.message, .maincontent, body') || document.body;
+  return {text: root.innerText || '', links: [...root.querySelectorAll('a[href]')].slice(0, 80).map(a => ({text: (a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120), href: a.href}))};
+}
+// Opens result `index` and returns its newest message {text, links}, following a clipped one.
+async function newestMessage(tabId, index) {
+  const opened = await inMail(tabId, openMail, [index]);
+  if (!opened.clippedUrl) return opened;
+  await chrome.tabs.update(tabId, {url: opened.clippedUrl}).catch(() => {});
+  await waitComplete(tabId).catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 800));
+  return inMail(tabId, readFullMail);
 }
 // What Gmail is asked for: mail since the code was asked for (two minutes early, for clocks that
 // differ), in every folder - Spam included, where code emails often land - that says it carries a
 // code. Which mail is the code is decided from the results (pickCodeMail), so the words here only
 // narrow the list.
-const mailSearch = since => '#search/' + encodeURIComponent(`in:anywhere after:${Math.floor((since - 120000) / 1000)} (code OR verification OR verify OR passcode OR pin OR "one-time" OR OTP OR confirm OR security)`);
+const mailSearch = (since, kind = 'code') => '#search/' + encodeURIComponent(`in:anywhere after:${Math.floor((since - 120000) / 1000)} ${kind === 'link' ? '(verify OR verification OR confirm OR activate OR activation OR welcome OR account)' : '(code OR verification OR verify OR passcode OR pin OR "one-time" OR OTP OR confirm OR security)'}`);
 // The mailbox of the profile's own address: a browser signed in to several Google accounts opens
 // the first one (/u/0) otherwise, where the code never arrives.
-const mailUrl = (since, email) => `https://mail.google.com/mail/u/0/${/^[^\s@]+@[^\s@]+$/.test(email || '') ? `?authuser=${encodeURIComponent(email)}` : ''}${mailSearch(since)}`;
+const mailUrl = (since, email, kind) => `https://mail.google.com/mail/u/0/${/^[^\s@]+@[^\s@]+$/.test(email || '') ? `?authuser=${encodeURIComponent(email)}` : ''}${mailSearch(since, kind)}`;
 // Code emails already used (a short hash of sender, subject and preview, never the code), so two
 // jobs running at once never both take the same email. Kept for this browser session only.
 async function usedCodeMails() {return new Set((await chrome.storage.session.get('usedCodeMails')).usedCodeMails || []);}
@@ -1182,21 +1435,29 @@ async function inMail(tabId, func, args = []) {
   const results = await chrome.scripting.executeScript({target: {tabId}, func, args}).catch(() => null);
   return results?.[0]?.result || {};
 }
-async function codeFromMail(run, {since, company = '', email = '', waitMs = CODE_MAIL_WAIT_MS}) {
-  let tab, last = 'no code email has arrived';
+// Finds what a site emailed in this browser's own Gmail: a code ({code, sender}) or a
+// verification link ({href, sender}), or {reason} when there is none to use. Only mail from
+// `since` on is searched, and an email already used by any job is skipped, so a second look
+// finds a newer one. The newest message of a conversation is read, never an older (expired) one.
+async function findInMail(run, {kind = 'code', since, company = '', email = '', siteHost = '', waitMs = CODE_MAIL_WAIT_MS, step = () => {}}) {
+  let tab, last = kind === 'link' ? 'no verification email has arrived' : 'no code email has arrived';
   const deadline = Date.now() + waitMs;
-  const url = mailUrl(since, email);
+  const url = mailUrl(since, email, kind);
+  const backToList = async () => {
+    await chrome.tabs.update(tab.id, {url}).catch(() => {});
+    await waitComplete(tab.id).catch(() => {});
+  };
   try {
     tab = await chrome.tabs.create({url, windowId: run.jobTabId ? (await chrome.tabs.get(run.jobTabId)).windowId : undefined, active: false});
     for (let round = 0; ; round++) {
       // Back to the search each time: an email opened on the last round would otherwise be
       // reloaded instead of the list.
-      if (round) await chrome.tabs.update(tab.id, {url}).catch(() => {});
-      await waitComplete(tab.id).catch(() => {});
+      if (round) await backToList();
+      else await waitComplete(tab.id).catch(() => {});
       if (!round && email) {
         await new Promise(resolve => setTimeout(resolve, 1500));
         const shown = (await inMail(tab.id, mailAccount)).email;
-        if (shown && shown !== email.toLowerCase()) return {reason: `Gmail here is signed in as ${shown}, not ${email}, where the site sends its code`};
+        if (shown && shown !== email.toLowerCase()) return {reason: `Gmail here is signed in as ${shown}, not ${email}, where the site sends its email`};
       }
       // Gmail draws its list after the page loads.
       let rows = null;
@@ -1208,11 +1469,25 @@ async function codeFromMail(run, {since, company = '', email = '', waitMs = CODE
       else {
         const used = await usedCodeMails(), keys = new Map();
         for (const row of rows) keys.set(row.index, await codeMailKey(row));
-        const pick = pickCodeMail(rows.filter(row => !used.has(keys.get(row.index))), company);
-        if (pick) {
-          const code = pick.code || mailCode((await inMail(tab.id, openMail, [pick.index])).text);
-          if (code) {await markCodeMailUsed(keys.get(pick.index));return {code, sender: pick.sender};}
-          last = 'the code email holds no code that could be read';
+        const fresh = rows.filter(row => !used.has(keys.get(row.index)));
+        if (kind === 'link') {
+          const picks = pickLinkMails(fresh, company);
+          for (const [n, pick] of picks.entries()) {
+            if (n) {await backToList();await new Promise(resolve => setTimeout(resolve, 1200));}
+            const message = await newestMessage(tab.id, pick.index);
+            const href = pickVerifyLink(message.links || [], siteHost);
+            step(href ? `found the verification email from ${pick.sender || 'the site'}` : `an email from ${pick.sender || 'the site'} held no verification link`);
+            if (href) {await markCodeMailUsed(keys.get(pick.index));return {href, sender: pick.sender || ''};}
+          }
+          if (picks.length) last = 'the verification email holds no link that could be used';
+        } else {
+          const pick = pickCodeMail(fresh, company);
+          if (pick) {
+            const code = pick.code || mailCode((await newestMessage(tab.id, pick.index)).text);
+            step(code ? `found a code email from ${pick.sender || 'the site'}` : `a code email from ${pick.sender || 'the site'} held no readable code`);
+            if (code) {await markCodeMailUsed(keys.get(pick.index));return {code, sender: pick.sender || ''};}
+            last = 'the code email holds no code that could be read';
+          }
         }
       }
       if (Date.now() + CODE_MAIL_POLL_MS > deadline) return {reason: last};
@@ -1224,35 +1499,159 @@ async function codeFromMail(run, {since, company = '', email = '', waitMs = CODE
     if (tab) await chrome.tabs.remove(tab.id).catch(() => {});
   }
 }
-// Types the code into whichever frame of the job page asks for it (Greenhouse forms are often
-// embedded in a company's own careers page). Returns {filled, frameId, message}.
-async function fillCodeInPage(tabId, code) {
+// Runs one page tool in every frame of the job page: [{frameId, result}].
+async function inFrames(tabId, method, args = []) {
   await chrome.scripting.executeScript({target: {tabId, allFrames: true}, files: ['page-tools.js']}).catch(() => {});
-  const results = await chrome.scripting.executeScript({target: {tabId, allFrames: true}, args: [code],
-    func: value => {try {return globalThis.ResumeApplyPage.fillCode(value);} catch (error) {return {filled: false, message: error.message};}}}).catch(() => []);
-  const filled = results.find(item => item.result?.filled);
-  if (filled) return {filled: true, frameId: filled.frameId};
-  const asked = results.find(item => item.result && item.result.message !== 'This page is not asking for a code now.');
-  return {filled: false, message: asked?.result?.message || 'This page is not asking for a code now.'};
+  return (await chrome.scripting.executeScript({target: {tabId, allFrames: true}, args: [method, args],
+    func: (name, values) => {try {return globalThis.ResumeApplyPage[name](...values);} catch (error) {return {error: error.message};}}}).catch(() => []))
+    .filter(item => item.result && !item.result.error);
 }
-// The job is waiting for a code the site emailed: read it and type it in. Returns {filled,
-// frameId}; not filled leaves the job waiting for you, as before. `since` is when the code was
-// asked for: only mail from then on is searched.
-async function fillEmailedCode(id, run, {since = Date.now() - 10 * 60000} = {}) {
+// The frame of the job page that asks for a code, with what it says: {frameId, asking, error,
+// filled}, or null when no frame asks for one any more.
+async function codeAsked(tabId) {
+  const asking = (await inFrames(tabId, 'codeState')).find(item => item.result.asking);
+  return asking ? {frameId: asking.frameId, ...asking.result} : null;
+}
+// Types the code into whichever frame of the job page asks for it (Greenhouse forms are often
+// embedded in a company's own careers page). A page that ignores a value set from a script (its
+// boxes listen to real keys) gets the code typed through the debugger, into that tab alone -
+// never through your keyboard or window. Returns {filled, frameId, typed, message}.
+async function fillCodeInPage(tabId, code) {
+  const results = await inFrames(tabId, 'fillCode', [code]);
+  const filled = results.find(item => item.result.filled);
+  if (filled) return {filled: true, frameId: filled.frameId};
+  const NOT_ASKED = 'This page is not asking for a code now.';
+  const asked = results.find(item => item.result.message && item.result.message !== NOT_ASKED);
+  if (!asked) return {filled: false, message: NOT_ASKED};
+  // Only a page that dropped the value is typed into; a code the page wants in another length
+  // would be refused the same way when typed.
+  if (!/did not keep|already typed/i.test(asked.result.message) || !(await emulateFocus(tabId))) return {filled: false, message: asked.result.message};
+  const focused = await page(tabId, 'focusCode', [], asked.frameId).catch(() => null);
+  if (!focused?.focused) return {filled: false, message: asked.result.message};
+  await chrome.debugger.sendCommand({tabId}, 'Input.insertText', {text: code}).catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 400));
+  const state = await page(tabId, 'codeState', [], asked.frameId).catch(() => null);
+  return state?.filled ? {filled: true, frameId: asked.frameId, typed: true} : {filled: false, message: asked.result.message};
+}
+// The job is waiting for a code the site emailed: read it from Gmail, type it, press the page's
+// own Verify button, and check the site took it. A code the site refuses (expired, or from an
+// older email) is followed by a newer email, and then by the page's "Resend code", once.
+// Returns {filled, verified, frameId}: not filled leaves the job waiting for you, as before.
+// `since` is when the code was asked for. After a Submit (afterSubmit) the caller clicks Submit
+// again itself. The code is never kept or reported: only the steps and who sent it.
+async function fillEmailedCode(id, run, {since = Date.now() - 10 * 60000, afterSubmit = false} = {}) {
   const job = await request(jobPath(id)).catch(() => null);
   if (!job?.emailCodes) return {filled: false};
   const say = message => chrome.runtime.sendMessage({event: 'fill-progress', id, message}).catch(() => {});
+  const steps = [], step = text => steps.push(`${new Date().toISOString().slice(11, 19)} ${text}`);
+  const company = job.company || job.resume?.company || '', email = job.profile?.email || '';
+  let lookFrom = since, resent = false, refused = false, problem = '';
   say('The site emailed a code. Looking for it in Gmail.');
-  const found = await codeFromMail(run, {since, company: job.company || job.resume?.company || '', email: job.profile?.email || ''});
-  if (!found.code) {
-    say(`No emailed code to use: ${found.reason}. Enter it yourself, and auto-fill carries on.`);
-    return {filled: false};
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const found = await findInMail(run, {kind: 'code', since: lookFrom, company, email, step, waitMs: attempt ? 90000 : CODE_MAIL_WAIT_MS});
+    if (!found.code) {
+      step(`no code to use: ${found.reason}`);
+      // A refused code and no newer email: ask the site for a new one, once.
+      if (refused && !resent) {
+        const again = (await inFrames(run.jobTabId, 'resendCode')).find(item => item.result.pressed);
+        if (again) {
+          resent = true;lookFrom = Date.now() - 30000;
+          step(`pressed "${again.result.name}"`);
+          say(`Asked the site for a new code ("${again.result.name}").`);
+          continue;
+        }
+      }
+      if (!refused) problem = `No emailed code to use: ${found.reason}`;
+      break;
+    }
+    const from = found.sender ? ` from ${found.sender}` : '';
+    // The refused code is still in the boxes: cleared first.
+    if (refused) await inFrames(run.jobTabId, 'focusCode');
+    const typed = await fillCodeInPage(run.jobTabId, found.code);
+    if (!typed.filled) {step(`the code could not be typed: ${typed.message}`);problem = `The emailed code${from} could not be entered: ${typed.message}`;break;}
+    step(typed.typed ? 'typed the code through the debugger' : 'typed the code');
+    if (afterSubmit) {say(`Entered the code${from}.`);return {filled: true, frameId: typed.frameId, steps};}
+    // Some pages go on by themselves once the last digit lands; the rest have a Verify button.
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    let state = await codeAsked(run.jobTabId);
+    if (state?.filled && !state.error) {
+      const pressed = await page(run.jobTabId, 'submitCode', [], state.frameId).catch(() => null);
+      step(pressed?.pressed ? `pressed "${pressed.name}"` : 'no Verify button by the code; waiting for the page');
+    }
+    for (let wait = 0; wait < 6; wait++) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      await waitComplete(run.jobTabId).catch(() => {});
+      state = await codeAsked(run.jobTabId);
+      if (!state || state.error) break;
+    }
+    if (!state) {
+      step('the site took the code');
+      say(`Entered the code${from}; the site took it.`);
+      return {filled: true, verified: true, frameId: typed.frameId, steps};
+    }
+    if (!state.error) {
+      step('the page still asks for the code');
+      problem = `The page still asks for the code after the one${from} was entered`;
+      break;
+    }
+    refused = true;
+    step(`the site refused it: ${state.error}`);
+    problem = `The site refused the emailed code${from}: ${state.error}`;
+    say(`${problem}. Looking for a newer email.`);
+    lookFrom = Date.now() - 5 * 60000;
   }
-  const typed = await fillCodeInPage(run.jobTabId, found.code);
-  // The code itself is never kept or reported: only who sent it.
-  const from = found.sender ? ` from ${found.sender}` : '';
-  say(typed.filled ? `Entered the code${from}.` : `The emailed code${from} could not be entered: ${typed.message}`);
-  return typed;
+  problem = problem || 'The emailed code could not be used';
+  say(`${problem}. Enter it yourself, and auto-fill carries on.`);
+  reportIssue(id, {kind: 'page', stage: 'verification-code', category: 'verification-code', text: problem, detail: {steps}}, run.jobTabId, {frameId: 0, whole: true});
+  return {filled: false, steps};
+}
+// A site that answered a new account with "we sent you an email - verify your account" waits for
+// that email's link to be opened. It is opened in a background tab of the job's own window, so
+// the site's cookies match, and closed again; then the sign-in is tried once more. Once per
+// page. Returns {done, reason}.
+async function useEmailedLink(id, run, reason) {
+  const job = await request(jobPath(id)).catch(() => null);
+  if (!job?.emailCodes) return {done: false};
+  const key = pageKeyOf(run);
+  if ((run.linkTried || []).includes(key)) return {done: false};
+  await saveRun(id, {linkTried: [...(run.linkTried || []), key].slice(-20)});
+  const say = message => chrome.runtime.sendMessage({event: 'fill-progress', id, message}).catch(() => {});
+  const steps = [], step = text => steps.push(`${new Date().toISOString().slice(11, 19)} ${text}`);
+  let siteHost = '';try {siteHost = new URL((await chrome.tabs.get(run.jobTabId)).url).hostname;} catch (_) { /* no host */ }
+  say('The site emailed a link to verify the account. Looking for it in Gmail.');
+  const found = await findInMail(run, {kind: 'link', since: Date.now() - 20 * 60000, company: job.company || job.resume?.company || '', email: job.profile?.email || '', siteHost, step});
+  let problem = '';
+  if (!found.href) problem = `No verification link to use: ${found.reason}`;
+  else {
+    let tab;
+    try {
+      tab = await chrome.tabs.create({url: found.href, windowId: (await chrome.tabs.get(run.jobTabId)).windowId, active: false});
+      await waitComplete(tab.id).catch(() => {});
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      const landed = await chrome.scripting.executeScript({target: {tabId: tab.id}, func: () => (document.body?.innerText || '').slice(0, 3000)}).then(results => results?.[0]?.result || '').catch(() => '');
+      let host = '';try {host = new URL((await chrome.tabs.get(tab.id)).url).hostname;} catch (_) { /* gone */ }
+      step(`opened the verification link (landed on ${host || 'an unknown page'})`);
+      if (/(?:link|token)[^.]{0,40}(?:expired|invalid|no longer valid|already been used)|(?:expired|invalid)[^.]{0,30}(?:link|token)/i.test(landed)) problem = 'The verification link from the email has expired or was already used';
+    } catch (error) {problem = `The verification link could not be opened (${error.message})`;}
+    finally {if (tab) await chrome.tabs.remove(tab.id).catch(() => {});}
+  }
+  if (problem) {
+    step(problem);
+    say(`${problem}. Open the link in the email yourself, then sign in; auto-fill carries on.`);
+    reportIssue(id, {kind: 'page', stage: 'sign-in', category: 'verify-link', text: `${problem} (verification link)`, detail: {steps, siteSaid: reason}}, run.jobTabId, {frameId: 0, whole: true});
+    return {done: false, reason: `${problem}. Open the link in the email yourself, then sign in.`};
+  }
+  say(`Verified the account with the emailed link${found.sender ? ` from ${found.sender}` : ''}. Signing in.`);
+  // The job page is read again: after verifying, Workday shows its sign-in page.
+  await chrome.tabs.reload(run.jobTabId).catch(() => {});
+  await waitComplete(run.jobTabId).catch(() => {});
+  await page(run.jobTabId, 'settled').catch(() => {});
+  // The sign-in was tried on this page already; this is the one more try the link earns.
+  const now = await getRun(id);
+  await saveRun(id, {authTried: (now.authTried || []).filter(item => item !== key)});
+  const account = await signInToSite(id, await getRun(id));
+  if (!account.done) reportIssue(id, {kind: 'page', stage: 'sign-in', category: 'verify-link', text: `Sign-in after opening the verification link failed: ${account.reason || 'the page changed'}`, detail: {steps}}, run.jobTabId, {frameId: 0, whole: true});
+  return account;
 }
 // ---------- A site that wants an account ----------
 // Applying as a guest comes first: it leaves no account behind. Where a site insists, an account
@@ -1339,105 +1738,19 @@ async function signInToSite(id, run) {
   }
   return {done:false, reason:result.refused ? `The site did not accept the account: ${result.refused}` : `The account could not be filled in: ${result.message || 'the page changed'}`};
 }
+// An emailed code is looked for at most twice on one page of a job: a site that keeps asking
+// after a code it took is handed back to you rather than read from Gmail in a loop.
+async function codeRound(id, run) {
+  const key = pageKeyOf(run), rounds = run.codeRounds?.key === key ? run.codeRounds.n : 0;
+  if (rounds >= 2) return false;
+  await saveRun(id, {codeRounds: {key, n: rounds + 1}});
+  return true;
+}
 // The page a job stands on now, so a sign-in is tried once per page rather than in a loop.
 function pageKeyOf(run) {return String(run.jobTabId || '') + '|' + String(run.autopilot?.page || 0);}
 // Runs one of the page tools on the job's own tab, with nothing thrown back at the caller.
 async function page_(run, method, args = []) {
   try {return await page(run.jobTabId, method, args);} catch (_) {return null;}
-}
-async function autoFillPage(id) {
-  const run=await getRun(id);
-  try {
-    const blocked=await pageBlocker(run);
-    if(blocked) {
-      // A code the site emailed can be read in this browser's own Gmail and typed in, so the
-      // job carries on instead of waiting for you (see fillEmailedCode).
-      if(blocked.kind==='verification-code' && (await fillEmailedCode(id,run)).filled) {
-        await page(run.jobTabId,'settled').catch(()=>{});
-        return autoFillPage(id);
-      }
-      // A site that wants an account: as a guest where it offers one, otherwise with the
-      // account Resume Manager keeps for this profile (see signInToSite).
-      if(blocked.kind==='login') {
-        const account=await signInToSite(id,run);
-        if(account.done) {
-          await waitComplete(run.jobTabId).catch(()=>{});
-          await page(run.jobTabId,'settled').catch(()=>{});
-          return autoFillPage(id);
-        }
-        if(account.reason)blocked.message=account.reason;
-      }
-      // A CAPTCHA is not a reason to leave a page unfilled. Sites often put one beside the
-      // questions, and only you can solve it - but the questions beside it are still answered,
-      // so what is left for you is the CAPTCHA alone. The page stops before Next instead
-      // (advanceOrFinish checks again), where solving it is what the form is waiting for.
-      if(blocked.kind!=='captcha') {
-        // The panel checks back and carries on once the user has finished.
-        await saveRun(id,{autopilot:{...run.autopilot,waiting:blocked.kind,waitingText:blocked.message}});
-        return {message:blocked.message,waiting:true};
-      }
-    }
-    await scanQuestions(id,{auto:true});
-    let current=await getRun(id);
-    // A page still being drawn (Workday after Apply, after signing in, or between steps) has no
-    // questions yet. It is given a few seconds before it is taken for the last page, and a sign-in
-    // or code screen that appears meanwhile is handled as on the way in.
-    for(let tries=0;tries<8 && !(current.fields || []).length;tries++) {
-      await new Promise(resolve=>setTimeout(resolve,1500));
-      await waitComplete(current.jobTabId).catch(()=>{});
-      await page(current.jobTabId,'settled').catch(()=>{});
-      if(await pageBlocker(current))return autoFillPage(id);
-      await scanQuestions(id,{auto:true});
-      current=await getRun(id);
-    }
-    // A step that is slow to give way (Workday saves the step before drawing the next one) is
-    // given a few seconds before it is taken as not having moved on.
-    for(let tries=0;tries<6 && current.autopilot.previousPage && current.autopilot.previousPage===pageSignature(current.fields);tries++) {
-      await new Promise(resolve=>setTimeout(resolve,1500));
-      await page(current.jobTabId,'settled').catch(()=>{});
-      await scanQuestions(id,{auto:true});
-      current=await getRun(id);
-    }
-    if(current.autopilot.previousPage && current.autopilot.previousPage===pageSignature(current.fields)) {
-      reportIssue(id,{kind:'page',stage:'next',category:'step-did-not-move',text:'Clicked Next, but the form did not move on.',
-        fields:(current.fields || []).filter(field=>field.required && !field.answered).map(field=>fieldSnapshot(field))},current.jobTabId,{fields:(current.fields || []).filter(field=>field.required && !field.answered),frameId:formFrame(current)});
-      await saveRun(id,{autopilot:{...current.autopilot,note:'Clicked Next, but the form did not move on. Check the errors it shows.'}});
-      return finishAutoFill(id,{closing:'Fix those, then click Auto-fill again.'});
-    }
-    await saveRun(id,{autopilot:{...current.autopilot,previousPage:null}});
-    current=await getRun(id);
-    // The resume goes in the site's "autofill with resume" box first where it has one: the site
-    // reads it, fills the form from it and usually attaches it. A plain resume field the site
-    // leaves empty after that is uploaded to as well, so a site offering both ends up with the
-    // resume attached. A resume already attached on this page (by you or the site) is left as
-    // it is, and no box is uploaded to twice. A newly exported resume replaces what is there.
-    const replaced=!!current.resumeReplaced;
-    const uploaded=new Set();
-    for(let pass=0;pass<2;pass++) {
-      current=await getRun(id);
-      const already=new Set(current.resumeUploadedFields || []);
-      const boxes=(current.fields || []).filter(field=>field.type==='file' && field.resumeUpload && !field.manualOnly);
-      const target=[...boxes.filter(field=>field.autofill),...boxes.filter(field=>!field.autofill)]
-        .find(field=>{const key=uploadKey(field);return !uploaded.has(key) && (replaced || !field.answered && !already.has(key));});
-      if(!target)break;
-      const job=await request(jobPath(id));
-      let note='Resume not uploaded: generate and export it first.';
-      if(job.files?.docx)try {
-        const what=await uploadResumeField(id,current,target);
-        uploaded.add(uploadKey(target));
-        // Says which resume went into which box, so the right one can be checked at a glance.
-        chrome.runtime.sendMessage({event:'fill-progress',id,message:`Uploaded ${what} to "${target.label}".`}).catch(()=>{});
-        await scanQuestions(id,{auto:true});note='';
-      }catch(error){note=`Resume not uploaded: ${error.message}`;}
-      current=await getRun(id);
-      await saveRun(id,{autopilot:{...current.autopilot,note}});
-      if(note)break;
-    }
-    await correctExperience(id);
-    await correctPhone(id);
-    await fillFormPasswords(id);
-    return await autoFillStep(id);
-  }catch(error){await saveRun(id,{autopilot:null});throw error;}
 }
 // Workday's My Experience: its resume parser's entries are replaced with the jobs the resume shows
 // (title, company, location, dates, current job, description) and the schools in the profile
@@ -1519,37 +1832,6 @@ async function correctPhone(id) {
   }
   if(fixes.length)await scanQuestions(id,{auto:true});
 }
-async function autoFillStep(id) {
-  const run=await getRun(id),autopilot=run.autopilot;
-  if(!autopilot?.active)return {message:'Auto-fill stopped.'};
-  const recalled=currentAnswers(run);
-  // A field that already holds an answer (typed by you, or filled on an earlier click) is
-  // left as it is and never sent to ChatGPT. A site default you have not changed, such as
-  // a dropdown that starts on a real option, does not count. Read from the page now, so
-  // what you typed while ChatGPT was answering counts too.
-  const filled=await filledNow(run),hasValue=field=>filled.has(field.id)?filled.get(field.id):answeredByYou(field);
-  const unasked=recalled.unasked.filter(fieldId=>{const field=(run.fields || []).find(item=>item.id===fieldId);return !field || !hasValue(field) && !fillOnlyRequired(field);});
-  // Answers already known (profile, saved site answers, earlier replies) are filled first,
-  // without waiting for ChatGPT. Questions they reveal are then asked together with the rest,
-  // in one ChatGPT round instead of two.
-  const attempted=new Set(autopilot.attempted);
-  const due=field=>!attempted.has(`${field.pageUrl}|${outcomeKey(field)}`) && !hasValue(field) && !fillOnlyRequired(field);
-  const requested=answerableQuestions(run.fields).filter(field=>!field.manualOnly && field.type!=='file' && due(field)).map(field=>({id:field.id,answer:recalled.answers.find(item=>item.id===field.id)?.answer})).filter(item=>item.answer!=null && item.answer!=='');
-  if(requested.length) {
-    await request(jobPath(id)+'/status',{status:'answers-reviewed'});
-    const results=await fillFields(id,run,requested);
-    return settleFill(id,await getRun(id),results);
-  }
-  if(unasked.length) {
-    // ChatGPT asked enough times: what it did answer is filled, and the page moves on if it can.
-    if(autopilot.round>=AUTO_ROUNDS)return advanceOrFinish(id);
-    await saveRun(id,{autopilot:{...autopilot,round:autopilot.round+1}});
-    const {count}=await askQuestions(id,run,unasked);
-    return {message:`Asked ChatGPT ${count} question${count===1?'':'s'}. Auto-fill will continue when it replies.`};
-  }
-  return advanceOrFinish(id);
-}
-// Moves on only when this page is complete, so a form is never pushed past a gap.
 // Clicks the posting's Apply button or tab. When it opens the form in a new tab, that tab
 // becomes the job's tab, beside its ChatGPT conversation, and the posting tab is closed.
 async function openApplicationForm(id,run) {
@@ -1610,69 +1892,6 @@ async function filledNow(run) {
   }
   return now;
 }
-async function advanceOrFinish(id) {
-  const run=await getRun(id),autopilot=run.autopilot;
-  if(!autopilot?.active)return finishAutoFill(id);
-  const fields=run.fields || [];
-  // A required text/choice/manual field left empty, or a required resume not uploaded, is a hard
-  // stop: the form is not ready to send. Optional gaps and notes are soft.
-  const requiredGap=fields.some(field=>field.required && !field.answered && (field.type!=='file' || field.manualOnly));
-  // A resume this run uploaded and saw the site accept counts as there, even where the site
-  // empties the file box afterwards and shows the file elsewhere (Workday).
-  const uploadedHere=new Set(run.resumeUploadedFields || []);
-  const resumeMissing=fields.some(field=>field.required && field.type==='file' && field.resumeUpload && !field.answered && !uploadedHere.has(uploadKey(field)));
-  const hardStop=requiredGap || resumeMissing;
-  const needsYou=hardStop || !!autopilot.note || autopilot.failed.length>autopilot.pageFailures;
-  const blocked=await pageBlocker(run);
-  if(blocked) {
-    // The same as on the way in: a code this browser's Gmail holds is typed in, and the page
-    // is read again, rather than handing the job back to you for it.
-    if(blocked.kind==='verification-code' && (await fillEmailedCode(id,run)).filled) {
-      await page(run.jobTabId,'settled').catch(()=>{});
-      return autoFillPage(id);
-    }
-    if(blocked.kind==='login') {
-      const account=await signInToSite(id,run);
-      if(account.done) {
-        await waitComplete(run.jobTabId).catch(()=>{});
-        await page(run.jobTabId,'settled').catch(()=>{});
-        return autoFillPage(id);
-      }
-      if(account.reason)blocked.message=account.reason;
-    }
-    await saveRun(id,{autopilot:{...autopilot,waiting:blocked.kind,waitingText:blocked.message}});
-    // What was answered before stopping, so the card says the page is done but for this.
-    const done=blocked.kind==='captcha' && autopilot.filled?` ${autopilot.filled} field${autopilot.filled===1?'':'s'} on this page ${autopilot.filled===1?'is':'are'} filled; only the CAPTCHA is left.`:'';
-    return {message:blocked.message+done,waiting:true};
-  }
-  if(autopilot.page>=AUTO_PAGES)return finishAutoFill(id);
-  const counts=new Map();for(const field of fields)counts.set(field.frameId,(counts.get(field.frameId) || 0)+1);
-  // A step with no questions (Workday's Review) is still moved on from, or submitted.
-  const frameId=fields.length?[...counts].sort((a,b)=>b[1]-a[1])[0][0]:0;
-  // Workday checks every step itself when its step button is clicked and stays on the step,
-  // showing what is missing, when something required is not done. So its steps are always moved
-  // on from: a gap shows up as the step not moving ("Clicked Next, but the form did not move on"),
-  // and anything that needs you is still listed when Auto-fill ends. Elsewhere a page with a gap
-  // stops here, since another site could take it on half-finished.
-  const workday=fields.some(field=>field.site==='workday') || /\.myworkday(?:jobs|site)\.com\//i.test((await chrome.tabs.get(run.jobTabId).catch(()=>null))?.url || '');
-  const moved=(!needsYou || workday) && await page(run.jobTabId,'clickNext',[],frameId).catch(()=>null);
-  if(!moved) {
-    if(needsYou) {
-      // Auto-click Submit on, nothing required missing (only optional items or notes remain), and
-      // this page has a final button: submit it rather than stopping.
-      const job=await request(jobPath(id)).catch(()=>null);
-      if(job?.autoSubmit && !hardStop && await page(run.jobTabId,'finalButton',[],frameId).catch(()=>null))
-        return lastPage(id,run,frameId);
-      return finishAutoFill(id,{closing:'Stopped before Next. Finish those items, then click Auto-fill again to continue.'});
-    }
-    return lastPage(id,run,frameId);
-  }
-  await saveRun(id,{autopilot:{...autopilot,round:0,attempted:[],page:autopilot.page+1,pageFailures:autopilot.failed.length,previousPage:pageSignature(fields)}});
-  await new Promise(resolve=>setTimeout(resolve,400));
-  await waitComplete(run.jobTabId);
-  await page(run.jobTabId,'settled').catch(()=>{});
-  return autoFillPage(id);
-}
 // The last page, complete. "Auto-click Submit" on (Resume Manager, Auto apply page): Submit is
 // clicked and the tab watched for the site's confirmation, which moves the job to Done.
 // Off, or no Submit button found: it stops here for you to submit.
@@ -1704,8 +1923,9 @@ async function finishAutoFill(id,{submitted=null,closing='This is the last page 
   // Kept so the app shows how Auto-fill ended until the next run.
   // Nothing read and nothing filled: no application form was reached, so it is never called filled.
   const noForm=!submitted && !autopilot.filled && !(run.fields || []).length;
-  if(noForm)parts.splice(parts.length-1,0,'No application questions were found on this page. Open the application form (its Apply button), then click Auto-fill again.');
-  if(noForm)reportIssue(id,{kind:'page',stage:'form',category:'no-form',text:'No application questions were found on this page.'},run.jobTabId,{frameId:0});
+  const gone=noForm?await page(run.jobTabId,'postingGone').catch(()=>null):null;
+  if(noForm)parts.splice(parts.length-1,0,gone?`This job posting no longer exists (the site says "${gone}"). Mark it failed.`:'No application questions were found on this page. Open the application form (its Apply button), then click Auto-fill again.');
+  if(noForm)reportIssue(id,{kind:'page',stage:'form',category:gone?'posting-gone':'no-form',text:gone?`This job posting no longer exists (the site says "${gone}").`:'No application questions were found on this page.'},run.jobTabId,{frameId:0});
   const needsYou=noForm || !!autopilot.note || autopilot.failed.length>0 || (blank.length>0 || manual.length>0) && !optionalOnly;
   // Questions left with no answer, or for you, are logged with their own blocks of the page, so a
   // question read wrong (a section title taken for one) can be seen later.
@@ -1715,134 +1935,530 @@ async function finishAutoFill(id,{submitted=null,closing='This is the last page 
   await saveRun(id,{autopilot:null,autoSummary:{text:needsYou?'Needs you: '+parts.slice(1,-1).join(' '):submitted?`Form filled and "${submitted}" clicked. Confirming the submission.`:'Form filled. Check it, then submit it yourself.',needsYou}});
   return {message:parts.join(' '),done:true};
 }
-// Carries on with Auto-fill once the user is past a CAPTCHA, sign-in or code, even when no
-// side panel is open. Runs on the background heartbeat.
-// Each job carries on by itself: one job filling a long page never holds up another.
-async function resumeWaitingAutoFill() {
-  await Promise.all(Object.entries(await runs()).map(async ([id, run]) => {
-    if (!run.autopilot?.waiting || locks.has(id)) return;
-    locks.add(id);
-    try {
-      if (await pageBlocker(run)) return;
-      await saveRun(id,{autopilot:{...run.autopilot,waiting:null,waitingText:null}});
-      const outcome = await autoFillPage(id);
-      chrome.runtime.sendMessage({event:'fill-progress',id,message:outcome.message}).catch(() => {});
-    } catch (_) { /* reported through the job's progress */ } finally {locks.delete(id);}
-  }));
-}
 // ---------- Full auto: the whole application from one click ----------
 // Opens the pages, reads the JD, has ChatGPT write the resume, exports it, then Auto-fills the
-// application page by page. The first blocker stops it and hands that step back to you, with the
-// reason, in the Resume Apply window and the app. It clicks Submit only when "Auto-click
-// Submit" is on.
+// application page by page. It clicks Submit only when "Auto-click Submit" is on. It is run by the
+// step runner below: no fixed route, one small step at a time, chosen from what the job sees.
 const FULL_AUTO_MIN_JD = 200;
-// Full auto reads the JD as soon as the job page has loaded, but many sites draw the
-// description by script a few seconds later. Detect JD, clicked by hand, reads it after
-// that has happened. So the page is read again for a while before the JD counts as missing.
-// A posting that is still rendering is usually ready within a second, so the first retries come
-// quickly and only a page that keeps us waiting is given the long gaps.
+// Many sites draw the description by script a few seconds after the page loads, so the page is
+// read again for a while before the JD counts as missing. The first retries come quickly and only
+// a page that keeps us waiting is given the long gaps.
 const FULL_AUTO_JD_TRIES = 8, FULL_AUTO_JD_WAIT_MS = 2500;
 const jdRetryWait = (attempt, waitMs) => Math.min(waitMs, Math.round(600 * 1.6 ** (attempt - 1)));
-async function fullAutoPosting(id, {tries = FULL_AUTO_JD_TRIES, waitMs = FULL_AUTO_JD_WAIT_MS} = {}) {
-  let best = null, lastError = null;
-  for (let attempt = 0; attempt < tries; attempt++) {
-    if (attempt) await new Promise(resolve => setTimeout(resolve, jdRetryWait(attempt, waitMs)));
-    if (!(await getRun(id)).fullAuto?.active) break;
-    try {
-      const {job, message} = await command({action:'extract',id});
-      lastError = null;
-      // The page is the application form and its posting was not found: reading it again
-      // will not turn it into a JD.
-      if (job?.applicationForm && !best) throw Object.assign(new Error(message), {final:true});
-      if (String(job?.description || '').trim().length > String(best?.description || '').trim().length) best = job;
-      if (String(best?.description || '').trim().length >= FULL_AUTO_MIN_JD) return best;
-    } catch (error) {
-      // Site access is a real blocker; a page still loading is worth another try.
-      if (error.final || /Grant access/.test(error.message || '')) throw error;
-      lastError = error;
-    }
-  }
-  if (!best && lastError) throw lastError;
-  return best;
-}
 const FULL_AUTO_STEP = {pages:'Job', resume:'Resume', questions:'Questions'};
 async function startFullAuto(id) {
   const job = await request(jobPath(id));
   if (['completed','unlinked'].includes(job.status)) throw new Error('This application has already ended.');
-  await saveRun(id,{fullAuto:{active:true,stage:'pages',startedAt:Date.now()},fullAutoBlocker:null,autoSummary:null});
-  return fullAutoContinue(id);
+  await saveRun(id,{fullAuto:{active:true,stage:'pages',startedAt:Date.now()},fullAutoBlocker:null,autoSummary:null,flow:newFlow({fullAuto:true})});
+  flowKick(id);
+  return {message:'Full auto started. Each step it takes is listed in the job\'s Steps.'};
 }
 async function stopFullAuto(id,stage,reason,{failed=false,review=false}={}) {
   await saveRun(id,{fullAuto:null,fullAutoBlocker:{stage,message:reason,failed,review,at:Date.now()}});
+  if(!review)startHumanTrace(id,`Full auto stopped at ${FULL_AUTO_STEP[stage] || stage}: ${reason}`).catch(()=>{});
   // Stopped on the job page (its description not read, a page that would not load): the whole
   // page is kept, since the description is not in the form.
   if(!review){const run=await getRun(id).catch(()=>null);reportIssue(id,{kind:'page',stage,text:reason,detail:{failed}},run?.jobTabId,{frameId:stage==='pages'?0:formFrame(run),whole:stage==='pages'});}
   return {message:`Full auto stopped at ${FULL_AUTO_STEP[stage]}: ${reason} Finish this step yourself, or fix it and click Full auto again to carry on.`,blocked:stage};
 }
-async function fullAutoContinue(id) {
-  let run = (await runs())[id] || await recoverRun(id);
-  if (run && !run.fullAuto?.active) return {message:'Full auto stopped.'};
-  let stage = 'pages';
-  try {
-    // 1. The job and ChatGPT pages: reopened only if they are gone, so the job's status stays.
-    let open = !!run;
-    if (open) try {await chrome.tabs.get(run.jobTabId);await chrome.tabs.get(run.chatTabId);} catch (_) {open = false;}
-    if (!open) {
-      if (!run) await saveRun(id,{fullAuto:{active:true,stage:'pages',startedAt:Date.now()}});
-      await openTabs(id,{checkReady:false});
-    }
-    run = await getRun(id);
-    await requireReady(run);
-    let job = await request(jobPath(id));
-    // 2. The resume, unless it is already exported.
-    if (!job.files) {
-      stage = 'resume';
-      await saveRun(id,{fullAuto:{...run.fullAuto,stage}});
-      if (run.pendingResumeResponse) {
-        if (job.fullAutoReviewResume) return stopFullAuto(id,stage,'Review the resume ChatGPT wrote, then confirm it. Full auto carries on after you confirm.',{review:true});
-        const stopped = await exportPendingResume(id,run.pendingResumeResponse);
-        return stopped || fullAutoContinue(id);
-      }
-      if (run.responseMonitor?.kind === 'resume' && run.responseMonitor.status === 'waiting') return {message:'Waiting for ChatGPT to write the resume. Full auto carries on when it finishes.'};
-      // A JD you already reviewed is kept; otherwise it is read from the page. A saved JD too
-      // short to use (an earlier read before the page finished) is read again, as Detect JD
-      // & write resume does, rather than stopping Full auto on it every time.
-      const saved = String(job.jd || '').trim().length >= FULL_AUTO_MIN_JD ? {title:job.title || '', description:job.jd} : null;
-      let posting = saved || await fullAutoPosting(id);
-      const description = String(posting?.description || '').trim();
-      if (description.length < FULL_AUTO_MIN_JD) return stopFullAuto(id,stage,description ? 'The job description read from the page looks incomplete.' : 'No job description was found on the page.');
-      // No company is needed here: ChatGPT names it in the resume JSON, or it stays blank.
-      await command({action:'sendResume',id,job:{company:'',title:String(posting.title || '').trim(),description}});
-      // The reply takes a minute or more: the application form is opened and read meanwhile.
-      prefetchForm(id);
-      const receipt = (await getRun(id)).resumeReceipt || {};
-      return {message:receipt.manualSend || receipt.sendUnconfirmed
-        ? 'Resume prompt inserted in ChatGPT, but sending was not confirmed. Press Send there if it has not gone; Full auto carries on when the reply finishes.'
-        : 'Resume prompt sent. Full auto carries on when ChatGPT finishes.'};
-    }
-    // 3. The application: Auto-fill takes over from here and reports how it ends.
-    stage = 'questions';
-    await saveRun(id,{fullAuto:null});
-    const outcome = await startAutoFill(id,await getRun(id));
-    return {...outcome,message:`Resume ready. ${outcome.message}`};
-  } catch (error) {return stopFullAuto(id,stage,error.message || String(error));}
+async function startAutoFill(id) {
+  await saveRun(id,{autoSummary:null,autopilot:{active:true,round:0,filled:0,failed:[],attempted:[],note:'',page:1,pageFailures:0,previousPage:null,waiting:null},flow:newFlow()});
+  flowKick(id);
+  return {message:'Auto-fill started. Each step it takes is listed in the job\'s Steps.'};
 }
-// The resume reply was collected while Full auto was running: export it only when it is
-// certainly this job's reply, then move on to the application.
-async function fullAutoResumeReady(id,matched) {
-  const run = await getRun(id);
-  if (!run.fullAuto?.active) return {message:'Full auto stopped.'};
-  if (!(await request(jobPath(id))).files) {
-    if (!run.pendingResumeResponse) return stopFullAuto(id,'resume','The resume reply could not be read.',{failed:true});
-    // "Review resume in Full auto" (Resume Manager, Auto apply page) stops here for you. Off,
-    // the latest reply in this job's own ChatGPT conversation is exported straight away, even
-    // when it carries no request reference to match it by.
-    if ((await request(jobPath(id))).fullAutoReviewResume) return stopFullAuto(id,'resume',`Review the resume ChatGPT wrote, then confirm it. Full auto carries on after you confirm.${matched ? '' : " (Its reply could not be matched to this job's request for certain.)"}`,{review:true});
-    const stopped = await exportPendingResume(id,run.pendingResumeResponse);
-    if (stopped) return stopped;
+
+// ---------- The step runner: one queue, small steps, chosen as it goes ----------
+// Every job's work is cut into small steps (read the JD, send the prompt, scan a page, fill what is
+// known, click Next...). A step does its short piece of work and ends: none of them sits waiting
+// for ChatGPT or for a page. Jobs ready for a step wait in one queue; the runner takes them in
+// turn, so many jobs interleave and one slow job never holds up another.
+//   see:    observeFlow reads the job's situation (its pages, ChatGPT, its own state)
+//   decide: decideNext (core.mjs) picks the step that fits what it sees - there is no fixed route
+//   do:     the step runs (FLOW_STEPS)
+//   record: the step, why it was chosen and how long it took go to the job's Steps in the app
+// Then the job goes back in the queue, or is scheduled for later (a page still drawing, a retry),
+// or rests until its event comes: ChatGPT's reply finished, the prompt left the tab, the job page
+// loaded, the heartbeat. Steps that share Chrome's processes or the app take a limited slot
+// (FLOW_LIMITS); the rest run freely.
+const flowQueue = [];
+const flowRunning = new Set();
+const flowTimers = new Map();
+const flowSlots = {page:0, export:0};
+const slotWaiters = new Set();
+const flowTold = new Map();
+// The same step on the same page with nothing changing: a loop, not progress.
+const FLOW_SAME_STEP_LIMIT = 5;
+// A step that failed is tried again after these gaps before the job is handed to you.
+const FLOW_RETRY_MS = [1500, 4000, 9000];
+const FLOW_STEP_NAMES = {openTabs:'Open the job pages', readJd:'Read the job description', jdMissing:'Job description not found',
+  checkPosting:'Check the posting is open', sendResume:'Send the resume prompt', prefetchForm:'Open the application form',
+  exportResume:'Export the resume', reviewStop:'Stop for your review', startFill:'Start the application',
+  enterCode:'Enter the emailed code', signIn:'Sign in', waitForYou:'Hand the page to you', resumeAfterYou:'Carry on after you',
+  scan:'Read the page', stepDidNotMove:'Next did not move', upload:'Upload the resume', correct:"Check the site's own entries",
+  fillKnown:'Fill known answers', askQuestions:'Ask ChatGPT', askRequired:'Ask ChatGPT again', advance:'Next page or Submit', finish:'Finish'};
+const FLOW_STAGE = {openTabs:'pages'};
+const FLOW_WAIT_TEXT = {'chatgpt-resume':'Resume prompt sent. Full auto carries on when ChatGPT finishes.',
+  'chatgpt-answers':'Waiting for ChatGPT to answer the questions. Auto-fill carries on when it replies.'};
+function newFlow({fullAuto = false} = {}) {return {entry:1, startedAt:Date.now(), fullAuto, attempts:{}, errors:{}, log:[]};}
+async function saveFlow(id, patch) {
+  const run = (await runs())[id];
+  if (!run) return;
+  await saveRun(id,{flow:{...(run.flow || newFlow()), ...patch}});
+}
+// A new arrival on a page (the run starts, Next moved on, a sign-in or code got through, you
+// finished what it needed): the page is read afresh and checked again.
+async function flowNewEntry(id) {
+  const run = (await runs())[id];
+  const flow = run?.flow || newFlow();
+  await saveFlow(id,{entry:(flow.entry || 0) + 1, scanned:null, drawTries:0, moveTries:0, corrected:null, uploadStopped:null});
+}
+// Puts a job in the queue for its next step (now, or after `delay` ms).
+function flowKick(id, delay = 0) {
+  if (delay > 0) {
+    clearTimeout(flowTimers.get(id));
+    flowTimers.set(id, setTimeout(() => {flowTimers.delete(id);flowKick(id);}, delay));
+    return;
   }
-  return fullAutoContinue(id);
+  if (!flowQueue.includes(id)) flowQueue.push(id);
+  setTimeout(flowPump, 0);
 }
+function flowPump() {
+  for (let i = 0; i < flowQueue.length; i++) {
+    const id = flowQueue[i];
+    // One step at a time per job: it stays queued and runs when its step ends.
+    if (flowRunning.has(id)) continue;
+    flowQueue.splice(i--, 1);
+    flowRunning.add(id);
+    flowStep(id).catch(() => {}).finally(() => {flowRunning.delete(id);setTimeout(flowPump, 0);});
+  }
+}
+function flowDrop(id) {
+  const at = flowQueue.indexOf(id);
+  if (at >= 0) flowQueue.splice(at, 1);
+  clearTimeout(flowTimers.get(id));flowTimers.delete(id);
+  slotWaiters.delete(id);
+}
+function releaseSlot(kind) {
+  flowSlots[kind]--;
+  for (const id of slotWaiters) {slotWaiters.delete(id);flowKick(id);}
+}
+// The job's situation, for decideNext: only what the next decision needs is read from the pages.
+async function observeFlow(id) {
+  const run = (await runs())[id] || await recoverRun(id).catch(() => null);
+  const mode = run?.fullAuto?.active ? 'full' : run?.autopilot?.active ? 'fill' : null;
+  const flow = run?.flow || newFlow();
+  const s = {mode, entry:flow.entry || 0};
+  if (!mode) return {s, run, flow};
+  const job = await request(jobPath(id));
+  s.ended = ['completed','unlinked'].includes(job.status);
+  if (mode === 'full') {
+    let tabsOpen = true;
+    try {await chrome.tabs.get(run.jobTabId);await chrome.tabs.get(run.chatTabId);} catch (_) {tabsOpen = false;}
+    const jdTries = flow.jdTries || 0;
+    Object.assign(s, {tabsOpen, exported:!!job.files, pendingResume:!!run.pendingResumeResponse, reviewResume:!!job.fullAutoReviewResume,
+      resumeWaiting:run.responseMonitor?.kind === 'resume' && run.responseMonitor.status === 'waiting',
+      jdOk:String(job.jd || '').trim().length >= FULL_AUTO_MIN_JD || String(flow.posting?.description || '').trim().length >= FULL_AUTO_MIN_JD,
+      jdTries, jdMaxTries:FULL_AUTO_JD_TRIES, jdRetryMs:jdTries ? jdRetryWait(jdTries, FULL_AUTO_JD_WAIT_MS) : 0,
+      postingChecked:!!flow.postingChecked, resumeSent:!!flow.resumeSent && run.responseMonitor?.kind === 'resume' && run.responseMonitor.status !== 'error' && run.responseMonitor.status !== 'cancelled',
+      prefetched:!!flow.prefetched || (run.fields || []).length > 0, pageKey:'resume'});
+    return {s, run, flow, job};
+  }
+  const autopilot = run.autopilot, pageKey = pageKeyOf(run);
+  s.pageKey = pageKey;
+  s.answersWaiting = run.responseMonitor?.kind === 'answers' && run.responseMonitor.status === 'waiting';
+  if (s.answersWaiting) return {s, run, flow, job};
+  s.waitingOnYou = autopilot.waiting || null;
+  s.blocker = await pageBlocker(run);
+  if (s.waitingOnYou) return {s, run, flow, job};
+  s.codeRoundsLeft = !(run.codeRounds?.key === pageKey && run.codeRounds.n >= 2) && flow.codeGaveUp !== `${pageKey}#${flow.entry}`;
+  s.signInTried = flow.signIn === `${pageKey}#${flow.entry}`;
+  if (s.blocker && s.blocker.kind !== 'captcha') return {s, run, flow, job};
+  s.scanned = flow.scanned === flow.entry;
+  if (!s.scanned) return {s, run, flow, job};
+  const fields = run.fields || [];
+  Object.assign(s, {fieldsCount:fields.length, drawTries:flow.drawTries || 0, moveTries:flow.moveTries || 0,
+    samePage:!!autopilot.previousPage && autopilot.previousPage === pageSignature(fields),
+    uploadDue:flow.uploadStopped !== flow.entry && !!uploadTarget(run), corrected:flow.corrected === flow.entry,
+    round:autopilot.round, maxRounds:AUTO_ROUNDS, requiredRetried:autopilot.requiredRetry === pageKey, page:autopilot.page, maxPages:AUTO_PAGES});
+  if (!s.fieldsCount && s.drawTries < FLOW_DRAW_TRIES || s.samePage || s.uploadDue || !s.corrected) return {s, run, flow, job};
+  const plan = await fillPlan(run);
+  Object.assign(s, {requested:plan.requested.length, unasked:plan.unasked.length, blankRequired:plan.blankRequired.length});
+  return {s, run, flow, job, plan};
+}
+// What is left to put on this page: answers already known (filled without ChatGPT), questions
+// ChatGPT has not been asked, and required ones it left blank. A field that already holds an
+// answer (typed by you, or filled earlier) is left as it is; a site default you have not changed
+// does not count. Read from the page now, so what you typed meanwhile counts too.
+async function fillPlan(run) {
+  const autopilot = run.autopilot, recalled = currentAnswers(run);
+  const filled = await filledNow(run), hasValue = field => filled.has(field.id) ? filled.get(field.id) : answeredByYou(field);
+  const unasked = recalled.unasked.filter(fieldId => {const field = (run.fields || []).find(item => item.id === fieldId);return !field || !hasValue(field) && !fillOnlyRequired(field);});
+  const attempted = new Set(autopilot.attempted);
+  const due = field => !attempted.has(`${field.pageUrl}|${outcomeKey(field)}`) && !hasValue(field) && !fillOnlyRequired(field);
+  const requested = answerableQuestions(run.fields).filter(field => !field.manualOnly && field.type !== 'file' && due(field))
+    .map(field => ({id:field.id, answer:recalled.answers.find(item => item.id === field.id)?.answer})).filter(item => item.answer != null && item.answer !== '');
+  // Required questions ChatGPT left blank (null): the page cannot move on without them. They are
+  // asked once more on this page, marked required.
+  const blankRequired = answerableQuestions(run.fields || []).filter(field => field.required && !field.manualOnly && field.type !== 'file' && !hasValue(field) && !fillOnlyRequired(field)
+    && (recalled.answers.find(item => item.id === field.id)?.answer ?? null) === null && (run.askedIds || []).includes(field.id));
+  return {requested, unasked, blankRequired};
+}
+// The resume box to upload to next on this page, if any. The site's "autofill with resume" box
+// comes first: the site reads it and usually attaches it. A box already holding a resume (yours
+// or the site's) is left alone, and none is uploaded to twice - unless a newly exported resume
+// replaces the old one.
+function uploadTarget(run) {
+  const flow = run.flow || {}, replaced = !!run.resumeReplaced;
+  const already = new Set(run.resumeUploadedFields || []);
+  const thisEntry = (flow.uploaded || []).filter(key => key.startsWith(`${flow.entry}|`)).map(key => key.slice(String(flow.entry).length + 1));
+  if (thisEntry.length >= 2) return null;
+  const boxes = (run.fields || []).filter(field => field.type === 'file' && field.resumeUpload && !field.manualOnly);
+  return [...boxes.filter(field => field.autofill), ...boxes.filter(field => !field.autofill)]
+    .find(field => {const key = uploadKey(field);return !thisEntry.includes(key) && (replaced || !field.answered && !already.has(key));}) || null;
+}
+const settle = outcome => ({settled:outcome});
+const FLOW_STEPS = {
+  // ----- the resume -----
+  openTabs: async id => {
+    await openTabs(id,{checkReady:false});
+    await requireReady(await getRun(id));
+  },
+  readJd: async id => {
+    const flow = (await getRun(id)).flow || {};
+    let best = flow.posting || null, note = '';
+    try {
+      const {job, message} = await command({action:'extract',id});
+      // The page is the application form and its posting was not found: reading it again will
+      // not turn it into a JD.
+      if (job?.applicationForm && !best) throw Object.assign(new Error(message), {final:true});
+      if (String(job?.description || '').trim().length > String(best?.description || '').trim().length) best = {title:String(job.title || ''), description:String(job.description || '')};
+    } catch (error) {
+      // Site access is a real blocker; a page still loading is worth another try.
+      if (error.final || /Grant access/.test(error.message || '')) throw Object.assign(error, {final:true});
+      note = error.message || String(error);
+    }
+    await saveFlow(id,{posting:best, jdTries:(flow.jdTries || 0) + 1, jdError:note});
+    return {note:note || (best ? `${String(best.description).trim().length} characters` : 'nothing yet')};
+  },
+  jdMissing: async id => {
+    const run = await getRun(id);
+    const description = String(run.flow?.posting?.description || '').trim();
+    // A posting the site says is gone is not a page that failed to read.
+    const gone = await page(run.jobTabId,'postingGone').catch(() => null);
+    return settle(await stopFullAuto(id,'resume',gone ? `This job posting no longer exists (the site says "${gone}"). Mark it failed.`
+      : description ? 'The job description read from the page looks incomplete.' : run.flow?.jdError || 'No job description was found on the page.'));
+  },
+  // A posting that shows its description but takes no applications any more (a closed or filled
+  // banner) gets no resume: nothing is spent on a job that cannot be applied to.
+  checkPosting: async id => {
+    const closed = await page((await getRun(id)).jobTabId,'postingClosed').catch(() => null);
+    if (closed) return settle(await stopFullAuto(id,'resume',`This job posting no longer exists or is closed (the site says "${closed}"). Mark it failed.`));
+    await saveFlow(id,{postingChecked:true});
+  },
+  sendResume: async id => {
+    const run = await getRun(id), job = await request(jobPath(id));
+    // A JD you already reviewed is kept; otherwise the one read from the page.
+    const posting = String(job.jd || '').trim().length >= FULL_AUTO_MIN_JD ? {title:job.title || '', description:job.jd} : run.flow?.posting;
+    // No company is needed here: ChatGPT names it in the resume JSON, or it stays blank.
+    await command({action:'sendResume',id,job:{company:'',title:String(posting?.title || '').trim(),description:String(posting?.description || '').trim()}});
+    await saveFlow(id,{resumeSent:Date.now()});
+    const receipt = (await getRun(id)).resumeReceipt || {};
+    const timing = receipt.sendMs ? ` in ${(receipt.sendMs / 1000).toFixed(1)} s` : '';
+    const parts = receipt.phases ? Object.entries({'message box':receipt.phases.messageBox, insert:receipt.phases.insert, 'Send button':receipt.phases.sendButton, confirm:receipt.phases.confirm})
+      .filter(([, ms]) => Number.isFinite(ms)).map(([name, ms]) => `${name} ${(ms / 1000).toFixed(1)} s`).join(', ') : '';
+    const detail = parts ? ` (${parts})` : '';
+    return {note:(receipt.confirmedBy === 'request' ? `sent${timing}, confirmed by ChatGPT's request` : receipt.confirmedBy === 'page' ? `sent${timing}, confirmed on the page`
+      : receipt.sendUnconfirmed ? `inserted${timing}; sending not confirmed - press Send in ChatGPT if it has not gone` : `sent${timing}`) + detail};
+  },
+  // The reply takes a minute or more: the application form is opened and read meanwhile.
+  prefetchForm: async id => {
+    const run = await getRun(id);
+    if (!(run.fields || []).length) await scanQuestions(id,{auto:true,quietStatus:true}).catch(() => {});
+    await saveFlow(id,{prefetched:true});
+    return {note:`${((await getRun(id)).fields || []).length} fields read`};
+  },
+  exportResume: async id => {
+    const run = await getRun(id);
+    const stopped = await exportPendingResume(id,run.pendingResumeResponse);
+    if (stopped) return settle(stopped);
+  },
+  // "Review resume in Full auto" (Resume Manager, Auto apply page) stops here for you.
+  reviewStop: async id => {
+    const run = await getRun(id);
+    return settle(await stopFullAuto(id,'resume',`Review the resume ChatGPT wrote, then confirm it. Full auto carries on after you confirm.${run.pendingResumeMatched ? '' : " (Its reply could not be matched to this job's request for certain.)"}`,{review:true}));
+  },
+  startFill: async id => {
+    await saveRun(id,{fullAuto:null,autoSummary:null,autopilot:{active:true,round:0,filled:0,failed:[],attempted:[],note:'',page:1,pageFailures:0,previousPage:null,waiting:null}});
+    await flowNewEntry(id);
+    return {note:'Resume ready'};
+  },
+  // ----- the application, page by page -----
+  // A code the site emailed is read in this browser's own Gmail and typed in, so the job carries
+  // on instead of waiting for you (see fillEmailedCode).
+  enterCode: async id => {
+    const run = await getRun(id), key = `${pageKeyOf(run)}#${run.flow?.entry}`;
+    if (!(await codeRound(id,run))) {await saveFlow(id,{codeGaveUp:key});return {note:'no code rounds left on this page'};}
+    const result = await fillEmailedCode(id,run);
+    if (!result?.filled) {await saveFlow(id,{codeGaveUp:key});return {note:result?.reason || 'no code entered'};}
+    await page(run.jobTabId,'settled').catch(() => {});
+    await flowNewEntry(id);
+    return {note:'code entered'};
+  },
+  // A site that wants an account: as a guest where it offers one, otherwise with the account
+  // Resume Manager keeps for this profile (see signInToSite), or the link the site emailed.
+  signIn: async (id, s) => {
+    const run = await getRun(id), key = `${pageKeyOf(run)}#${run.flow?.entry}`;
+    let account = await signInToSite(id,run);
+    if (!account.done && asksForEmailLink(`${account.reason || ''} ${s.blocker?.message || ''}`)) account = {...account, ...await useEmailedLink(id,await getRun(id),account.reason || s.blocker?.message)};
+    if (account.done) {
+      await waitComplete(run.jobTabId).catch(() => {});
+      await page(run.jobTabId,'settled').catch(() => {});
+      await flowNewEntry(id);
+      return {note:'signed in'};
+    }
+    if (account.reason) reportIssue(id,{kind:'page',stage:'sign-in',category:'sign-in',text:account.reason},run.jobTabId,{frameId:0,whole:true});
+    await saveFlow(id,{signIn:key, signInReason:account.reason || ''});
+    return {note:account.reason || 'not signed in'};
+  },
+  // A CAPTCHA, a sign-in it could not do, a page only you can finish: the job waits for you and
+  // carries on by itself once the page no longer needs you (the heartbeat and page loads look).
+  waitForYou: async (id, s) => {
+    const run = await getRun(id), autopilot = run.autopilot;
+    const message = s.blocker.kind === 'login' && s.signInTried && run.flow?.signInReason ? run.flow.signInReason : s.blocker.message;
+    await saveRun(id,{autopilot:{...autopilot,waiting:s.blocker.kind,waitingText:message}});
+    // What was answered before stopping, so the card says the page is done but for this.
+    const done = s.blocker.kind === 'captcha' && autopilot.filled ? ` ${autopilot.filled} field${autopilot.filled === 1 ? '' : 's'} on this page ${autopilot.filled === 1 ? 'is' : 'are'} filled; only the CAPTCHA is left.` : '';
+    return settle({message:message + done, waiting:true});
+  },
+  resumeAfterYou: async id => {
+    const run = await getRun(id);
+    await saveRun(id,{autopilot:{...run.autopilot,waiting:null,waitingText:null}});
+    await page(run.jobTabId,'settled').catch(() => {});
+    await flowNewEntry(id);
+  },
+  // Reads the page's questions. Called again (after a pause) while a page is still being drawn -
+  // Workday after Apply, after signing in, between steps - or has not given way after Next.
+  scan: async (id, s, decision) => {
+    const before = await getRun(id);
+    if (decision.after) {
+      await waitComplete(before.jobTabId).catch(() => {});
+      await page(before.jobTabId,'settled').catch(() => {});
+    }
+    await scanQuestions(id,{auto:true});
+    const run = await getRun(id), fields = run.fields || [], flow = run.flow || {};
+    const same = !!run.autopilot?.previousPage && run.autopilot.previousPage === pageSignature(fields);
+    if (run.autopilot && run.autopilot.previousPage && !same) await saveRun(id,{autopilot:{...run.autopilot,previousPage:null}});
+    await saveFlow(id,{scanned:flow.entry, drawTries:fields.length ? 0 : (flow.drawTries || 0) + 1, moveTries:same ? (flow.moveTries || 0) + 1 : 0});
+    return {note:`${fields.length} fields`};
+  },
+  stepDidNotMove: async id => {
+    const current = await getRun(id);
+    const gaps = (current.fields || []).filter(field => field.required && !field.answered);
+    reportIssue(id,{kind:'page',stage:'next',category:'step-did-not-move',text:'Clicked Next, but the form did not move on.',fields:gaps.map(field => fieldSnapshot(field))},current.jobTabId,{fields:gaps,frameId:formFrame(current)});
+    await saveRun(id,{autopilot:{...current.autopilot,note:'Clicked Next, but the form did not move on. Check the errors it shows.'}});
+    return settle(await finishAutoFill(id,{closing:'Fix those, then click Auto-fill again.'}));
+  },
+  upload: async id => {
+    let run = await getRun(id);
+    const target = uploadTarget(run);
+    if (!target) return {};
+    const job = await request(jobPath(id));
+    let note = 'Resume not uploaded: generate and export it first.';
+    if (job.files?.docx) try {
+      const what = await uploadResumeField(id,run,target);
+      // Says which resume went into which box, so the right one can be checked at a glance.
+      chrome.runtime.sendMessage({event:'fill-progress',id,message:`Uploaded ${what} to "${target.label}".`}).catch(() => {});
+      await scanQuestions(id,{auto:true});
+      note = '';
+    } catch (error) {note = `Resume not uploaded: ${error.message}`;}
+    run = await getRun(id);
+    const flow = run.flow || {};
+    await saveRun(id,{autopilot:{...run.autopilot,note},flow:{...flow,uploaded:[...(flow.uploaded || []),`${flow.entry}|${uploadKey(target)}`],...(note ? {uploadStopped:flow.entry} : {})}});
+    return {note:note || `to "${target.label}"`};
+  },
+  correct: async id => {
+    await correctExperience(id);
+    await correctPhone(id);
+    await fillFormPasswords(id);
+    await saveFlow(id,{corrected:(await getRun(id)).flow?.entry});
+  },
+  // Answers already known (profile, saved site answers, earlier replies) are filled first,
+  // without waiting for ChatGPT. Questions they reveal are then asked together with the rest.
+  fillKnown: async id => {
+    const run = await getRun(id);
+    const {requested} = await fillPlan(run);
+    if (!requested.length) return {};
+    await request(jobPath(id) + '/status',{status:'answers-reviewed'});
+    const results = await fillFields(id,run,requested);
+    const outcome = await settleFill(id,await getRun(id),results);
+    return {note:outcome.message};
+  },
+  askQuestions: async id => {
+    const run = await getRun(id);
+    const {unasked} = await fillPlan(run);
+    await saveRun(id,{autopilot:{...run.autopilot,round:run.autopilot.round + 1}});
+    const {count} = await askQuestions(id,await getRun(id),unasked);
+    return {note:`${count} question${count === 1 ? '' : 's'}`};
+  },
+  askRequired: async id => {
+    const run = await getRun(id);
+    const {blankRequired} = await fillPlan(run);
+    await saveRun(id,{autopilot:{...run.autopilot,round:run.autopilot.round + 1,requiredRetry:pageKeyOf(run)}});
+    const {count} = await askQuestions(id,await getRun(id),blankRequired.map(field => field.id));
+    return {note:`${count} required question${count === 1 ? '' : 's'} it left blank`};
+  },
+  // Moves on only when this page is complete, so a form is never pushed past a gap.
+  advance: async id => {
+    const run = await getRun(id), autopilot = run.autopilot;
+    const fields = run.fields || [];
+    // A required text/choice/manual field left empty, or a required resume not uploaded, is a hard
+    // stop: the form is not ready to send. Optional gaps and notes are soft.
+    const requiredGap = fields.some(field => field.required && !field.answered && (field.type !== 'file' || field.manualOnly));
+    // A resume this run uploaded and saw the site accept counts as there, even where the site
+    // empties the file box afterwards and shows the file elsewhere (Workday).
+    const uploadedHere = new Set(run.resumeUploadedFields || []);
+    const resumeMissing = fields.some(field => field.required && field.type === 'file' && field.resumeUpload && !field.answered && !uploadedHere.has(uploadKey(field)));
+    const hardStop = requiredGap || resumeMissing;
+    const needsYou = hardStop || !!autopilot.note || autopilot.failed.length > autopilot.pageFailures;
+    const counts = new Map();for (const field of fields) counts.set(field.frameId,(counts.get(field.frameId) || 0) + 1);
+    // A step with no questions (Workday's Review) is still moved on from, or submitted.
+    const frameId = fields.length ? [...counts].sort((a, b) => b[1] - a[1])[0][0] : 0;
+    // Workday checks every step itself when its step button is clicked and stays on the step,
+    // showing what is missing. So its steps are always moved on from: a gap shows up as the step
+    // not moving. Elsewhere a page with a gap stops here, since another site could take it on
+    // half-finished.
+    const workday = fields.some(field => field.site === 'workday') || /\.myworkday(?:jobs|site)\.com\//i.test((await chrome.tabs.get(run.jobTabId).catch(() => null))?.url || '');
+    const moved = (!needsYou || workday) && await page(run.jobTabId,'clickNext',[],frameId).catch(() => null);
+    if (!moved) {
+      if (needsYou) {
+        // Auto-click Submit on, nothing required missing (only optional items or notes remain),
+        // and this page has a final button: submit it rather than stopping.
+        const job = await request(jobPath(id)).catch(() => null);
+        if (job?.autoSubmit && !hardStop && await page(run.jobTabId,'finalButton',[],frameId).catch(() => null)) return settle(await lastPage(id,run,frameId));
+        return settle(await finishAutoFill(id,{closing:'Stopped before Next. Finish those items, then click Auto-fill again to continue.'}));
+      }
+      return settle(await lastPage(id,run,frameId));
+    }
+    await saveRun(id,{autopilot:{...autopilot,round:0,attempted:[],page:autopilot.page + 1,pageFailures:autopilot.failed.length,previousPage:pageSignature(fields)}});
+    await new Promise(resolve => setTimeout(resolve,400));
+    await waitComplete(run.jobTabId);
+    await page(run.jobTabId,'settled').catch(() => {});
+    await flowNewEntry(id);
+    return {note:`on to page ${autopilot.page + 1}`};
+  },
+  finish: async id => settle(await finishAutoFill(id)),
+};
+// Tells the job's Resume Apply window what happened, once per change.
+function flowTell(id, message) {
+  if (!message || flowTold.get(id) === message) return;
+  flowTold.set(id, message);
+  chrome.runtime.sendMessage({event:'fill-progress',id,message}).catch(() => {});
+}
+// Each step, why it was chosen and how long it took: kept with the job (its Steps in the app, and
+// the issue log's state) so where the time went can be seen.
+async function flowRecord(id, entry) {
+  const run = (await runs())[id];
+  if (run) await saveRun(id,{flow:{...(run.flow || newFlow()), log:[...((run.flow || {}).log || []), entry].slice(-60)}});
+  request(jobPath(id) + '/step', entry).catch(() => {});
+}
+// One step for one job: see, decide, do, record. Then the job goes back in the queue, is
+// scheduled for later, or rests until its event.
+async function flowStep(id) {
+  // A step you started yourself (a button in its window) finishes first.
+  if (locks.has(id)) {flowKick(id, 500);return;}
+  locks.add(id);
+  let seen = null, decision = null;
+  const startedAt = Date.now();
+  try {
+    seen = await observeFlow(id);
+    decision = decideNext(seen.s);
+    if (decision.stop) {flowTold.delete(id);return;}
+    if (decision.wait) {
+      flowTell(id, decision.wait === 'you' ? decision.why : FLOW_WAIT_TEXT[decision.wait] || decision.why);
+      if (seen.flow.waitingFor !== decision.wait) {
+        await saveFlow(id,{waitingFor:decision.wait});
+        flowRecord(id,{at:Date.now(), step:'wait', name:'Waiting', why:decision.why, ms:Date.now() - startedAt});
+      }
+      return;
+    }
+    const kind = FLOW_STEP_KIND[decision.step];
+    if (kind && flowSlots[kind] >= FLOW_LIMITS[kind]) {slotWaiters.add(id);return;}
+    // A page still drawing is given a moment before it is read again; nothing waits meanwhile.
+    if (decision.after && !(seen.flow.dueStep === decision.step && seen.flow.dueAt <= Date.now())) {
+      await saveFlow(id,{dueStep:decision.step, dueAt:Date.now() + decision.after});
+      flowKick(id, decision.after);
+      return;
+    }
+    // The same step on the same page again and again with nothing changing is a loop.
+    const key = `${decision.step}|${seen.s.pageKey || ''}|${seen.s.entry || 0}`;
+    const tries = ((seen.flow.attempts || {})[key] || 0) + 1;
+    if (!['scan','readJd'].includes(decision.step) && tries > FLOW_SAME_STEP_LIMIT) {
+      await flowGiveUp(id, seen.s, decision, `It kept repeating "${FLOW_STEP_NAMES[decision.step] || decision.step}" on this page with nothing changing.`);
+      return;
+    }
+    const attempts = Object.fromEntries(Object.entries(seen.flow.attempts || {}).filter(([name]) => name.endsWith(`|${seen.s.entry || 0}`)));
+    await saveFlow(id,{attempts:{...attempts, [key]:tries}, dueStep:null, dueAt:0, waitingFor:null});
+    if (kind) flowSlots[kind]++;
+    let result;
+    try {result = await FLOW_STEPS[decision.step](id, seen.s, decision) || {};}
+    finally {if (kind) releaseSlot(kind);}
+    const errors = (await runs())[id]?.flow?.errors || {};
+    if (errors[decision.step]) await saveFlow(id,{errors:{...errors, [decision.step]:0}});
+    await flowRecord(id,{at:startedAt, step:decision.step, name:FLOW_STEP_NAMES[decision.step] || decision.step, why:decision.why, ms:Date.now() - startedAt, ...(result.note ? {note:String(result.note).slice(0, 300)} : {}), ...(result.phases ? {phases:result.phases} : {})});
+    if (result.settled) {flowTell(id, result.settled.message);return;}
+    flowKick(id);
+  } catch (error) {
+    await flowFailed(id, seen?.s, decision, error, startedAt).catch(() => {});
+  } finally {locks.delete(id);}
+}
+// A step that failed is tried again after a growing gap; one that cannot work (site access, an
+// ended job, ChatGPT signed out) or keeps failing hands the job to you with the reason.
+const FLOW_FINAL = /Grant access|already ended|not open|no longer on chatgpt|signed out|Unknown command|cannot be typed in/i;
+async function flowFailed(id, s, decision, error, startedAt) {
+  const message = error?.message || String(error);
+  const step = decision?.step || 'observe';
+  const run = (await runs())[id];
+  if (!run || !(run.fullAuto?.active || run.autopilot?.active)) return;
+  const errors = run.flow?.errors || {}, count = errors[step] || 0;
+  flowRecord(id,{at:startedAt, step, name:FLOW_STEP_NAMES[step] || step, why:decision?.why || '', ms:Date.now() - startedAt, error:message.slice(0, 300)});
+  if (!error?.final && !FLOW_FINAL.test(message) && count < FLOW_RETRY_MS.length) {
+    await saveFlow(id,{errors:{...errors, [step]:count + 1}});
+    flowKick(id, FLOW_RETRY_MS[count]);
+    return;
+  }
+  await flowGiveUp(id, s, decision, message);
+}
+async function flowGiveUp(id, s, decision, reason) {
+  const run = (await runs())[id];
+  if (!run) return;
+  let outcome;
+  if (run.fullAuto?.active) outcome = await stopFullAuto(id, FLOW_STAGE[decision?.step] || 'resume', reason);
+  else if (run.autopilot?.active) {
+    // Inside Full auto the application stops as Full auto at Questions, as it always did.
+    if (run.flow?.fullAuto) {await saveRun(id,{autopilot:null});outcome = await stopFullAuto(id,'questions',reason);}
+    else {
+      await saveRun(id,{autopilot:{...run.autopilot,note:reason}});
+      outcome = await finishAutoFill(id,{closing:'Finish this page yourself, or click Auto-fill again.'});
+    }
+  }
+  if (outcome) flowTell(id, outcome.message);
+}
+// Every job that is running and not resting on ChatGPT is looked at again: one whose page you
+// finished (a CAPTCHA, a sign-in) carries on, and a job the extension was restarted in the
+// middle of picks up where it was.
+async function flowHeartbeat() {
+  for (const [id, run] of Object.entries(await runs())) {
+    if (!(run?.fullAuto?.active || run?.autopilot?.active)) continue;
+    if (flowRunning.has(id) || flowQueue.includes(id) || flowTimers.has(id) || slotWaiters.has(id)) continue;
+    flowKick(id);
+  }
+}
+// The job page finished loading: a job waiting for you there is looked at at once.
+chrome.tabs.onUpdated.addListener(async (tabId, info) => {
+  if (info.status !== 'complete') return;
+  const entry = Object.entries(await runs()).find(([, run]) => run?.jobTabId === tabId && run.autopilot?.waiting);
+  if (entry) flowKick(entry[0], 800);
+});
 // Exports the collected resume for Full auto; returns how Full auto stopped if it failed.
 async function exportPendingResume(id,response) {
   const run=await getRun(id).catch(()=>null);
@@ -1926,10 +2542,49 @@ function mediumBounds(area) {
 // behind the window you are using, without the focus, so it does not take over your screen.
 async function openJobWindow(url, id, {focus = true} = {}) {
   const bounds = mediumBounds(await jobWindowArea().catch(() => null));
-  const win = await chrome.windows.create(bounds ? {url, type:'normal', focused:focus, ...bounds} : {url, type:'normal', focused:focus})
-    .catch(() => chrome.windows.create({url, type:'normal', focused:focus}));
+  const create = first => chrome.windows.create(bounds ? {url:first, type:'normal', focused:focus, ...bounds} : {url:first, type:'normal', focused:focus})
+    .catch(() => chrome.windows.create({url:first, type:'normal', focused:focus}));
+  // A job that opens by itself while the app sits on another virtual desktop opens there, not
+  // on the one you are looking at: the window starts on a blank page whose title the app finds
+  // it by, is moved, and only then loads the job. Opened from its card (focus), it stays where
+  // you are, since you asked to see it.
+  const apart = !focus && await appDesktopApart();
+  if (!apart) {
+    const win = await create(url);
+    await saveRun(id,{windowId:win.id, windowSlot:null});
+    return win.tabs[0];
+  }
+  const marker = 'RM-' + crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+  const win = await create(chrome.runtime.getURL('place.html') + '#' + marker);
+  await waitComplete(win.tabs[0].id).catch(() => {});
+  const placed = await request('/v1/desktop/place', {marker}).catch(error => ({moved:false, reason:error.message}));
+  if (!placed.moved && !placed.already) {
+    desktopNote = placed.unsupported ? placed.reason : '';
+    chrome.runtime.sendMessage({event:'fill-progress', id, message:`This job's window opened on the desktop in view, not the app's: ${placed.reason || 'the move failed'}.`}).catch(() => {});
+  }
+  const tab = await chrome.tabs.create({url, windowId:win.id, active:true});
+  await chrome.tabs.remove(win.tabs[0].id).catch(() => {});
   await saveRun(id,{windowId:win.id, windowSlot:null});
-  return win.tabs[0];
+  // Chrome started without the options for jobs treats a window on another desktop as hidden
+  // and slows it down: said once, with what fixes it.
+  if (placed.moved && !desktopSlowSaid) setTimeout(async () => {
+    const shown = await chrome.scripting.executeScript({target:{tabId:tab.id}, func:() => document.visibilityState}).then(results => results?.[0]?.result).catch(() => null);
+    if (shown !== 'hidden' || desktopSlowSaid) return;
+    desktopSlowSaid = true;
+    chrome.runtime.sendMessage({event:'fill-progress', id, message:'Chrome is slowing this job\'s window because it is on another desktop. In Resume Manager, press "Restart Chrome for jobs" (under Pair a browser) so jobs there run at full speed.'}).catch(() => {});
+  }, 6000);
+  return tab;
+}
+// Whether the app is on a virtual desktop other than the one in view (asked of the app, and
+// kept for a few seconds so jobs opening together ask once). A Windows version the move does not
+// support is remembered, so it is not tried again for each job.
+let desktopApart = null, desktopNote = '', desktopSlowSaid = false;
+async function appDesktopApart() {
+  if (desktopNote) return false;
+  if (desktopApart && Date.now() - desktopApart.at < 5000) return desktopApart.value;
+  const status = await request('/v1/desktop').catch(() => ({known:false}));
+  desktopApart = {at:Date.now(), value:!!(status.known && status.inView === false)};
+  return desktopApart.value;
 }
 // A job window minimized before windows stopped being minimized is brought back, medium-sized,
 // so its pages are drawn and run at full speed again.
@@ -2438,6 +3093,7 @@ async function command(message) {
     await (siteWrites=siteWrites.then(()=>request('/v1/site-answers',{site,book:null})).catch(()=>{}));
     return {message:`Saved answers for ${site} cleared for this profile.`};
   }
+  if (['complete','fullAuto','stop'].includes(action)) await (traceWrites=traceWrites.then(()=>flushHumanTrace(id,action==='complete'?'the application was marked ended':action==='fullAuto'?'you started Full auto again':'you stopped the job'))).catch(()=>{});
   if (action === 'complete') {
     if (message.confirmed !== true) throw new Error('Confirm that the application ended.');
     const previous=(await runs())[id];
@@ -2449,6 +3105,7 @@ async function command(message) {
   }
   if (action === 'fullAuto') return startFullAuto(id);
   if (action === 'stop') return stopRun(id);
+  if (action === 'debugScan') return debugScan(id);
   if (action === 'stopFullAuto') {await saveRun(id,{fullAuto:null,autopilot:null,fullAutoBlocker:null});return {message:'Full auto stopped. Continue with the steps yourself.'};}
   // Background checks never open windows; a step you start does.
   const run = action === 'readResume' && message.response ? (await runs())[id] || {} : ['pollAnswers','autoResume'].includes(action) ? await getRun(id) : await ensureRun(id);
@@ -2544,9 +3201,9 @@ async function command(message) {
     }
     // Full auto stopped only so you could review this resume: it carries on with the application.
     if(action==='confirmResume' && run.fullAutoBlocker?.stage==='resume' && run.fullAutoBlocker.review && !detail.files) {
-      await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,fullAuto:{active:true,stage:'questions',startedAt:Date.now()},fullAutoBlocker:null,...(run.responseMonitor?.kind==='resume'?{responseMonitor:{...run.responseMonitor,status:'ready'}}:{})});
-      const outcome=await fullAutoContinue(id);
-      return {...outcome,job,message:`Resume exported. ${outcome.message}`};
+      await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,fullAuto:{active:true,stage:'questions',startedAt:Date.now()},flow:newFlow({fullAuto:true}),fullAutoBlocker:null,...(run.responseMonitor?.kind==='resume'?{responseMonitor:{...run.responseMonitor,status:'ready'}}:{})});
+      flowKick(id);
+      return {job,message:'Resume exported. Full auto carries on with the application.'};
     }
     // A replaced resume is uploaded again on the form, over the old file.
     await saveRun(id,{pendingResumeResponse:null,pendingResumeUrl:null,pendingResumeMatched:false,...(detail.files?{resumeUploadedUrl:null,resumeUploadedFields:[],resumeReplaced:true}:{}),...(run.responseMonitor?.kind==='resume'?{responseMonitor:{...run.responseMonitor,status:'ready'}}:{})});
@@ -2616,17 +3273,20 @@ async function command(message) {
     await saveRun(id,{filledAt:Date.now()});
     return settleFill(id,await getRun(id),results);
   }
-  if (action === 'auto') return startAutoFill(id,run);
+  if (action === 'auto') return startAutoFill(id);
   if (action === 'autoResume') {
     if(!run.autopilot?.waiting)return {run};
     const blocked=await pageBlocker(run);
     if(blocked)return {message:blocked.message,waiting:true};
     await saveRun(id,{autopilot:{...run.autopilot,waiting:null,waitingText:null}});
-    return autoFillPage(id);
+    await flowNewEntry(id);
+    flowKick(id);
+    return {message:'Carrying on with Auto-fill.'};
   }
   throw new Error('Unknown command.');
 }
 chrome.runtime.onMessage.addListener((message,sender,respond) => {
+  if(message.event==='human-step'){addHumanStep(message.step,sender.tab?.id);return false;}
   if(message.event==='page-submitting'){rememberSubmitted(message,sender).catch(()=>{});return false;}
   if(message.event==='submit-clicked'){submitClicked(message,sender).catch(()=>{});return false;}
   // A background ChatGPT tab asks to be checked again soon: its own timers run late there.
@@ -2652,7 +3312,7 @@ chrome.action.onClicked.addListener(tab => {
   startWatcher();
 });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === 'heartbeat') {resumeResponseMonitors();checkWaitingReplies().catch(() => {});resumeSubmitWatches().catch(() => {});resumeWaitingAutoFill().catch(() => {});startWatcher();request('/v1/state').then(state => {rememberAppArea(state);return openNewAssignments(state);}).catch(() => {});}
+  if (alarm.name === 'heartbeat') {resumeResponseMonitors();checkWaitingReplies().catch(() => {});resumeSubmitWatches().catch(() => {});flowHeartbeat().catch(() => {});startWatcher();request('/v1/state').then(state => {rememberAppArea(state);return openNewAssignments(state);}).catch(() => {});}
 });
 chrome.runtime.onStartup.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});
 chrome.runtime.onInstalled.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});

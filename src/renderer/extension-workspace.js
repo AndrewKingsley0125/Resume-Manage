@@ -129,6 +129,28 @@
     }
     return list;
   }
+  // Each step Full auto or Auto-fill took, newest first: what it did, why it chose that step (what
+  // it saw), how long it took, and how it went. Waiting for ChatGPT or for you shows as a step too,
+  // so where the time went can be read off the list.
+  const seconds = ms => ms >= 10000 ? `${Math.round(ms / 1000)} s` : ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+  function flowList(job) {
+    const list = el('ol', 'job-steps m-0 flex list-none flex-col p-0');
+    for (const step of (job.steps || []).slice(-40).reverse()) {
+      const failed = !!step.error, waiting = step.step === 'wait';
+      const item = el('li', 'grid grid-cols-[10px_minmax(0,1fr)_auto] items-start gap-2.5 py-1.5 text-[13px]');
+      const dot = el('i', `mt-[7px] block h-2 w-2 rounded-full ${failed ? 'bg-lz-danger' : waiting ? 'bg-jr-neutral-hover' : 'bg-accent'}`);
+      const body = el('span', 'min-w-0 leading-snug [overflow-wrap:anywhere]');
+      const head = el('span', `font-semibold ${failed ? 'text-lz-danger' : 'text-ink'}`, waiting ? 'Waiting' : step.name || step.step);
+      body.append(head);
+      if (!waiting && step.ms != null) body.append(el('span', 'text-muted', ` · ${seconds(step.ms)}`));
+      const said = [step.why, step.note, step.error].filter(Boolean).join(' - ');
+      if (said) body.append(el('span', `block text-xs ${failed ? 'text-lz-danger' : 'text-muted'}`, said));
+      const time = el('time', 'whitespace-nowrap pt-px text-xs tabular-nums text-muted', clock(step.at));time.dateTime = new Date(step.at).toISOString();time.title = new Date(step.at).toLocaleString();
+      item.append(dot, body, time);
+      list.append(item);
+    }
+    return list;
+  }
   const isOpen = job => !['completed', 'unlinked'].includes(job.status);
   const STATUS_LABELS = {'assigned':'Opening in Chrome','tabs-opened':'Tabs open','tabs-ready':'Ready','jd-received':'Job read','resume-exported':'Resume ready','questions-scanned':'Questions scanned','answers-reviewed':'Answers reviewed','filled':'Form filled','completed':'Ended','unlinked':'Unlinked'};
   const statusLabel = status => STATUS_LABELS[status] || String(status || '').replace(/-/g, ' ');
@@ -1019,6 +1041,7 @@
       sections.push(detailsSection('Last step', last));
     }
     sections.push(detailsSection('Progress', stepList(job)));
+    if ((job.steps || []).length) sections.push(detailsSection(`Steps · ${job.steps.length}`, flowList(job)));
     if ((job.events || []).length) sections.push(detailsSection(`History · ${job.events.length}`, historyList(job)));
     // Nothing it says has changed: the panel on screen is already right, and redrawing it would
     // only take away the hover and the place you had scrolled to.
@@ -1730,6 +1753,123 @@
     finally {pollBusy = false;}
   }
 
+  // ---------- Questions for you ----------
+  // Questions jobs left blank because nothing in the profile answers them, from every job (kept
+  // by the app, answer-inbox.js). An answer is saved to the profile's My answers - the same list
+  // the profile editor shows, where it can be changed or deleted - and Auto-fill runs again on
+  // the jobs still waiting on that question.
+  let inboxItems = [], inboxCountAt = 0;
+  const words = value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  function inboxStatus(message, error = false) {
+    const note = $('answer-inbox-status');
+    if (note) {note.textContent = message;note.classList.toggle('text-lz-danger', error);}
+  }
+  function showInboxCount(count) {
+    const badge = $('extension-inbox-count');
+    if (!badge) return;
+    badge.textContent = count > 99 ? '99+' : String(count || '');
+    badge.classList.toggle('hidden', !count);
+  }
+  async function refreshInboxCount() {
+    if (!currentProfile || !window.api || !window.api.inboxCount) return;
+    try {showInboxCount(await window.api.inboxCount(currentProfile.id));} catch (_) { /* shown next time */ }
+  }
+  // Saves the answer into My answers: one entry per question, an older answer to it replaced.
+  async function saveOwnAnswer(question, answer) {
+    if (!saveSetting) throw new Error('This profile cannot be saved from here. Add the answer in the profile under My answers.');
+    const list = (Array.isArray(currentProfile.customAnswers) ? currentProfile.customAnswers : []).filter(item => words(item.question) !== words(question));
+    const customAnswers = [...list, {question: question.slice(0, 300), answer: answer.slice(0, 2000)}];
+    await saveSetting({customAnswers});
+    currentProfile.customAnswers = customAnswers;
+  }
+  // Auto-fill again on the jobs this question held up that are still waiting on you.
+  async function fillAgain(item) {
+    const waiting = (liveState ? liveState.jobs : []).filter(job => item.jobs.includes(job.id) && job.profileId === currentProfile.id && lane(job) === 'attention');
+    let started = 0;
+    for (const job of waiting) {
+      try {await window.api.extensionCommand({profileId: currentProfile.id, jobId: job.id, action: 'auto'});started++;} catch (_) { /* that job moved on, or its browser is gone */ }
+    }
+    return started;
+  }
+  function renderInbox() {
+    const body = $('answer-inbox-body');
+    if (!body) return;
+    const query = ($('answer-inbox-search')?.value || '').trim().toLowerCase();
+    const all = !!$('answer-inbox-all')?.checked;
+    const shown = inboxItems.filter(item => (all || item.status === 'open') && (!query || item.question.toLowerCase().includes(query)));
+    const rows = shown.map(item => {
+      const row = el('div', `flex flex-col gap-1.5 px-3 py-2.5 ${item.status === 'open' ? '' : 'opacity-70'}`);
+      row.append(el('div', 'text-[13px] font-medium leading-snug text-ink [overflow-wrap:anywhere]', item.question));
+      const facts = [`Asked on ${item.count} job${item.count === 1 ? '' : 's'}`, item.sites.join(', '), item.required ? 'required' : '', item.status === 'answered' ? `answered: ${item.answer}` : item.status === 'dismissed' ? 'dismissed' : ''].filter(Boolean);
+      row.append(el('div', 'text-[12px] text-muted [overflow-wrap:anywhere]', facts.join(' · ')));
+      if (item.reopened) row.append(el('div', 'text-[12px] text-lz-danger', 'Asked again after you answered it: the saved answer did not fit. Answer it as the site words its choices.'));
+      const line = el('div', 'flex flex-wrap items-center gap-2');
+      const box = el('input', 'min-w-[220px] flex-1 rounded-md border border-line bg-elev px-2 py-1 text-[13px] text-ink outline-none focus:border-accent');
+      box.placeholder = item.options && item.options.length ? 'Pick a choice below, or type the answer' : 'Your answer';
+      box.value = item.status === 'answered' ? item.answer || '' : '';
+      box.setAttribute('aria-label', `Answer to ${item.question}`);
+      const save = el('button', 'btn btn-primary btn-sm', item.status === 'answered' ? 'Save again' : 'Save');save.type = 'button';
+      const other = el('button', 'btn btn-ghost btn-sm', item.status === 'open' ? 'Dismiss' : 'Back to the list');other.type = 'button';
+      other.title = item.status === 'open' ? 'Not a question to answer once (it changes from job to job): leave it for each job.' : 'Show it with the questions waiting for an answer again.';
+      save.addEventListener('click', async () => {
+        const answer = box.value.trim();
+        if (!answer) {box.focus();inboxStatus('Type or pick an answer first.', true);return;}
+        save.disabled = true;
+        try {
+          await saveOwnAnswer(item.question, answer);
+          inboxItems = (await window.api.inboxSet({profileId: currentProfile.id, key: item.key, status: 'answered', answer})).items;
+          const started = await fillAgain(item);
+          inboxStatus(`Saved to My answers: "${item.question.slice(0, 80)}" → ${answer}.${started ? ` Auto-fill runs again on ${started} waiting job${started === 1 ? '' : 's'}.` : ' Used on every job from now on.'}`);
+          renderInbox();refreshInboxCount();
+        } catch (error) {inboxStatus(cleanError(error), true);save.disabled = false;}
+      });
+      box.addEventListener('keydown', event => {if (event.key === 'Enter') {event.preventDefault();save.click();}});
+      other.addEventListener('click', async () => {
+        try {
+          inboxItems = (await window.api.inboxSet({profileId: currentProfile.id, key: item.key, status: item.status === 'open' ? 'dismissed' : 'open'})).items;
+          inboxStatus(item.status === 'open' ? `Dismissed: "${item.question.slice(0, 80)}".` : `Back in the list: "${item.question.slice(0, 80)}".`);
+          renderInbox();refreshInboxCount();
+        } catch (error) {inboxStatus(cleanError(error), true);}
+      });
+      line.append(box, save, other);
+      row.append(line);
+      if (item.options && item.options.length) {
+        const chips = el('div', 'flex flex-wrap gap-1.5');
+        for (const option of item.options.filter(Boolean).slice(0, 24)) {
+          const chip = el('button', 'cursor-pointer rounded-full border border-line bg-bg px-2 py-0.5 text-[12px] text-ink hover:border-accent', option);
+          chip.type = 'button';chip.title = 'Use this choice, as the site words it';
+          chip.addEventListener('click', () => {box.value = option;box.focus();});
+          chips.append(chip);
+        }
+        row.append(chips);
+      }
+      return row;
+    });
+    const open = inboxItems.filter(item => item.status === 'open').length;
+    if (!rows.length) rows.push(el('p', 'm-0 py-8 text-center text-[13px] text-muted', query ? 'Nothing matches the search.'
+      : open || all ? 'No questions here.' : 'No questions are waiting for you. A question a job leaves blank because nothing in this profile answers it shows up here.'));
+    const list = el('div', 'flex flex-col divide-y divide-line rounded-lg border border-line');
+    list.append(...rows);
+    body.replaceChildren(list);
+    showInboxCount(open);
+  }
+  async function openInbox() {
+    if (!currentProfile || !window.api || !window.api.inboxList) return;
+    $('answer-inbox').classList.remove('hidden');
+    inboxStatus('');
+    try {inboxItems = (await window.api.inboxList(currentProfile.id)).items || [];} catch (error) {inboxItems = [];inboxStatus(cleanError(error), true);}
+    renderInbox();
+    $('answer-inbox-search')?.focus();
+  }
+  function initInbox() {
+    if (!document.querySelectorAll || !document.addEventListener) return;
+    $('extension-inbox-open')?.addEventListener('click', openInbox);
+    document.querySelectorAll('[data-inbox-close]').forEach(node => node.addEventListener('click', () => $('answer-inbox')?.classList.add('hidden')));
+    $('answer-inbox-search')?.addEventListener('input', renderInbox);
+    $('answer-inbox-all')?.addEventListener('change', renderInbox);
+    document.addEventListener('keydown', event => {if (event.key === 'Escape' && !$('answer-inbox')?.classList.contains('hidden')) $('answer-inbox').classList.add('hidden');});
+  }
+
   // ---------- Saved answers ----------
   // The answers this profile gives the questions each job site asks on every job, kept in the app
   // (extension-bridge.js siteAnswers) and used by the extension on new jobs. Shown by site; an
@@ -1869,6 +2009,7 @@
     $('extension-pairing')?.addEventListener?.('toggle', fitBoard);
     watchNote();
     initSiteAnswers();
+    initInbox();
     if (window.api && window.api.extensionState) {
       $('extension-save-password')?.addEventListener('click', async () => {
       const box = $('extension-site-password');
@@ -2069,6 +2210,7 @@
     $('extension-slots-empty').hidden = false;
     lastLinked = null;
     renderJobs(workflow.normalizeJobLinks(profile.extensionJobLinks));
+    showInboxCount(0);refreshInboxCount();
     if (window.api && window.api.extensionState) {
       $('extension-dispatch-status').textContent = '';
       refreshConnections();
@@ -2089,6 +2231,7 @@
     if (pollTimer !== null) clearTimeout(pollTimer);
     pollTimer = setTimeout(async () => {
       await refreshConnections();
+      if (Date.now() - inboxCountAt > 15000) {inboxCountAt = Date.now();refreshInboxCount();}
       if (pollTimer !== null) startPolling();
     }, pollWait());
   }

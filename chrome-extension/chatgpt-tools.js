@@ -1,5 +1,5 @@
 (() => {
-  const version = 29;
+  const version = 33;
   // A copy left in this tab by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive = () => {try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -8,7 +8,18 @@
   const visible = el => !!el && el.getClientRects().length > 0;
   // Collapsed long prompts can omit their marker from innerText while retaining it in textContent.
   const requestText = el => el ? el.textContent || el.innerText || '' : '';
+  // Walking every element for shadow roots is the costliest read on ChatGPT's large page, and a
+  // reply check asks for them a dozen times: several jobs' ChatGPT tabs share one Chrome
+  // process, and these walks froze them all. The roots are kept for 2 seconds (ChatGPT adds
+  // none while it writes), less any that left the page.
+  let rootsCache = null, rootsAt = 0;
+  const rootLive = root => root === document || (root.host ? root.host.isConnected : !!root.defaultView?.frameElement?.isConnected);
   function pageRoots() {
+    if (rootsCache && Date.now() - rootsAt < 2000) return rootsCache.filter(rootLive);
+    rootsCache = walkRoots();rootsAt = Date.now();
+    return rootsCache;
+  }
+  function walkRoots() {
     const roots=[document],seen=new Set(roots);
     for(let index=0;index<roots.length && index<100;index++)for(const node of roots[index].querySelectorAll('*')) {
       let nested=node.shadowRoot;
@@ -50,7 +61,17 @@
     }
     return false;
   }
+  // One check reads the messages many times over (the reply, the request, whether ChatGPT is
+  // still writing): they are found once per run of code and reused until it yields.
+  let messageMemo = null;
   const messageNodes = role => {
+    if (messageMemo?.has(role)) return [...messageMemo.get(role)];
+    const nodes = findMessageNodes(role);
+    if (!messageMemo) {messageMemo = new Map();Promise.resolve().then(() => {messageMemo = null;});}
+    messageMemo.set(role, nodes);
+    return [...nodes];
+  };
+  const findMessageNodes = role => {
     let nodes = queryAll(`[data-message-author-role="${role}"],[data-turn="${role}"],[data-message-role="${role}"],${role==='user'?'[data-user-message-bubble]':'[data-dil-response]'}`);
     // Prefer the inner author message when both it and its turn have a role.
     nodes=nodes.filter(node=>!nodes.some(other=>other!==node && node.contains(other)));
@@ -90,6 +111,8 @@
     const reply = assistantMessages().filter(node => !user || follows(user,node)).at(-1);
     if (!reply) return false;
     if (reply.querySelector('.result-streaming,[data-is-streaming="true"],[class*="streaming-animation"]')) return true;
+    // innerText lays the page out: only for a short reply, never for one being written at length.
+    if ((reply.textContent || '').replace(/\s+/g,' ').trim().length > 2000) return false;
     const text = (reply.innerText || reply.textContent || '').replace(/\s+/g,' ').trim();
     return !!text && text.length < 200 && WORKING_TEXT.test(text) && !/[{}]/.test(text);
   };
@@ -137,14 +160,45 @@
   function rememberRequest(receipt, user) {
     return {...receipt,userMessageId:nodeId(user),conversationPath:conversationPath()};
   }
-  async function send(prompt, previousReceipt) {
+  // For typing a prompt without the window having the focus (see typePrompt in background.js):
+  // the message box is emptied, focused inside the page and selected, so the text the extension
+  // then types into this tab alone replaces it. Nothing is sent here.
+  async function prepareInsert() {
+    if (location.hostname !== 'chatgpt.com') throw new Error('The assigned ChatGPT tab is no longer on chatgpt.com.');
+    if (generating()) throw new Error('ChatGPT is still responding. Wait before sending another prompt.');
+    const composer = findComposer();
+    if (!composer) throw new Error('ChatGPT composer not found: the ChatGPT page has not drawn its message box yet (busy or still loading).');
+    composer.scrollIntoView({block:'center'});
+    composer.focus();
+    if (composer.tagName === 'TEXTAREA') composer.select();
+    else {
+      const selection = window.getSelection(), range = document.createRange();
+      range.selectNodeContents(composer);selection.removeAllRanges();selection.addRange(range);
+    }
+    return {ready:true};
+  }
+  // options.confirm false: returns right after the click, without waiting for the page to show
+  // the sent message. The background confirms it by ChatGPT's own request leaving the tab (a page
+  // behind other windows draws nothing, so its sent message can take a long time to appear), and
+  // asks confirmSend only when that request is not seen.
+  async function send(prompt, previousReceipt, options = {}) {
     if (location.hostname !== 'chatgpt.com') throw new Error('Open and sign into ChatGPT first.');
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('The app returned an empty prompt. Check the collected JD and try again.');
     if (generating()) throw new Error('ChatGPT is still responding. Wait before sending another prompt.');
+    // How long each part took, so a slow send shows where its time went.
+    const began = Date.now(), phases = {};
     let composer;
-    const readyUntil = Date.now() + 10000;
-    do {composer = findComposer();if (composer) break;await pause(100);} while (Date.now() < readyUntil);
-    if (!composer) throw new Error('ChatGPT composer not found. Sign in or finish any verification, then retry.');
+    // With several jobs at once ChatGPT can take a while to draw its message box: it is given
+    // 30 seconds. Only a page that shows ChatGPT's own Log in is called signed out.
+    const readyUntil = Date.now() + 30000;
+    do {composer = findComposer();if (composer) break;await pause(250);} while (Date.now() < readyUntil);
+    phases.messageBox = Date.now() - began;
+    if (!composer) {
+      const signedOut = [...document.querySelectorAll('[data-testid="login-button"],[data-testid="signup-button"],a[href*="/auth/login"],button')]
+        .some(el => visible(el) && (el.matches('[data-testid="login-button"],[data-testid="signup-button"],a[href*="/auth/login"]') || /^(?:log in|sign up for free|sign up)$/i.test((el.textContent || '').trim())));
+      throw new Error(signedOut ? 'ChatGPT composer not found: ChatGPT is signed out. Sign in to ChatGPT, then retry.'
+        : 'ChatGPT composer not found: the ChatGPT page has not drawn its message box yet (busy or still loading).');
+    }
     let existing = editorCharacters(composerText(composer));
     const requestBody = marker => prompt + '\n\nRequest reference: ' + marker + '. Do not include this reference in your response.';
     // A failed insertion check used to lose the receipt. Recover only our exact
@@ -195,6 +249,7 @@
         throw new Error('ChatGPT editor is empty after insertion. Finish any sign-in or verification, then retry.');
       }
     }
+    phases.insert = Date.now() - began - phases.messageBox;
     let button;
     const sendUntil = Date.now() + 10000;
     do {button = findSend(composer);if (button) break;await pause(100);} while (Date.now() < sendUntil);
@@ -203,10 +258,20 @@
       composer.focus();
       composer.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));
     }
-    let fallbackAttempted = !button;
-    const confirmUntil = Date.now() + 15000;
-    const fallbackAt = Date.now() + 3000;
+    phases.sendButton = Date.now() - began - phases.messageBox - phases.insert;
+    if (options.confirm === false) return {...receipt,pendingConfirm:true,clickedSend:!!button,phases};
+    return confirmSend(prompt,receipt,{fallbackAttempted:!button});
+  }
+  // Waits for the page to show the sent prompt (or ChatGPT at work on it), pressing Enter once if
+  // the draft is still there unsent.
+  async function confirmSend(prompt, given, {fallbackAttempted = false, waitMs = 15000, fallbackMs = 3000} = {}) {
+    const {pendingConfirm, clickedSend, ...receipt} = given || {};
+    const body = prompt + '\n\nRequest reference: ' + receipt.marker + '. Do not include this reference in your response.';
+    const confirmUntil = Date.now() + waitMs;
+    const fallbackAt = Date.now() + fallbackMs;
     do {
+      // The extension saw the prompt's request leave this tab: nothing more to check or press.
+      if (globalThis.ResumeApplyChat?.confirmedMarker === receipt.marker) return receipt;
       const user = userMessages().at(-1);
       if (requestText(user).includes(receipt.marker)) return rememberRequest(receipt,user);
       const current = findComposer(body);
@@ -357,7 +422,9 @@
   // How long the reply must stay unchanged, after ChatGPT stops generating, before it is read.
   const QUIET_MS=400;
   // While a reply is awaited, the extension's worker (never slowed) asks for a check this often.
-  const POLL_MS=600;
+  // The extension is told when ChatGPT finishes a reply (its stream closes: see chatStreamEnded in
+  // background.js) and checks then. These checks are only the fallback, should that signal not come.
+  const POLL_MS=10000;
   function checkResponse() {
     if(responseWatch)responseWatch.check();
     return {watching:!!responseWatch};
@@ -381,6 +448,11 @@
     }
     async function check() {
       if(responseWatch!==watch || watch.notifying)return;
+      // Three things ask for checks (page changes, a timer, the extension's worker): at most
+      // one runs each 400 ms, and one asked for sooner is put off to then.
+      const since=Date.now()-(watch.ranAt || 0);
+      if(since<400){later(450-since);return;}
+      watch.ranAt=Date.now();
       // The extension reloaded (an update, or its reload button): this copy can no longer reach
       // it, and sending would only throw "Extension context invalidated". It stops; the
       // extension's heartbeat starts a new watch in a fresh copy.
@@ -431,8 +503,10 @@
     // Attributes too: the Stop button turning back into Send is often only an attribute change.
     // While ChatGPT writes, the page changes with every word: hundreds of times a second. Each
     // check reads the whole reply, so changes are gathered and checked at most every 250 ms.
-    watch.observer=new MutationObserver(()=>{if(watch.pending)return;watch.pending=setTimeout(()=>{watch.pending=null;check();},250);});watch.observer.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-testid','aria-label','disabled','data-state']});
-    watch.interval=setInterval(check,1000);
+    // No watching of every change on the page while ChatGPT writes: that kept several ChatGPT tabs
+    // busy. The finished reply is signalled instead (chatStreamEnded), with a slow check behind it.
+    watch.observer={disconnect(){}};
+    watch.interval=setInterval(check,POLL_MS);
     later(POLL_MS);
     watch.timeout=setTimeout(()=>{if(responseWatch===watch){chrome.runtime.sendMessage({event:'chat-response-timeout',id,kind,marker:receipt.marker}).catch(()=>{});stopResponseWatch();}},20*60*1000);
     responseWatch=watch;return {watching:true};
@@ -564,5 +638,5 @@
     return {generating:generating(), busy:busy.join(', '), visibility:document.visibilityState, text:text.slice(0, 20000), length:text.length, users:users.length,
       found:node ? (node.matches('[data-message-author-role="assistant"]') ? 'author' : node.matches('[data-turn="assistant"]') ? 'turn' : node.matches('[data-message-role="assistant"]') ? 'role' : node.matches('[data-dil-response]') ? 'response' : 'markdown') : '', url:location.pathname};
   }
-  globalThis.ResumeApplyChat = {version,alive,send,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply,conversationReply};
+  globalThis.ResumeApplyChat = {version,alive,send,confirmSend,prepareInsert,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply,conversationReply};
 })();

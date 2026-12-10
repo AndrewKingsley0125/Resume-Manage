@@ -409,6 +409,12 @@
                 <button id="extension-save-password" class="btn btn-ghost btn-sm" type="button">Save password</button>
                 <span id="extension-password-state" class="text-[12px] text-muted"></span>
               </div>
+              <div class="ext-pairing-row mt-2 flex flex-wrap items-center gap-2">
+                <span class="ext-pairing-label text-[13px] text-muted">Chrome for jobs</span>
+                <button id="chrome-restart-jobs" class="btn btn-ghost btn-sm" type="button" title="Closes Chrome normally and opens it again with your tabs, with Chrome's slowing of unseen windows turned off. Websites cannot see this.">Restart Chrome for jobs</button>
+                <span id="chrome-jobs-state" class="text-[12px] text-muted"></span>
+              </div>
+              <p class="muted small mb-0 mt-2">Chrome slows down windows you cannot see: on another virtual desktop, covered, or in the background. Restarted for jobs, it runs them at full speed, so jobs on the app's desktop keep pace while you work on another. Jobs that open by themselves go to the desktop the app is on.</p>
               <p class="muted small mb-0 mt-2">A site that wants an account is applied to as a guest where it offers one; otherwise an account is made with this profile's email address and the password above, and a site that already has one is signed in to. The password is kept in this computer's own key store, never in the profile file, and is never sent to ChatGPT.</p>
               <p class="muted small mb-0 mt-2">Enter it in the extension's side panel. A browser paired with this code runs only this profile's jobs; use a separate Chrome profile for each person.</p>
             </details>
@@ -463,6 +469,7 @@
               </div>
               <span id="extension-driving-note" class="ext-driving-note rounded-full bg-lz-warning-bg px-2.5 py-0.5 text-[12px] font-semibold text-lz-warning" hidden></span>
               <!-- The answers this profile gives each job site's usual questions: see, edit, add. -->
+              <button id="extension-inbox-open" class="btn btn-ghost btn-sm" type="button" title="Questions jobs left blank because nothing in your profile answers them. Answer each once: it is saved to My answers and used on every job after.">Questions for you <span id="extension-inbox-count" class="ml-1 hidden rounded-full bg-accent px-1.5 text-[11px] font-semibold text-white"></span></button>
               <button id="extension-site-answers-open" class="btn btn-ghost btn-sm" type="button" title="The answers saved for the questions each job site asks on every job. See them, change them, or add your own.">Saved answers</button>
               <!-- The on/off settings, folded into one menu. -->
               <details id="extension-options" class="relative">
@@ -889,6 +896,13 @@
           Export the issue report to see exactly why each site stops.
         </p>
         <div id="sites-body" class="min-h-0 flex-1 overflow-auto rounded-lg border border-line"></div>
+        <div class="mt-3 flex flex-wrap items-center gap-3 text-sm">
+          <label class="flex items-center gap-2" title="On: when a job stops, a safe copy of the page is saved, and your own steps on the job site after it are recorded (never what you type). Off: the log still says why each job stopped, without the pages.">
+            <input id="debug-logging" type="checkbox"> Debug logging (page snapshots and your steps after a stop)
+          </label>
+          <span id="logs-size" class="muted"></span>
+          <button id="logs-clear" class="btn btn-ghost btn-sm ml-auto" type="button">Clear logs</button>
+        </div>
         <div class="modal-actions mt-4 border-t border-line pt-4">
           <span id="sites-status" class="muted mr-auto text-sm"></span>
           <button class="btn btn-ghost" data-sites-close type="button">Close</button>
@@ -1209,6 +1223,26 @@
         </form>
         <div id="site-answers-body" class="modal-body min-h-0 flex-1 overflow-y-auto py-2 pr-1"></div>
         <p id="site-answers-status" class="m-0 shrink-0 border-t border-line pt-2.5 text-[12px] text-muted"></p>
+      </div>
+    </div>
+
+    <!-- Questions for you: questions jobs left blank, answered once into My answers. -->
+    <div id="answer-inbox" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="answer-inbox-title">
+      <div class="modal-backdrop" data-inbox-close></div>
+      <div class="modal-card modal-card-wide h-[86vh] w-[min(920px,96vw)]">
+        <div class="modal-header-row">
+          <div>
+            <h2 id="answer-inbox-title" class="m-0 text-lg font-bold">Questions for you</h2>
+            <p class="muted small mb-0 mt-0.5">Questions jobs left blank because nothing in this profile answers them. Answer one once: it is saved to this profile's My answers (where you can change or delete it), used on every job after it, and Auto-fill runs again on the jobs still waiting on it.</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" data-inbox-close type="button">Close</button>
+        </div>
+        <div class="flex shrink-0 flex-wrap items-center gap-2 border-b border-line pb-3">
+          <input id="answer-inbox-search" type="search" placeholder="Search questions" class="min-w-[220px] flex-1 rounded-lg border border-line bg-elev px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent" />
+          <label class="m-0 flex items-center gap-1.5 text-[13px] text-muted"><input id="answer-inbox-all" type="checkbox"> Show answered and dismissed</label>
+        </div>
+        <div id="answer-inbox-body" class="modal-body min-h-0 flex-1 overflow-y-auto py-2 pr-1"></div>
+        <p id="answer-inbox-status" class="m-0 shrink-0 border-t border-line pt-2.5 text-[12px] text-muted" role="status"></p>
       </div>
     </div>
 

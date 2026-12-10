@@ -10,11 +10,16 @@ const { jdDrivenAllowed } = require('./machine');
 // The JD-driven prompt is on only for the computers listed in machine.js.
 Resume.features.jdDriven = jdDrivenAllowed();
 const { createExtensionBridge } = require('./extension-bridge');
+const { createDesktops } = require('./desktops');
+const chromeLaunch = require('./chrome-launch');
+const { createAnswerInbox } = require('./answer-inbox');
 const { createIssueLog } = require('./issue-log');
 const { renderExtensionResume } = require('./extension-render');
 const { createDiscovery, registerDiscoveryIpc } = require('./discovery');
 const { writeFileAtomic, keepUnreadable, sealProfiles, openProfiles, hasPlainSensitive } = require('./safe-storage');
 let extensionBridge = null;
+let answerInbox = null;
+let issueLog = null;
 let discovery = null;
 
 const PROFILES_FILE = 'profiles.json';
@@ -64,13 +69,25 @@ function getJdPath(profileId) {
   return path.join(getJdsDir(), `${id}.txt`);
 }
 
+// A phone number or name pasted from another app can carry invisible text-direction and
+// zero-width marks ("+1 ‪(555) 555-0100‬"). They went into every form and into the resume,
+// and Workday then rejected the phone number as an invalid format. Removed from the contact
+// fields whenever profiles are read; the next save stores them clean.
+const INVISIBLE_MARKS = /[​-‏‪-‮⁠-⁤﻿]/g;
+const CONTACT_FIELDS = ['name', 'firstName', 'lastName', 'email', 'phone', 'location', 'linkedin', 'github', 'website'];
+function withoutInvisibleMarks(profile) {
+  if (!profile || typeof profile !== 'object') return profile;
+  const clean = {...profile};
+  for (const key of CONTACT_FIELDS) if (typeof clean[key] === 'string') clean[key] = clean[key].replace(INVISIBLE_MARKS, '').trim();
+  return clean;
+}
 function readProfiles() {
   const filePath = getProfilesPath();
   try {
     if (!fs.existsSync(filePath)) return [];
     const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? openProfiles(parsed, safeStorage) : [];
+    return Array.isArray(parsed) ? openProfiles(parsed, safeStorage).map(withoutInvisibleMarks) : [];
   } catch (err) {
     // Copied aside first, so a save made after this cannot overwrite the only copy.
     const copy = keepUnreadable(filePath);
@@ -1348,8 +1365,14 @@ function releaseProfile(profileId, win) {
 // monitors, the one opposite the window that runs this profile, so the board stays in view; with
 // one, that screen. Falls back to the app's first window, and to nothing at all while the app has
 // no window: then the browser chooses for itself.
-function appScreenArea(profileId) {
+// The app window a profile's jobs belong with: the one running it, or else the app's first.
+function appWindowFor(profileId) {
   const win = windowOf(profileId) || (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null) || [...appWindows][0];
+  return win && !win.isDestroyed() ? win : null;
+}
+const desktops = createDesktops({log: message => console.warn(message)});
+function appScreenArea(profileId) {
+  const win = appWindowFor(profileId);
   if (!win || win.isDestroyed()) return null;
   try {
     // Job windows open on the screen opposite the app, so they never cover it: with several
@@ -1513,6 +1536,8 @@ app.on('before-quit', event => {
     tidiedUp = true;
     if (extensionBridge) extensionBridge.stop().catch(() => {});
     if (discovery) discovery.close().catch(() => {});
+    desktops.stop();
+    if (answerInbox) answerInbox.flush();
     if (tray) {tray.destroy();tray = null;}
     app.quit();
   };
@@ -1532,17 +1557,25 @@ app.whenReady().then(async () => {
     const raw = JSON.parse(fs.readFileSync(getProfilesPath(), 'utf-8'));
     if (hasPlainSensitive(raw) && safeStorage.isEncryptionAvailable()) writeProfiles(openProfiles(raw, safeStorage));
   } catch (_) { /* no profiles yet, or unreadable: readProfiles reports it */ }
+  issueLog = createIssueLog({dir: path.join(app.getPath('userData'), 'logs'), appVersion: app.getVersion()});
+  answerInbox = createAnswerInbox({file: path.join(app.getPath('userData'), 'answer-inbox.json')});
   extensionBridge = createExtensionBridge({
+    answerInbox,
     statePath: path.join(app.getPath('userData'), 'extension-bridge.json'),
     getProfiles: readProfiles,
     buildPrompt,
     // Whether this company's folder is already taken by another application, so a company typed
     // for a job that has not exported yet is refused there rather than at the export.
     appArea: appScreenArea,
+    // Job windows open on the virtual desktop the app is on (see desktops.js).
+    desktop: {
+      status: async profileId => {const win = appWindowFor(profileId);return win ? desktops.status(win) : {known:false};},
+      place: async (profileId, marker) => {const win = appWindowFor(profileId);return win ? desktops.place(win, marker) : {moved:false, reason:'the app has no window'};},
+    },
     // Read when a job reaches a sign-in or sign-up page, and never sent with anything else.
     sitePassword,
     // Why jobs stop, for diagnosing and fixing them: logs/issues-DAY.jsonl (see issue-log.js).
-    issueLog: createIssueLog({dir: path.join(app.getPath('userData'), 'logs'), appVersion: app.getVersion()}),
+    issueLog,
     companyTaken: (profile, company) => {
       const saveFolder = profile && profile.saveFolder;
       if (!saveFolder) return '';
@@ -1574,6 +1607,8 @@ app.whenReady().then(async () => {
       return {resume, files:result};
     },
   });
+  // Questions for you starts with the ones the issue log already holds (once).
+  try {answerInbox.seed(issueLog.read ? issueLog.read() : [], extensionBridge.profileOfJob);} catch (_) { /* filled from new jobs instead */ }
   await extensionBridge.start();
   // Job discovery runs in its own worker thread with its own database file.
   discovery = createDiscovery({
@@ -1735,6 +1770,40 @@ app.whenReady().then(async () => {
   // issues.jsonl (the raw issue log) and snapshots/ (the safe copies of the pages where jobs
   // stopped, which report.md and issues.jsonl refer to by these same paths).
   ipcMain.handle('issues:sites', () => extensionBridge.siteResults());
+  // Debug logging on or off, and Clear logs (issue-log.js), from the Site results window.
+  // Chrome with the options that keep job windows at full speed (see chrome-launch.js).
+  // Questions for you (answer-inbox.js): the list, and what you did with each.
+  ipcMain.handle('inbox:list', (_event, profileId) => answerInbox ? {items: answerInbox.list(profileId)} : {items: []});
+  ipcMain.handle('inbox:count', (_event, profileId) => answerInbox ? answerInbox.openCount(profileId) : 0);
+  ipcMain.handle('inbox:set', (_event, {profileId, key, status, answer}) => {
+    if (!answerInbox) return {items: []};
+    const items = status === 'answered' ? answerInbox.answered(profileId, key, answer) : status === 'dismissed' ? answerInbox.dismiss(profileId, key) : answerInbox.reopen(profileId, key);
+    return {items};
+  });
+  ipcMain.handle('chrome:status', () => chromeLaunch.chromeStatus());
+  ipcMain.handle('chrome:restartForJobs', async (event) => {
+    const status = await chromeLaunch.chromeStatus();
+    if (status.running) {
+      const answer = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {type: 'question', buttons: ['Restart Chrome', 'Cancel'], defaultId: 0, cancelId: 1, title: 'Restart Chrome for jobs',
+        message: 'Close Chrome and open it again for jobs?',
+        detail: 'Chrome closes normally and reopens with your tabs. Jobs that are running pause while it restarts and carry on afterwards. Finish anything you are typing in Chrome first.'});
+      if (answer.response !== 0) return {canceled: true};
+    }
+    return chromeLaunch.restartForJobs();
+  });
+  ipcMain.handle('issues:usage', () => issueLog ? issueLog.usage() : null);
+  ipcMain.handle('issues:setDebug', (_event, on) => issueLog ? {...issueLog.usage(), debug: issueLog.setDebug(on === true)} : null);
+  ipcMain.handle('issues:clear', async (event) => {
+    if (!issueLog) return null;
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    const used = issueLog.usage();
+    const mb = (used.bytes / 1048576).toFixed(1);
+    const answer = await dialog.showMessageBox(parent, {type: 'warning', buttons: ['Clear logs', 'Cancel'], defaultId: 1, cancelId: 1, title: 'Clear logs',
+      message: `Delete all issue logs and page snapshots (${mb} MB)?`,
+      detail: 'Your jobs, their history and Site results are kept. Export the issue report first if you still need it.'});
+    if (answer.response !== 0) return {canceled: true, ...used};
+    return issueLog.clear();
+  });
   ipcMain.handle('issues:export', async (event) => {
     const parent = BrowserWindow.fromWebContents(event.sender);
     const stamp = new Date().toISOString().slice(0, 10);

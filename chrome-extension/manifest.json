@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Resume Manager Apply",
-  "version": "0.6.31",
+  "version": "1.0.1",
   "description": "Manually prepare, review, and fill job applications with Resume Manager.",
   "minimum_chrome_version": "120",
   "permissions": [
@@ -11,7 +11,8 @@
     "alarms",
     "activeTab",
     "sidePanel",
-    "debugger"
+    "debugger",
+    "webRequest"
   ],
   "host_permissions": [
     "http://127.0.0.1:17373/*",

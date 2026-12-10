@@ -21,7 +21,7 @@ const autoPilot = profile => {const count = Math.trunc(Number(profile && profile
 const fail = (message, status = 400, code = '') => Object.assign(new Error(message), {status, ...(code ? {code} : {})});
 const text = (value, limit = 200000) => typeof value === 'string' ? value.slice(0, limit) : '';
 
-function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, sitePassword = () => '', issueLog = null, now = Date.now}) {
+function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResume, companyTaken = () => '', appArea = () => null, desktop = null, answerInbox = null, sitePassword = () => '', issueLog = null, now = Date.now}) {
   let state = {connections:[], jobs:[]};
   let server = null, error = '';
   const busy = new Set();
@@ -76,7 +76,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     return profile;
   }
   const safeConnection = c => ({id:c.id, name:c.name, connected:c.lastSeen > 0 && now() - c.lastSeen < 90000, lastSeen:c.lastSeen, pairedAt:c.pairedAt || null, profileId:c.profileId || null});
-  const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, needsCompany:!!job.needsCompany, needsPassword:!!job.needsPassword, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null});
+  const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, needsCompany:!!job.needsCompany, needsPassword:!!job.needsPassword, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], steps:job.steps || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null});
   // Steps the app can start for a job; its extension runs them and reports back.
   const COMMANDS = ['open','fullAuto','prepare','confirmResume','replaceResume','auto','scan','ask','fill','complete','fail','focus','details','stop'];
   const pendingCommands = job => (job.commands || []).filter(c => !c.done);
@@ -104,6 +104,11 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (!issueLog) return;
     try {issueLog.record({jobId:job.id, company:job.company || '', title:job.title || '', url:job.url || '', stage:entry.stage || (job.progress && job.progress.key) || '', ...entry}, {secrets:secretsOf(job)});}
     catch (_) { /* the log never stops a job */ }
+    // Questions left for you go to the profile's Questions for you (answer-inbox.js).
+    if (answerInbox && entry.kind === 'field' && Array.isArray(entry.fields)) {
+      let host = '';try {host = new URL(job.url).hostname;} catch (_) { /* no host */ }
+      try {answerInbox.note(job.profileId, job, entry.fields, {host});} catch (_) { /* never stops a job */ }
+    }
   }
   const profileName = id => {const p = getProfiles().find(item => item.id === id);return p ? [p.firstName, p.lastName].filter(Boolean).join(' ') || 'Unnamed profile' : '';};
   // Each linked browser belongs to one profile and runs only that profile's jobs: the
@@ -121,7 +126,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     const events = job.events || [], icon = job.page && job.page.icon || '', pending = job.pendingResume || '';
     return crypto.createHash('sha1').update(JSON.stringify([job.profileId, job.connectionId, job.url, job.company, job.title, job.status,
       job.needsCompany, job.needsPassword, job.completedAt, job.outcome, job.failure, !!job.files, job.error, job.progress,
-      events.length, events.at(-1), job.page && job.page.title, icon.length, icon.slice(-32), pending.length, pending.slice(-64),
+      events.length, events.at(-1), (job.steps || []).length, (job.steps || []).at(-1), job.page && job.page.title, icon.length, icon.slice(-32), pending.length, pending.slice(-64),
       pendingCommands(job).map(c => [c.id, c.action, c.at, c.response ? c.response.length : 0]), job.lastCommand])).digest('base64').slice(0, 16);
   }
   // The board asks every second or so. It says which jobs it already has (id: fingerprint), and
@@ -297,6 +302,9 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       // Gmail. Off unless the profile turned it on: it opens the mailbox this Chrome is signed
       // in to, and nothing is read until a page actually asks for a code.
       emailCodes:profile?.emailCodes === true,
+      // Debug logging (issue-log.js): off, the extension takes no page snapshots and does not
+      // record your steps after a stop.
+      debugLog:issueLog ? issueLog.debug() !== false : false,
       // Whether a job that has ended deletes its own ChatGPT conversation from the account.
       // On unless this profile turned it off, automatic mode included: it is about tidiness,
       // not about how the application is run.
@@ -373,6 +381,16 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     }
     // What the extension saw when something failed (a field it could not fill, a page it could
     // not read): kept in the issue log only. Allowed at any time, an ended job's included.
+    // One step Full auto or Auto-fill took (which step, why it was chosen, how long it took), for
+    // the job's Steps in the app. Kept apart from its history, which it would crowd out.
+    if (kind === 'step') {
+      const steps = job.steps || (job.steps = []);
+      const ms = Math.max(0, Math.round(Number(body.ms) || 0));
+      steps.push({at:Number(body.at) || now(), step:text(body.step, 40), name:text(body.name, 80), why:text(body.why, 300), ms,
+        ...(body.note ? {note:text(body.note, 300)} : {}), ...(body.error ? {error:text(body.error, 300)} : {})});
+      if (steps.length > 100) steps.splice(0, steps.length - 100);
+      persist();return {ok:true};
+    }
     if (kind === 'issue') {
       logIssue(job, {kind:body.kind === 'field' ? 'field' : 'page', stage:text(body.stage, 40), category:text(body.category, 40) || undefined, level:'attention',
         text:text(body.text, 2000), url:typeof body.url === 'string' && body.url ? body.url : job.url,
@@ -660,6 +678,11 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       if (req.url === '/v1/site-answers' && req.method === 'GET') return reply(200, {books:profileBooks(client.profileId), imported:!!(state.siteAnswersImported || {})[client.profileId]});
       if (req.url === '/v1/site-answers' && req.method === 'POST') return reply(200, learnedBook(client.profileId, body.site, body.book));
       if (req.url === '/v1/site-answers/import' && req.method === 'POST') return reply(200, importBook(client.profileId, body));
+      // Job windows on the app's own virtual desktop (see desktops.js): whether the app is on a
+      // desktop other than the one in view, and moving a new window (found by a marker in its
+      // title) there.
+      if (req.url === '/v1/desktop' && req.method === 'GET') return reply(200, desktop ? await desktop.status(client.profileId) : {known:false});
+      if (req.url === '/v1/desktop/place' && req.method === 'POST') return reply(200, desktop ? await desktop.place(client.profileId, String(body.marker || '')) : {moved:false, reason:'not available'});
       const eventUrl = new URL(req.url,'http://127.0.0.1');
       if (eventUrl.pathname === '/v1/events' && req.method === 'GET') {
         const cursor = eventUrl.searchParams.get('after') || '';
@@ -669,7 +692,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         client.lastSeen = now();
         return reply(200,clientState(client));
       }
-      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result|issue))?$/.exec(req.url);
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result|issue|step))?$/.exec(req.url);
       if (!match || req.method !== (!match[2] || ['docx','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
     } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
@@ -710,6 +733,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   }
   // How well each site runs (issue-log.js siteStats), for the app's Site results window.
   function siteResults(options = {}) {return siteStats(state.jobs, {now:now(), ...options});}
-  return {start, stop, closeBrowserWindows, passwordSaved, issueReport, siteResults, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
+  const profileOfJob = id => (state.jobs.find(job => job.id === id) || {}).profileId || '';
+  return {profileOfJob, start, stop, closeBrowserWindows, passwordSaved, issueReport, siteResults, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
 }
 module.exports = { createExtensionBridge, PORT };

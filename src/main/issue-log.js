@@ -42,6 +42,9 @@ function siteOf(url) {
 // What kind of problem a message describes. The first that fits wins, so specific kinds come
 // before general ones.
 const CATEGORIES = [
+  ['debug-scan', /^site scan you asked for/i, 'Site scan (you asked for it)'],
+  ['human-steps', /^what you did after automation stopped/i, 'What you did after automation stopped'],
+  ['posting-gone', /job posting no longer exists/i, 'Job posting no longer exists'],
   ['stopped-by-you', /stopped by you/i, 'Stopped by you'],
   ['marked-failed', /^marked failed: (?:no resume was exported|marked failed)$/i, 'Marked failed by you'],
   ['jd-not-read', /no job description was found|job description (?:could not be|was not) read|job description is empty|job description read from the page looks incomplete|description (?:is )?too short/i, 'Job description not read'],
@@ -59,6 +62,7 @@ const CATEGORIES = [
   ['page-loading', /still loading/i, 'Page still loading'],
   ['questions-changed', /questions? changed|question scan was cleared/i, 'Questions changed while filling'],
   ['captcha', /captcha/i, 'CAPTCHA'],
+  ['verify-link', /verification link|link in the (?:verification |verify )?e-?mail|verify(?:ing)? (?:the |your )?(?:account|e-?mail) by (?:its|the) link/i, 'Emailed verification link'],
   ['verification-code', /verification|one-time|\bcode\b[^.]*(?:e-?mail|sent)|(?:e-?mail|sent)[^.]*\bcode\b/i, 'Emailed verification code'],
   ['sign-in', /\baccount\b|sign.?in|log ?in|password/i, 'Sign-in / account'],
   ['no-form', /no application questions were found|open the application form/i, 'Application form not reached'],
@@ -188,6 +192,8 @@ function createIssueLog({dir, now = Date.now, appVersion = ''} = {}) {
   // Writes one record. A full day's file goes on in issues-DAY-2.jsonl and so on.
   function record(entry, {secrets = []} = {}) {
     if (!dir) return null;
+    // Your own steps are recorded only with debug logging on.
+    if (entry.category === 'human-steps' && !debug()) return null;
     try {
       fs.mkdirSync(dir, {recursive:true});
       const today = dayOf(now());
@@ -204,7 +210,7 @@ function createIssueLog({dir, now = Date.now, appVersion = ''} = {}) {
         ...(entry.detail ? {detail:maskDeep(entry.detail, mask)} : {}),
         versions:{app:appVersion, ...(entry.versions ? maskDeep(entry.versions, mask) : {})},
       };
-      if (entry.snapshot) {try {const saved = saveSnapshot(entry.snapshot, mask, line);if (saved) line.snapshot = saved;} catch (_) { /* the record is kept without it */ }}
+      if (entry.snapshot && (entry.category === 'debug-scan' || debug())) {try {const saved = saveSnapshot(entry.snapshot, mask, line);if (saved) line.snapshot = saved;} catch (_) { /* the record is kept without it */ }}
       let name = `issues-${today}.jsonl`;
       for (let part = 2; part < 50; part++) {
         let size = 0;try {size = fs.statSync(path.join(dir, name)).size;} catch (_) { /* new file */ }
@@ -224,7 +230,41 @@ function createIssueLog({dir, now = Date.now, appVersion = ''} = {}) {
     }
     return out;
   }
-  return {record, read, dir, files:() => files().map(name => path.join(dir, name))};
+  // Debug logging: page snapshots and the steps you take after a stop. On unless turned off
+  // (Site results window); kept in logs/settings.json, which Clear logs leaves in place. Off,
+  // the log still says why each job stopped, without the pages. A Scan job site you press
+  // yourself keeps its snapshot either way.
+  const settingsFile = () => path.join(dir, 'settings.json');
+  function debug() {try {return JSON.parse(fs.readFileSync(settingsFile(), 'utf8')).debug !== false;} catch (_) {return true;}}
+  function setDebug(on) {
+    try {fs.mkdirSync(dir, {recursive:true});fs.writeFileSync(settingsFile(), JSON.stringify({debug:on !== false}), {encoding:'utf8', mode:0o600});} catch (_) { /* stays as it was */ }
+    return debug();
+  }
+  // What the logs take on disk.
+  function sizeOf(target) {
+    let bytes = 0, count = 0;
+    try {
+      const stat = fs.statSync(target);
+      if (!stat.isDirectory()) return {bytes:stat.size, count:1};
+      for (const name of fs.readdirSync(target)) {const inner = sizeOf(path.join(target, name));bytes += inner.bytes;count += inner.count;}
+    } catch (_) { /* gone */ }
+    return {bytes, count};
+  }
+  function usage() {
+    const logs = files().reduce((sum, name) => sum + sizeOf(path.join(dir, name)).bytes, 0);
+    const snaps = sizeOf(snapshotRoot());
+    return {bytes:logs + snaps.bytes, logBytes:logs, snapshotBytes:snaps.bytes, logFiles:files().length, snapshots:snaps.count, debug:debug()};
+  }
+  // Clear logs: every issue record and page snapshot. Jobs, their history and Site results
+  // (kept with the jobs, not here) stay.
+  function clear() {
+    const before = usage();
+    for (const name of files()) {try {fs.unlinkSync(path.join(dir, name));} catch (_) { /* in use: left */ }}
+    try {fs.rmSync(snapshotRoot(), {recursive:true, force:true});} catch (_) { /* left */ }
+    const after = usage();
+    return {...after, freed:Math.max(0, before.bytes - after.bytes)};
+  }
+  return {record, read, dir, debug, setDebug, usage, clear, files:() => files().map(name => path.join(dir, name))};
 }
 
 // ---------- The report ----------
@@ -343,7 +383,7 @@ function buildReport({jobs = [], issues = [], appVersion = '', generatedAt = Dat
 
   // What the extension saw on the page when a field failed: the control, the answer tried and
   // the options the site offered. Present for jobs run since the issue log began.
-  const detailed = issues.filter(issue => issue.kind === 'field' || issue.detail);
+  const detailed = issues.filter(issue => (issue.kind === 'field' || issue.detail) && !['debug-scan', 'human-steps'].includes(issue.category));
   lines.push('## Page details recorded by the extension', '');
   if (!detailed.length) lines.push('None yet: these are recorded for jobs run from this version on.', '');
   else {
@@ -354,6 +394,21 @@ function buildReport({jobs = [], issues = [], appVersion = '', generatedAt = Dat
       for (const issue of list.slice(-40)) lines.push(JSON.stringify({at:issue.at, job:issue.job?.company, page:`${issue.site?.host || ''}${issue.site?.path || ''}`, stage:issue.stage, category:issue.category, text:issue.text, fields:issue.fields, detail:issue.detail, snapshot:issue.snapshot || null, versions:issue.versions}));
       lines.push('```', '');
     }
+  }
+
+  // Scan job site (the extension's debug button) and the steps you took yourself after
+  // automation stopped: newest first, each in full in issues.jsonl.
+  const scans = issues.filter(issue => issue.category === 'debug-scan' || issue.category === 'human-steps').slice(-30).reverse();
+  lines.push('## Site scans and your own steps', '');
+  if (!scans.length) lines.push('None yet. When a site is not read or Full auto stops, press Scan job site in the extension; your own steps after a stop are recorded by themselves.', '');
+  for (const issue of scans) {
+    lines.push(`### ${when(issue.at)} ${CATEGORY_NAMES[issue.category]} - ${issue.job?.company || issue.job?.title || 'job'} (${issue.site?.host || ''}${issue.site?.path || ''})`, '', issue.text, '');
+    if (issue.snapshot) lines.push(`Page snapshot: ${issue.snapshot}`, '');
+    if (issue.category === 'human-steps') {
+      const steps = (issue.detail?.steps || []).flat();
+      if (issue.detail?.startedBecause) lines.push(`Started because: ${issue.detail.startedBecause}`, '');
+      lines.push('```json', ...steps.map(step => JSON.stringify(step)), '```', '');
+    } else lines.push('```json', JSON.stringify({fields:issue.fields, detail:issue.detail, versions:issue.versions}, null, 1).slice(0, 60000), '```', '');
   }
 
   // Each job that did not run through, with its stops in order.

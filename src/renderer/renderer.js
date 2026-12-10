@@ -1584,6 +1584,59 @@
   if (issuesBtn) issuesBtn.addEventListener('click', openSites);
   if (sitesModal) sitesModal.querySelectorAll('[data-sites-close]').forEach(el => el.addEventListener('click', () => sitesModal.classList.add('hidden')));
   document.addEventListener('keydown', event => {if (event.key === 'Escape' && sitesModal && !sitesModal.classList.contains('hidden')) sitesModal.classList.add('hidden');});
+  // Restart Chrome for jobs (see chrome-launch.js), and whether Chrome runs that way now.
+  const chromeRestart = document.getElementById('chrome-restart-jobs');
+  const chromeState = document.getElementById('chrome-jobs-state');
+  async function showChromeState() {
+    if (!chromeState || !window.api.chromeStatus) return;
+    try {
+      const status = await window.api.chromeStatus();
+      chromeState.textContent = !status.found ? 'Chrome was not found.' : !status.running ? 'Chrome is not running.' : status.flagged ? 'Chrome runs for jobs: full speed in the background.' : 'Chrome slows unseen windows now.';
+    } catch (_) { /* shown next time */ }
+  }
+  if (chromeRestart) {
+    showChromeState();
+    chromeRestart.addEventListener('click', async () => {
+      chromeRestart.disabled = true;
+      if (chromeState) chromeState.textContent = 'Restarting Chrome...';
+      try {
+        const result = await window.api.restartChromeForJobs();
+        if (result && result.canceled) {await showChromeState();return;}
+        if (chromeState) chromeState.textContent = result.message;
+        if (result.ok) setTimeout(showChromeState, 6000);
+      } catch (error) {
+        if (chromeState) chromeState.textContent = `Could not restart Chrome: ${error.message}`;
+      } finally {chromeRestart.disabled = false;}
+    });
+  }
+  // Debug logging on or off, what the logs take on disk, and Clear logs.
+  const debugLogging = document.getElementById('debug-logging');
+  const logsSize = document.getElementById('logs-size');
+  const logsClear = document.getElementById('logs-clear');
+  const megabytes = bytes => `${(bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0)} MB`;
+  function showLogUsage(used) {
+    if (!used) return;
+    if (debugLogging) debugLogging.checked = used.debug !== false;
+    if (logsSize) logsSize.textContent = `Logs: ${megabytes(used.bytes)} (${used.snapshots} page snapshot${used.snapshots === 1 ? '' : 's'})`;
+  }
+  async function refreshLogUsage() {try {showLogUsage(await window.api.logUsage());} catch (_) { /* shown next time */ }}
+  if (issuesBtn) issuesBtn.addEventListener('click', refreshLogUsage);
+  if (debugLogging) debugLogging.addEventListener('change', async () => {
+    try {
+      showLogUsage(await window.api.setDebugLogging(debugLogging.checked));
+      sitesStatus.textContent = debugLogging.checked ? 'Debug logging on: page snapshots and your steps after a stop are kept.' : 'Debug logging off: only why each job stopped is kept.';
+    } catch (error) {sitesStatus.textContent = `Could not change debug logging: ${error.message}`;}
+  });
+  if (logsClear) logsClear.addEventListener('click', async () => {
+    logsClear.disabled = true;
+    try {
+      const result = await window.api.clearLogs();
+      showLogUsage(result);
+      if (result && !result.canceled) sitesStatus.textContent = `Logs cleared: ${megabytes(result.freed || 0)} freed.`;
+    } catch (error) {
+      sitesStatus.textContent = `Clear logs failed: ${error.message}`;
+    } finally {logsClear.disabled = false;}
+  });
   const sitesExport = document.getElementById('sites-export');
   if (sitesExport) sitesExport.addEventListener('click', async () => {
     sitesExport.disabled = true;

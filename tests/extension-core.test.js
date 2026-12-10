@@ -151,8 +151,8 @@ test('prompt questions carry only values that change the answer',async()=>{
   ]);
   const payload=JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n')+2));
   assert.deepEqual(payload.questions,[
-    {id:'q1',label:'First Name',answerFormat:'text',length:'short',inputHints:{maxLength:255}},
-    {id:'q2',label:'Country',answerFormat:'single',options:[{id:'o1',text:'Canada'}]},
+    {id:'q1',label:'First Name',answerFormat:'text',length:'short',inputHints:{maxLength:255},required:true},
+    {id:'q2',label:'Country',answerFormat:'single',options:[{id:'o1',text:'Canada'}],required:true},
     {id:'q3',label:'Why us?',answerFormat:'text',type:'textarea',length:'detailed'},
     {id:'q4',label:'School',answerFormat:'text',length:'short',allowsCustomValue:true}
   ]);
@@ -954,4 +954,26 @@ test('a choice you fixed on a site is learned as that site\'s wording, per host 
   ({book} = learnAlias(book, {type:'combobox', label:'How Did You Hear About Us?', pageUrl:degree.pageUrl}, 'LinkedIn', 'Job Board - LinkedIn'));
   assert.equal(aliasCount(book), 2);
   assert.ok(book.answers && book.seen);
+});
+
+test('verification emails: the message asking for a link, and which link of the email to open', async () => {
+  const {asksForEmailLink, pickVerifyLink, pickLinkMails} = await import('../chrome-extension/core.mjs');
+  assert.equal(asksForEmailLink('An email has been sent to you. Please verify your account.'), true);
+  assert.equal(asksForEmailLink('The site did not accept the account: Incorrect password'), false);
+  const links = [
+    {text: 'Unsubscribe', href: 'https://acme.wd5.myworkdayjobs.com/unsubscribe?x=1'},
+    {text: 'Privacy policy', href: 'https://www.workday.com/privacy'},
+    {text: 'Verify Account', href: 'https://acme.wd5.myworkdayjobs.com/en-US/careers/activate/abc123'},
+    {text: 'Visit our site', href: 'https://acme.com/'},
+  ];
+  assert.equal(pickVerifyLink(links, 'acme.wd5.myworkdayjobs.com'), 'https://acme.wd5.myworkdayjobs.com/en-US/careers/activate/abc123');
+  // A tracking link whose words say it verifies still counts; nothing that only names the site does.
+  assert.equal(pickVerifyLink([{text: 'Confirm your email', href: 'https://u123.ct.sendgrid.net/ls/click?upn=abc'}], 'jobs.example.com'), 'https://u123.ct.sendgrid.net/ls/click?upn=abc');
+  assert.equal(pickVerifyLink([{text: 'Visit our site', href: 'https://acme.com/'}], 'acme.com'), '');
+  const rows = [
+    {index: 0, subject: 'Your weekly job alert', preview: 'New jobs for you'},
+    {index: 1, subject: 'Confirm your email', preview: 'Other Corp careers'},
+    {index: 2, subject: 'Please verify your account', preview: 'Acme Careers', sender: 'noreply@myworkday.com'},
+  ];
+  assert.deepEqual(pickLinkMails(rows, 'Acme Corp').map(row => row.index), [2, 1]);
 });

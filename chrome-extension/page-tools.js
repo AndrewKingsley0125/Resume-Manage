@@ -1,5 +1,5 @@
 (() => {
-  const version=81;
+  const version = 86;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -223,7 +223,10 @@
   const questionControls=`input:not([type="hidden"]),select,textarea,[role="combobox"],[role="radiogroup"],${ariaChoices},${editableSelector}`;
   const editableBox=el=>!!el && !el.matches('input,textarea,select') && el.isContentEditable;
   const fieldText=el=>editableBox(el)?text(el):el.value;
-  const ariaName = el => (el.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => text(document.getElementById(id))).filter(Boolean).join(' ') || el.getAttribute('aria-label') || '';
+  // An id is looked up where the control lives: inside a web component's shadow root, its ids
+  // are its own.
+  const byId = (el, id) => {const home = el.getRootNode?.();return (home && home !== document && home.getElementById?.(id)) || document.getElementById(id);};
+  const ariaName = el => (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => text(byId(el, id))).filter(Boolean).join(' ') || el.getAttribute('aria-label') || '';
   // A trailing * is the only sign of a required question on many forms.
   let labelStarred=false;
   const cleanLabel = value => {labelStarred=/[*]\s*$/.test(value);return value.replace(/\s*[*]\s*$/, '').slice(0,1000);};
@@ -298,7 +301,17 @@
       const near = precedingText(el);
       if (near && near.length <= 120) own = /country|dial|calling ?code|flag/i.test(`${el.id} ${el.getAttribute('name') || ''} ${el.className || ''}`) && /phone|mobile/i.test(near) ? `${near.replace(/\s*[*]\s*$/, '')} - country code` : near;
     }
-    return cleanLabel(direct || own || blockLabel || precedingText(el) || el.placeholder || el.name || el.id || 'Unlabelled field');
+    return cleanLabel(direct || own || blockLabel || precedingText(el) || hostLabel(el) || el.placeholder || el.name || el.id || 'Unlabelled field');
+  }
+  // A control inside a web component (SmartRecruiters' spl-input label="First name") is named
+  // on the component itself: its label attribute, or the <label> it holds in the page.
+  function hostLabel(el) {
+    for (let home = el.getRootNode?.(), depth = 0; home && home !== document && home.host && depth < 4; home = home.host.getRootNode?.(), depth++) {
+      const host = home.host;
+      const named = host.getAttribute('label') || host.getAttribute('aria-label') || host.getAttribute('placeholder') || text(host.querySelector(':scope > label,:scope > [slot="label"]'));
+      if (named) return named;
+    }
+    return '';
   }
   // A <label> not tied to its control (no "for"), just above it: the control's question.
   function looseLabel(el) {
@@ -814,7 +827,7 @@
   }
   // "Job Sites > LinkedIn", "Social Media: LinkedIn", "Internet - LinkedIn": a group and its choice.
   function workdayPath(value) {
-    const parts=String(value || '').split(/\s+>\s+|\s*›\s*|:\s+|\s+[-–—]\s+/).map(part=>part.trim()).filter(Boolean);
+    const parts=String(value || '').split(/\s*[-=–—]+>\s*|\s*→\s*|\s+>\s+|\s*›\s*|:\s+|\s+[-–—]\s+/).map(part=>part.trim()).filter(Boolean);
     return parts.length===2?{parent:parts[0],child:parts[1]}:null;
   }
   // A dropdown is server-backed if opening it or typing in it makes a request.
@@ -869,6 +882,16 @@
     // Checked every 40 ms: each wait ends as soon as the page has done what it waits for.
     do {const result=read();if(result)return result;await pause(40);}while(Date.now()<until);
     return null;
+  }
+  // The open shadow roots of the page's web components, nested ones included (up to six deep).
+  function openShadowRoots() {
+    const found=[],seen=new Set();
+    for(let nodes=[document],depth=0;nodes.length && depth<6;depth++) {
+      const next=[];
+      for(const node of nodes)for(const el of node.querySelectorAll('*'))if(el.shadowRoot && !seen.has(el.shadowRoot)){seen.add(el.shadowRoot);found.push(el.shadowRoot);next.push(el.shadowRoot);}
+      nodes=next;
+    }
+    return found;
   }
   function scan() {
     scanned = new Map();scanUrl = location.href;scanId = crypto.randomUUID();
@@ -963,7 +986,8 @@
       }
       return [el];
     }
-    for (const el of root.querySelectorAll(scanSelector)) {
+    const readScope = scope => {
+    for (const el of scope.querySelectorAll(scanSelector)) {
       const custom=el.getAttribute('role')==='combobox' || el.hasAttribute('aria-autocomplete') || workdayPrompt(el);
       if (el.matches('input') && validationOnly(el) && el.parentElement?.querySelector(listboxButton)) continue;
       if (selectShadow(el)) continue;
@@ -988,7 +1012,7 @@
         const same=m=>!m.matches('input') && (type==='radio'?m.getAttribute('role')==='radio':['checkbox','switch'].includes(m.getAttribute('role'))) && !handled.has(m) && !decoration(m) && visible(m) && !m.closest(popupSelector);
         const box=el.closest('fieldset,[role="group"],[data-automation-id^="formField-"],.application-question');
         let members=box?[...box.querySelectorAll(ariaChoices)].filter(same):[];
-        for (let node=el.parentElement,depth=0;members.length<2 && node && depth<3 && node!==root;node=node.parentElement,depth++)members=[...node.querySelectorAll(ariaChoices)].filter(same);
+        for (let node=el.parentElement,depth=0;members.length<2 && node && depth<3 && node!==scope;node=node.parentElement,depth++)members=[...node.querySelectorAll(ariaChoices)].filter(same);
         if (!members.includes(el)) members=[el];
         add(el,type,members,members.map(m=>ariaName(m) || text(m)));
         continue;
@@ -1001,7 +1025,8 @@
       // The hidden checkbox behind button choices (Ashby's Yes / No) is read through its buttons.
       if (type === 'checkbox' && el.parentElement?.querySelector(':scope > button[data-option]')) continue;
       if (['checkbox','radio'].includes(type)) {
-        const container = el.closest('fieldset,[role="group"],.application-question,.ashby-application-form-field-entry') || el.form || root;
+        // In a shadow root without a form, the root's top element stands for the page's body.
+        const container = el.closest('fieldset,[role="group"],.application-question,.ashby-application-form-field-entry') || el.form || (scope.matches ? scope : scope.firstElementChild && scope.firstElementChild.parentNode === scope && scope.children.length === 1 ? scope.firstElementChild : el.parentElement || scope);
         let members = el.name ? [...container.querySelectorAll('input')].filter(m => m.type === type && m.name === el.name) : namelessGroup(el, type);
         // Each Workday job's "I currently work here" box belongs to that job alone.
         if (type === 'checkbox' && onWorkday() && experiencePart(el, label(el)) === 'current') members = [el];
@@ -1034,6 +1059,12 @@
         if(workdayPrompt(input)){field.controlKind='workday-prompt';field.options=[];field.answerFormat='text';field.fillMode='search';field.optionsStatus='not-applicable';field.answered=!!workdayChosen(el).length;}
       } else add(el,type,[el],[]);
     }
+    };
+    readScope(root);
+    // A form built of web components (SmartRecruiters) has its controls inside their shadow
+    // roots, where the page itself shows none: read there, the same way, only when the page
+    // gave no questions at all.
+    if (!fields.length) for (const shadow of openShadowRoots()) readScope(shadow);
     for (const block of root.querySelectorAll('.ashby-application-form-field-entry, fieldset, [role="group"]')) {
       const members = [...block.querySelectorAll('button[data-option]')].filter(visible);
       if (members.length && !members.some(m => handled.has(m))) {
@@ -1184,12 +1215,7 @@
     }
     // Controls inside a web component: this scanner does not read into shadow roots yet, so a
     // form built that way looks empty. Saying so beats filling nothing without a word.
-    const shadowRoots=[],seenRoots=new Set();
-    for(let nodes=[document],depth=0;nodes.length && depth<6;depth++) {
-      const next=[];
-      for(const node of nodes)for(const el of node.querySelectorAll('*'))if(el.shadowRoot && !seenRoots.has(el.shadowRoot)){seenRoots.add(el.shadowRoot);shadowRoots.push(el.shadowRoot);next.push(el.shadowRoot);}
-      nodes=next;
-    }
+    const shadowRoots=openShadowRoots();
     for(const shadow of shadowRoots)for(const el of shadow.querySelectorAll(questionControls)) {
       if(read.has(el) || handled.has(el) || el.disabled || el.type==='hidden')continue;
       note(el,'inside a web component (shadow DOM)');
@@ -1224,9 +1250,12 @@
   // Types the way the browser does: execCommand fires trusted beforeinput and
   // input events, which components that ignore synthetic input still handle.
   // Only into the field itself; if focus went elsewhere, nothing is typed.
+  // The focused control itself, inside a web component's shadow root too (where the page only
+  // reports the component).
+  const deepActive=()=>{let active=document.activeElement;while(active?.shadowRoot?.activeElement)active=active.shadowRoot.activeElement;return active;};
   function typeInto(el,value) {
     focusControl(el);
-    if(document.activeElement!==el)return false;
+    if(deepActive()!==el)return false;
     try{el.select();}catch(_){ /* not selectable */ }
     const typed=value?document.execCommand('insertText',false,value):document.execCommand('delete');
     blurControl(el);
@@ -2257,7 +2286,7 @@
   }
   // The boxes a page is waiting for an emailed code in - empty only, so a code already typed is
   // never written over. Sites use one box for the whole code, or one box per digit.
-  const CODE_PAGE=/security code|verification code|enter the code|one[- ]time (?:pass)?code|code (?:was |has been )?sent/i;
+  const CODE_PAGE=/security code|verification code|enter the (?:\d-digit |\w+ )?code|one[- ]time (?:pass)?code|\b\d-digit code|code (?:was |has been )?(?:sent|emailed)|code (?:that )?we (?:just )?(?:sent|emailed)|passcode (?:was |has been )?sent/i;
   function codeBoxes() {
     if(!CODE_PAGE.test(document.body?.innerText || ''))return [];
     const hint=input=>[input.name,input.id,input.placeholder,input.getAttribute('aria-label'),input.autocomplete,input.labels?.[0]?.innerText].join(' ');
@@ -2290,6 +2319,61 @@
     }
     const shown=codeBoxes().map(box=>String(box.value || '')).join('');
     return shown.replace(/\s+/g,'')===value?{filled:true}:{filled:false,message:'The page did not keep the code. Enter it yourself.'};
+  }
+  // After the code is typed. The page's own button for the code (Verify, Confirm, Continue,
+  // Submit) is the one in the code's own form or box, on a page that asks little else; it is
+  // never the button that sends an application (that path clicks Submit itself, see
+  // codeAfterSubmit in background.js).
+  const CODE_BUTTON=/^(?:verify|verify (?:code|email|account|and continue)|confirm|confirm code|continue|next|submit|submit code|done|sign in|log in|login|validate|ok)$/i;
+  const CODE_ERROR=/(?:invalid|incorrect|wrong|expired|not valid|doesn'?t match|does not match|didn'?t match|try again|no longer valid)[^.]{0,60}(?:code|pin|passcode)|(?:code|pin|passcode)[^.]{0,60}(?:invalid|incorrect|wrong|expired|not valid|doesn'?t match|does not match|no longer valid)/i;
+  function codeArea() {
+    const boxes=codeBoxes();
+    if(!boxes.length)return null;
+    let area=boxes[0].closest('form,[role="dialog"],[aria-modal="true"]');
+    if(!area) {area=boxes[0].parentElement;for(let depth=0;area && area!==document.body && depth<6 && !area.querySelector('button,[role="button"],input[type="submit"]');depth++)area=area.parentElement;}
+    return {boxes,area:area || document.body};
+  }
+  function codeButton() {
+    const found=codeArea();
+    if(!found)return null;
+    const others=[...found.area.querySelectorAll('input:not([type="hidden"]),select,textarea')].filter(el=>visible(el) && !found.boxes.includes(el));
+    // A whole application form around the code box: not a code page's button.
+    if(others.length>3)return null;
+    const candidates=[...found.area.querySelectorAll('button,[role="button"],input[type="submit"]')].filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true');
+    return candidates.find(el=>CODE_BUTTON.test(buttonName(el))) || null;
+  }
+  // Presses the code's button, if the page has not moved on by itself. {pressed, name}.
+  function submitCode() {
+    const button=codeButton();
+    if(!button)return {pressed:false,name:''};
+    const name=buttonName(button);
+    clickChoice(button);
+    return {pressed:true,name};
+  }
+  // Whether the page still asks for the code, and what it said about the one typed.
+  function codeState() {
+    const asking=CODE_PAGE.test(document.body?.innerText || '') && codeBoxes().length>0;
+    const said=[...document.querySelectorAll('[role="alert"],[aria-live],[class*="error" i],[id*="error" i],[class*="invalid" i]')].filter(visible).map(el=>text(el)).join(' ');
+    const error=(CODE_ERROR.exec(said) || CODE_ERROR.exec(asking?document.body.innerText:'') || [''])[0].replace(/\s+/g,' ').trim().slice(0,160);
+    return {asking,error,filled:asking && codeBoxes().every(box=>String(box.value || '').trim())};
+  }
+  // The page's own "send the code again". {pressed, name}.
+  function resendCode() {
+    const button=[...document.querySelectorAll('button,[role="button"],a[href],a[role="link"]')].filter(el=>visible(el) && !el.disabled)
+      .find(el=>/^(?:resend(?: (?:the |a )?code| email)?|send (?:a )?(?:new|another) code|send (?:the )?code again|send again|request (?:a )?new code|didn'?t (?:get|receive) (?:it|a code|the code)\??(?: resend)?)$/i.test(buttonName(el)));
+    if(!button)return {pressed:false,name:''};
+    const name=buttonName(button);
+    clickChoice(button);
+    return {pressed:true,name};
+  }
+  // Selects the first code box (or the single one), so a code typed through the debugger goes
+  // into it: one-digit boxes move on by themselves as each digit lands.
+  function focusCode() {
+    const boxes=codeBoxes();
+    if(!boxes.length)return {focused:false};
+    for(const box of boxes){const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box),'value')?.set;if(setter)setter.call(box,'');else box.value='';box.dispatchEvent(new Event('input',{bubbles:true}));}
+    boxes[0].focus();
+    return {focused:true,boxes:boxes.length};
   }
   // What a button is called, without the arrows, chevrons and punctuation sites decorate it
   // with ("Continue →", "Next »", "Save and continue..."), and with its tooltip as a last resort
@@ -2399,12 +2483,13 @@
     const controls=[...document.querySelectorAll('a[href],button,[role="button"],[role="tab"],input[type="button"]')].filter(usable);
     // Workday asks how to start after Apply: Autofill with Resume is chosen, so Workday reads
     // the generated resume (uploaded on the next step) rather than starting from a blank form.
-    const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| online| for this (?:job|position|role)(?: online)?| to (?:this )?(?:job|position|role)(?: online)?)?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i];
+    const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| online| for this (?:job|position|role)(?: online)?| to (?:this )?(?:job|position|role)(?: online)?)?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i,/^(?:let'?s )?get started$/i];
     for(const pattern of wanted) {
       const control=controls.find(el=>pattern.test(name(el)));
       if(!control)continue;
       // A "#" link does nothing, unless it says it is a button (Workday's dialog choices).
-      if(control.matches('a[href]') && /^(?:javascript:|#$)/i.test(control.getAttribute('href') || '') && !control.onclick && control.getAttribute('role')!=='button')continue;
+      // One whose id or class says it applies is the site's own (TTC portals: href="#", handled by its script).
+      if(control.matches('a[href]') && /^(?:javascript:|#$)/i.test(control.getAttribute('href') || '') && !control.onclick && control.getAttribute('role')!=='button' && !/apply/i.test(`${control.id} ${control.className}`))continue;
       const clicked=name(control),url=control.matches('a[href]')?control.href:'';
       // After returning, because the click can replace this page.
       setTimeout(()=>clickChoice(control),50);
@@ -2636,6 +2721,121 @@
     }
     return node;
   }
+  // A posting the site says is gone (Workday: "The page you are looking for doesn't exist",
+  // Oracle: "This job is no longer available"). Its own words, so the stop says why.
+  const GONE = /(?:the )?page you are looking for (?:doesn'?t|does not) exist|(?:this |the )?(?:job|position|posting|requisition|vacancy)(?: posting)? (?:is |has been )?(?:no longer (?:available|active|open|accepting applications)|(?:has )?(?:expired|closed|been filled|been removed))|(?:job|position|posting) (?:was )?not found|no longer accepting applications|this position has been filled/i;
+  function postingGone() {
+    const text = String(document.body?.innerText || '').replace(/\s+/g, ' ');
+    // Only a short page: a long posting that mentions "expired" somewhere is not gone.
+    if (text.length > 4000) return null;
+    const found = GONE.exec(text);
+    return found ? found[0].trim() : null;
+  }
+  // A posting that still shows its description but no longer takes applications: said in a
+  // banner, an alert, a heading or at the very top of the page - never read from the body of
+  // the description, where words like "closed" mean something else. Checked before a resume
+  // is written for it.
+  const CLOSED = /no longer accepting applications|(?:this |the )?(?:job|position|posting|requisition|vacancy|role|opening)(?: posting)? (?:is |has been )?(?:no longer (?:available|active|open|accepting applications)|(?:now )?closed(?! on| to)\b|expired|been filled|filled\b|been removed)|applications? (?:for this (?:job|position|role) )?(?:are|is) (?:now )?closed|(?:job|posting) has expired/i;
+  function postingClosed() {
+    const gone = postingGone();
+    if (gone) return gone;
+    const spots = [...document.querySelectorAll('[role="alert"],[role="status"],[class*="banner" i],[class*="alert" i],[class*="closed" i],[class*="expired" i],h1,h2,h3')]
+      .filter(visible).slice(0, 80).map(el => text(el)).filter(said => said && said.length < 300);
+    const top = String(document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 1200);
+    for (const said of [...spots, top]) {const found = CLOSED.exec(said);if (found) return found[0].trim();}
+    return null;
+  }
+  // Scan job site (the panel's debug button): everything this frame shows the extension, read
+  // without acting on the page. The page report, what the JD reader finds, any blocker or
+  // sign-in screen, the buttons and links on show (where Apply was not found), any dialog, and
+  // the questions a scan finds. The questions are read without replacing the scan a running
+  // job fills from.
+  async function debugReport() {
+    const safe = async read => {try {return await read();} catch (error) {return {error:String(error?.message || error).slice(0, 300)};}};
+    const clip = (value, cap = 160) => String(value || '').replace(/\s+/g, ' ').trim().slice(0, cap);
+    const named = el => clip(text(el) || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '', 100);
+    const plainUrl = href => {try {const url = new URL(href, location.href);return /^https?:$/.test(url.protocol) ? url.origin + url.pathname : clip(href, 40);} catch (_) {return '';}};
+    const controls = [...document.querySelectorAll('a[href],button,[role="button"],[role="tab"],[role="link"],input[type="button"],input[type="submit"]')]
+      .filter(el => visible(el) && named(el) && !el.closest('footer,[id*="cookie" i],[class*="cookie" i]'));
+    const buttons = controls.slice(0, 120).map(el => ({text:named(el), tag:el.tagName.toLowerCase(),
+      ...(el.matches('a[href]') ? {href:plainUrl(el.getAttribute('href'))} : {}),
+      ...(el.disabled || el.getAttribute('aria-disabled') === 'true' ? {disabled:true} : {}),
+      ...(el.closest('header,nav') ? {inHeader:true} : {}), ...(el.closest('form') ? {inForm:true} : {}),
+      ...(el.closest('[role="dialog"],[aria-modal="true"],.modal') ? {inDialog:true} : {})}));
+    const dialogs = [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],.modal.show,.modal[style*="block"]')].filter(visible).slice(0, 4)
+      .map(el => ({heading:clip(text(el.querySelector('h1,h2,h3,h4,.modal-title,[role="heading"]')), 120), text:clip(text(el), 600)}));
+    const found = await safe(job);
+    const jd = found?.error ? found : {title:clip(found.title, 200), company:clip(found.company, 120), source:found.source, found:found.found, length:String(found.description || '').length,
+      start:String(found.description || '').slice(0, 1500), end:String(found.description || '').slice(-400), fields:found.fields, postingLinks:found.postingLinks};
+    // The scan a running job fills from is kept: this one is read and the old one put back.
+    const kept = [scanned, scanUrl, scanId];
+    let questions;
+    try {questions = await safe(scan);} finally {[scanned, scanUrl, scanId] = kept;}
+    const inputs = [...document.querySelectorAll('input:not([type="hidden"]),select,textarea')];
+    return {
+      report:pageReport(), adapter:{name:adapter[1] || '', jd:adapter[2] || '', title:adapter[3] || '', form:adapter[4] || ''},
+      jd, blocker:await safe(blocker), auth:await safe(authPage), guestOnly:(() => {try {const guest = guestOnly();return guest ? named(guest) : null;} catch (_) {return null;}})(),
+      captchaFrame:CAPTCHA_FRAME.test(location.hostname + location.pathname),
+      inputs:{all:inputs.length, visible:inputs.filter(visible).length, password:document.querySelectorAll('input[type="password"]').length, file:document.querySelectorAll('input[type="file"]').length},
+      buttons, buttonCount:controls.length, dialogs,
+      questions:questions?.error ? questions : {adapter:questions.adapter, count:(questions.fields || []).length, fields:(questions.fields || []).slice(0, 80), missed:(questions.missed || []).slice(0, 30)},
+      viewport:{width:innerWidth, height:innerHeight, scrollY:Math.round(scrollY), pageHeight:document.documentElement.scrollHeight},
+    };
+  }
+  // What you do yourself after automation stopped (Full auto needed you, or you scanned the
+  // site): each click, choice and page, sent to the background, which keeps them for the issue
+  // log so the next build can do it alone. Only real input counts (isTrusted): the
+  // extension's own clicks and fills are not recorded. What you type is never kept: a text box
+  // is recorded by its question and how many characters it holds, a password box not at all.
+  function traceStep(event) {
+    if (!event.isTrusted || !(event.target instanceof Element) || !globalThis.ResumeApplyTraceOn || !alive()) return;
+    const clip = (value, cap = 120) => String(value || '').replace(/\s+/g, ' ').trim().slice(0, cap);
+    const named = el => clip(text(el) || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '', 100);
+    const where = el => ({...(el.closest('[role="dialog"],[aria-modal="true"],.modal') ? {inDialog:true} : {}), ...(el.closest('form') ? {inForm:true} : {})});
+    const target = event.target;
+    if (target.closest('input[type="password"]')) return;
+    let step = null;
+    if (event.type === 'click') {
+      const el = target.closest('a[href],button,[role="button"],[role="option"],[role="menuitem"],[role="tab"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="link"],summary,label,input,select,textarea,li') || (getComputedStyle(target).cursor === 'pointer' ? target : null);
+      // Plain text clicked says nothing; a box ticked or a label clicked is recorded by its change.
+      if (!el || el.matches('input[type="checkbox"],input[type="radio"]') || el.matches('label') && (el.control || el.querySelector('input'))) return;
+      const field = el.matches('input,select,textarea,[role="combobox"]');
+      // An option chosen from a list: the question the list belongs to, where it says.
+      const list = el.closest('[role="listbox"],[role="menu"]');
+      const owner = list?.id ? document.querySelector(`[aria-controls="${CSS.escape(list.id)}"],[aria-owns="${CSS.escape(list.id)}"]`) : null;
+      step = {type:'click', control:el.getAttribute('role') || el.tagName.toLowerCase(), ...(field ? {question:clip(label(el))} : {text:named(el)}),
+        ...(owner ? {question:clip(label(owner))} : {}), ...(el.matches('a[href]') ? {href:(() => {try {const url = new URL(el.href);return url.origin + url.pathname;} catch (_) {return '';}})()} : {}),
+        ...(el.getAttribute('data-automation-id') ? {automationId:el.getAttribute('data-automation-id').slice(0, 60)} : {}), ...where(el)};
+      // A click into a text box says little: its change does.
+      if (field && el.matches('input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="submit"]):not([type="button"]),textarea')) return;
+    } else if (event.type === 'change') {
+      const el = target;
+      if (el.matches('select')) step = {type:'choose', question:clip(label(el)), chose:clip([...el.selectedOptions].map(option => option.text).join(', '))};
+      else if (el.matches('input[type="checkbox"],input[type="radio"]')) step = {type:el.checked ? 'check' : 'uncheck', question:clip(label(el)), option:clip(el.closest('label')?.innerText || el.value || '')};
+      else if (el.matches('input[type="file"]')) step = {type:'upload', question:clip(label(el)), files:[...(el.files || [])].map(file => (/\.\w+$/.exec(file.name) || [''])[0]).join(', ')};
+      else if (el.matches('input,textarea')) step = {type:'type', question:clip(label(el)), characters:String(el.value || '').length, inputType:el.type || 'text'};
+      if (step) Object.assign(step, where(el));
+    } else if (event.type === 'submit') step = {type:'submit form', text:named(target.querySelector('[type="submit"],button') || target)};
+    if (!step) return;
+    step.page = location.origin + location.pathname;
+    step.at = Date.now();
+    if (window !== window.top) step.frame = true;
+    try {chrome.runtime.sendMessage({event:'human-step', step}).catch(() => {});} catch (_) { /* the extension reloaded */ }
+  }
+  globalThis.ResumeApplyTrace = traceStep;
+  if (!globalThis.ResumeApplyTraceListening) {
+    globalThis.ResumeApplyTraceListening = true;
+    for (const name of ['click', 'change', 'submit']) document.addEventListener(name, event => globalThis.ResumeApplyTrace?.(event), true);
+  }
+  function traceStart() {
+    const first = !globalThis.ResumeApplyTraceOn;
+    globalThis.ResumeApplyTraceOn = true;
+    // Each page the trace reaches is a step of its own, with what it shows.
+    if (first && window === window.top) try {chrome.runtime.sendMessage({event:'human-step', step:{type:'page', page:location.origin + location.pathname, title:String(document.title).slice(0, 120),
+      headings:[...document.querySelectorAll('h1,h2,[role="heading"]')].filter(visible).map(el => String(text(el)).replace(/\s+/g, ' ').trim().slice(0, 100)).filter(Boolean).slice(0, 4), at:Date.now()}}).catch(() => {});} catch (_) { /* reloaded */ }
+    return true;
+  }
+  function traceStop() {globalThis.ResumeApplyTraceOn = false;return true;}
   function snapshot(fieldIds = [], {whole = false} = {}) {
     const fields = {};
     for (const id of [].concat(fieldIds).slice(0, 12)) {
@@ -2650,5 +2850,5 @@
     if (page.length < 2000 && area !== document.body) page = safeMarkup(document.body, SNAPSHOT_PAGE);
     return {url:location.origin + location.pathname, title:document.title.slice(0, 200), at:new Date().toISOString(), fields, lists, page, version};
   }
-  globalThis.ResumeApplyPage = {version,alive,pageReport,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,alive,pageReport,postingGone,postingClosed,submitCode,codeState,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
 })();

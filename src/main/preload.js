@@ -43,6 +43,14 @@ contextBridge.exposeInMainWorld('api', {
   notify: info => ipcRenderer.invoke('app:notify', info),
   exportIssues: () => ipcRenderer.invoke('issues:export'),
   siteResults: () => ipcRenderer.invoke('issues:sites'),
+  logUsage: () => ipcRenderer.invoke('issues:usage'),
+  setDebugLogging: (on) => ipcRenderer.invoke('issues:setDebug', on),
+  clearLogs: () => ipcRenderer.invoke('issues:clear'),
+  chromeStatus: () => ipcRenderer.invoke('chrome:status'),
+  inboxList: profileId => ipcRenderer.invoke('inbox:list', profileId),
+  inboxCount: profileId => ipcRenderer.invoke('inbox:count', profileId),
+  inboxSet: args => ipcRenderer.invoke('inbox:set', args),
+  restartChromeForJobs: () => ipcRenderer.invoke('chrome:restartForJobs'),
   onOpenJob: callback => {
     const listener = (_event, message) => callback(message);
     ipcRenderer.on('app:open-job', listener);
