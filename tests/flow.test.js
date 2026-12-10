@@ -74,12 +74,24 @@ test('a page still drawing, or one that did not move after Next, is read again a
   assert.equal(drawing.after, FLOW_RESCAN_MS);
   // Given up on drawing: the empty page goes on to Next / finish as before.
   assert.equal(decideNext(fill({fieldsCount:0, drawTries:FLOW_DRAW_TRIES})).step, 'advance');
-  assert.equal(decideNext(fill({samePage:true, moveTries:2})).step, 'scan');
-  assert.equal(decideNext(fill({samePage:true, moveTries:FLOW_MOVE_TRIES})).step, 'stepDidNotMove');
+  assert.equal(decideNext(fill({samePage:true, moveTries:1})).step, 'scan');
+  // Still not moved: what the page says is wrong is read once, then it is read again as before.
+  assert.equal(decideNext(fill({samePage:true, moveTries:2})).step, 'checkErrors');
+  assert.equal(decideNext(fill({samePage:true, moveTries:2, errorsChecked:true})).step, 'scan');
+  assert.equal(decideNext(fill({samePage:true, moveTries:FLOW_MOVE_TRIES, errorsChecked:true})).step, 'stepDidNotMove');
 });
 
 test('every step the runner can choose has a slot kind or runs freely, and the limits are sane', async () => {
   const {FLOW_STEP_KIND, FLOW_LIMITS} = await core;
   for (const kind of new Set(Object.values(FLOW_STEP_KIND))) assert.ok(FLOW_LIMITS[kind] >= 1, kind);
   assert.equal(FLOW_STEP_KIND.sendResume, undefined, 'ChatGPT sends are not limited');
+});
+
+test('after Submit the site is checked until it confirms: first at once, then every few seconds', async () => {
+  const {decideNext} = await core;
+  const first = decideNext({mode:'submit', submitChecks:0, checkMs:2000});
+  assert.equal(first.step, 'confirmSubmit');
+  assert.equal(first.after, undefined);
+  assert.equal(decideNext({mode:'submit', submitChecks:3, checkMs:2000}).after, 2000);
+  assert.equal(decideNext({mode:'submit', ended:true}).stop, 'ended', 'confirmed: the job has ended');
 });

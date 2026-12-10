@@ -235,6 +235,9 @@ async function saveRun(id, patch) {
     runAnchors[id]=anchor;await chrome.storage.local.set({runAnchors});return run;});
   runWrites = saved.catch(() => {});
   saved.then(run => reportProgress(id, run)).catch(() => {});
+  // Started, stopped or finished by any path (a ChatGPT error, Stop, the end of a form): what is
+  // kept for a restart follows at once, so a job that ended is never carried on after one.
+  if (['fullAuto','autopilot','submitWatch'].some(key => key in patch)) saved.then(() => rememberFlow(id)).catch(() => {});
   return saved;
 }
 // Tells the app what this job is doing now ("Waiting for ChatGPT", "Needs you: ..."), so the
@@ -496,7 +499,6 @@ async function rememberSubmitted(message,sender) {
 // stays gone over several checks (SUBMIT_GONE_CHECKS), so a step that loaded slowly, or one
 // holding a single question, never closes an application that is not finished.
 const SUBMIT_CHECK_MS = 2000, SUBMIT_CLOSE_MS = 4000, SUBMIT_VERIFY_MS = 30000, SUBMIT_GONE_CHECKS = 3;
-const watchingSubmit = new Set();
 async function submitClicked(message,sender) {
   const tabId=sender.tab?.id;
   const [id,run]=Object.entries(await runs()).find(([,item])=>item.jobTabId===tabId) || [];
@@ -539,39 +541,42 @@ async function submitStateOf(tabId,before) {
     return state?{...noState,...state,urls:[state.url].filter(Boolean)}:{...noState};
   }
 }
-async function watchSubmission(id) {
-  if(watchingSubmit.has(id))return;
-  watchingSubmit.add(id);
-  try {
-    let gone=0;
-    for(;;) {
-      const run=(await runs())[id],watch=run?.submitWatch;
-      if(!watch)return;
-      if(Date.now()-watch.at>(watch.waitMs || SUBMIT_VERIFY_MS)) {
-        // The submission was never confirmed (the form is still up, or the site stayed silent):
-        // the job is left needing a manual step, not moved to Done, and its windows stay open.
+// The submission is checked by the step runner (confirmSubmit), a few seconds apart, never by a
+// loop of its own.
+async function watchSubmission(id) {flowKick(id);}
+// One look at whether the site took the application. done: the watch is over (confirmed, timed
+// out, or the page is gone); otherwise it is looked at again a few seconds later.
+async function submitCheck(id) {
+  const run=(await runs())[id],watch=run?.submitWatch;
+  if(!watch)return {done:true};
+  if(Date.now()-watch.at>(watch.waitMs || SUBMIT_VERIFY_MS)) {
+    // The submission was never confirmed (the form is still up, or the site stayed silent):
+    // the job is left needing a manual step, not moved to Done, and its windows stay open.
         await saveRun(id,{submitWatch:null,autoSummary:{text:`Needs you: "${watch.clicked}" was clicked, but the application was not confirmed submitted. Check the page, fix any errors and submit, then click Confirm application ended.`,needsYou:true}});
-        chrome.runtime.sendMessage({event:'fill-progress',id,message:`"${watch.clicked}" was clicked, but the submission could not be confirmed. The job is left for you to finish on the page.`}).catch(()=>{});
-        return;
-      }
-      const state=await submitStateOf(run.jobTabId,watch.before);
-      if(state===null){await saveRun(id,{submitWatch:null});return;}
-      // A new confirmation message is a sure success. Without one, the form must have gone and
-      // the page it was on must have been left, over several checks in a row: a next step that
-      // was still loading, or one asking a single question, keeps the application open instead.
-      if(state.confirmed)return await onSubmitSucceeded(id,watch,state);
-      // The site asks for a code it emailed before it takes the application (Greenhouse's
-      // "security code"): once per submit, read it from Gmail, type it and submit again.
-      if(!watch.code && !state.formGone) {
-        const blocked=await pageBlocker(run);
-        if(blocked?.kind==='verification-code') {await codeAfterSubmit(id,run,watch);gone=0;continue;}
-      }
-      const left=!watch.url || !state.urls.includes(watch.url);
-      gone=state.formGone && left?gone+1:0;
-      if(gone>=SUBMIT_GONE_CHECKS)return await onSubmitSucceeded(id,watch,state);
-      await new Promise(resolve=>setTimeout(resolve,SUBMIT_CHECK_MS));
+    return {done:true,message:`"${watch.clicked}" was clicked, but the submission could not be confirmed. The job is left for you to finish on the page.`};
+  }
+  const state=await submitStateOf(run.jobTabId,watch.before);
+  if(state===null){await saveRun(id,{submitWatch:null});return {done:true};}
+  // A new confirmation message is a sure success. Without one, the form must have gone and the
+  // page it was on must have been left, over several checks in a row: a next step that was still
+  // loading, or one asking a single question, keeps the application open instead.
+  if(state.confirmed){await onSubmitSucceeded(id,watch,state);return {done:true,message:'The site confirmed the application.'};}
+  // The site asks for a code it emailed before it takes the application (Greenhouse's "security
+  // code"): once per submit, read it from Gmail, type it and submit again.
+  if(!watch.code && !state.formGone) {
+    const blocked=await pageBlocker(run);
+    if(blocked?.kind==='verification-code') {
+      await codeAfterSubmit(id,run,watch);
+      const after=(await runs())[id]?.submitWatch;
+      if(after)await saveRun(id,{submitWatch:{...after,gone:0,checks:(after.checks || 0)+1}});
+      return {done:false};
     }
-  } finally {watchingSubmit.delete(id);}
+  }
+  const left=!watch.url || !state.urls.includes(watch.url);
+  const gone=state.formGone && left?(watch.gone || 0)+1:0;
+  if(gone>=SUBMIT_GONE_CHECKS){await onSubmitSucceeded(id,watch,state);return {done:true,message:'The application form is gone: submitted.'};}
+  await saveRun(id,{submitWatch:{...watch,gone,checks:(watch.checks || 0)+1}});
+  return {done:false};
 }
 // The code asked for after Submit. Typed from Gmail when the profile allows it, and Submit
 // clicked again unless the page went on by itself; otherwise the job waits for you to type it,
@@ -2045,12 +2050,13 @@ function releaseSlot(kind) {
 // The job's situation, for decideNext: only what the next decision needs is read from the pages.
 async function observeFlow(id) {
   const run = (await runs())[id] || await recoverRun(id).catch(() => null);
-  const mode = run?.fullAuto?.active ? 'full' : run?.autopilot?.active ? 'fill' : null;
+  const mode = run?.fullAuto?.active ? 'full' : run?.autopilot?.active ? 'fill' : run?.submitWatch ? 'submit' : null;
   const flow = run?.flow || newFlow();
   const s = {mode, entry:flow.entry || 0};
   if (!mode) return {s, run, flow};
   const job = await request(jobPath(id));
   s.ended = ['completed','unlinked'].includes(job.status);
+  if (mode === 'submit') return {s:{...s, pageKey:'submit', submitChecks:run.submitWatch.checks || 0, checkMs:SUBMIT_CHECK_MS}, run, flow, job};
   if (mode === 'full') {
     let tabsOpen = true;
     try {await chrome.tabs.get(run.jobTabId);await chrome.tabs.get(run.chatTabId);} catch (_) {tabsOpen = false;}
@@ -2077,7 +2083,7 @@ async function observeFlow(id) {
   if (!s.scanned) return {s, run, flow, job};
   const fields = run.fields || [];
   Object.assign(s, {fieldsCount:fields.length, drawTries:flow.drawTries || 0, moveTries:flow.moveTries || 0,
-    samePage:!!autopilot.previousPage && autopilot.previousPage === pageSignature(fields),
+    samePage:!!autopilot.previousPage && autopilot.previousPage === pageSignature(fields), errorsChecked:flow.errorsChecked === flow.entry,
     uploadDue:flow.uploadStopped !== flow.entry && !!uploadTarget(run), corrected:flow.corrected === flow.entry,
     round:autopilot.round, maxRounds:AUTO_ROUNDS, requiredRetried:autopilot.requiredRetry === pageKey, page:autopilot.page, maxPages:AUTO_PAGES});
   if (!s.fieldsCount && s.drawTries < FLOW_DRAW_TRIES || s.samePage || s.uploadDue || !s.corrected) return {s, run, flow, job};
@@ -2093,8 +2099,8 @@ async function fillPlan(run) {
   const autopilot = run.autopilot, recalled = currentAnswers(run);
   const filled = await filledNow(run), hasValue = field => filled.has(field.id) ? filled.get(field.id) : answeredByYou(field);
   const unasked = recalled.unasked.filter(fieldId => {const field = (run.fields || []).find(item => item.id === fieldId);return !field || !hasValue(field) && !fillOnlyRequired(field);});
-  const attempted = new Set(autopilot.attempted);
-  const due = field => !attempted.has(`${field.pageUrl}|${outcomeKey(field)}`) && !hasValue(field) && !fillOnlyRequired(field);
+  const attempted = new Set(autopilot.attempted), again = new Set(run.flow?.refill || []);
+  const due = field => again.has(field.id) || !attempted.has(`${field.pageUrl}|${outcomeKey(field)}`) && !hasValue(field) && !fillOnlyRequired(field);
   const requested = answerableQuestions(run.fields).filter(field => !field.manualOnly && field.type !== 'file' && due(field))
     .map(field => ({id:field.id, answer:recalled.answers.find(item => item.id === field.id)?.answer})).filter(item => item.answer != null && item.answer !== '');
   // Required questions ChatGPT left blank (null): the page cannot move on without them. They are
@@ -2255,8 +2261,37 @@ const FLOW_STEPS = {
     const current = await getRun(id);
     const gaps = (current.fields || []).filter(field => field.required && !field.answered);
     reportIssue(id,{kind:'page',stage:'next',category:'step-did-not-move',text:'Clicked Next, but the form did not move on.',fields:gaps.map(field => fieldSnapshot(field))},current.jobTabId,{fields:gaps,frameId:formFrame(current)});
-    await saveRun(id,{autopilot:{...current.autopilot,note:'Clicked Next, but the form did not move on. Check the errors it shows.'}});
+    const said = (current.flow?.pageErrors || []).slice(0, 3).map(text => `"${text}"`).join('; ');
+    await saveRun(id,{autopilot:{...current.autopilot,note:`Clicked Next, but the form did not move on.${said ? ` The page says: ${said}.` : ''} Check the errors it shows.`}});
     return settle(await finishAutoFill(id,{closing:'Fix those, then click Auto-fill again.'}));
+  },
+  // Next did not move the page. What the page says is wrong (its error messages, the boxes it marks
+  // invalid) is read. Boxes it names that have an answer are filled again, once per page; the
+  // messages are kept, so a stop says in the site's own words what it wants.
+  checkErrors: async id => {
+    const run = await getRun(id), fields = run.fields || [], flow = run.flow || {};
+    const reports = [];
+    for (const frameId of new Set([0, formFrame(run)])) reports.push(await page(run.jobTabId,'pageReport',[],frameId).catch(() => null));
+    const errors = [...new Set(reports.flatMap(report => report?.errors || []))].slice(0, 8);
+    const plain = value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const invalid = new Set(reports.flatMap(report => report?.invalidFields || []).map(plain));
+    const named = fields.filter(field => {const label = plain(field.label);return label && (invalid.has(label) || label.length >= 6 && errors.some(text => plain(text).includes(label)));});
+    const signature = pageSignature(fields);
+    const recalled = currentAnswers(run);
+    const refill = flow.errorRetry === signature ? [] : named.filter(field => field.type !== 'file' && !field.manualOnly && (value => value != null && value !== '' && !(Array.isArray(value) && !value.length))(recalled.answers.find(item => item.id === field.id)?.answer));
+    await saveFlow(id,{errorsChecked:flow.entry, pageErrors:errors, ...(refill.length ? {refill:refill.map(field => field.id), errorRetry:signature} : {})});
+    // Filled again, then Next is clicked again: the page is no longer taken as not having moved.
+    if (refill.length) await saveRun(id,{autopilot:{...run.autopilot,previousPage:null}});
+    const said = errors.length ? `the page says: ${errors.slice(0, 3).map(text => `"${text}"`).join('; ')}` : 'no error message on the page';
+    return {note:`${said}${named.length ? `; boxes it names: ${named.slice(0, 5).map(field => field.label).join(', ')}` : ''}${refill.length ? `; filling ${refill.length} again` : ''}`};
+  },
+  // Submit was clicked (by Auto-fill, or by you): one look at whether the site took it. Called
+  // again every few seconds until it is confirmed, the site asks for a code, or the wait runs out.
+  confirmSubmit: async (id, s) => {
+    const outcome = await submitCheck(id);
+    if (outcome.done) return settle({message:outcome.message || ''});
+    // Listed once when it starts and once when it ends, not at every look in between.
+    return s.submitChecks ? {quiet:true} : {note:'not confirmed yet: looking again every few seconds'};
   },
   upload: async id => {
     let run = await getRun(id);
@@ -2290,6 +2325,7 @@ const FLOW_STEPS = {
     if (!requested.length) return {};
     await request(jobPath(id) + '/status',{status:'answers-reviewed'});
     const results = await fillFields(id,run,requested);
+    if ((run.flow?.refill || []).length) await saveFlow(id,{refill:[]});
     const outcome = await settleFill(id,await getRun(id),results);
     return {note:outcome.message};
   },
@@ -2392,7 +2428,7 @@ async function flowStep(id) {
     // The same step on the same page again and again with nothing changing is a loop.
     const key = `${decision.step}|${seen.s.pageKey || ''}|${seen.s.entry || 0}`;
     const tries = ((seen.flow.attempts || {})[key] || 0) + 1;
-    if (!['scan','readJd'].includes(decision.step) && tries > FLOW_SAME_STEP_LIMIT) {
+    if (!['scan','readJd','confirmSubmit'].includes(decision.step) && tries > FLOW_SAME_STEP_LIMIT) {
       await flowGiveUp(id, seen.s, decision, `It kept repeating "${FLOW_STEP_NAMES[decision.step] || decision.step}" on this page with nothing changing.`);
       return;
     }
@@ -2404,12 +2440,12 @@ async function flowStep(id) {
     finally {if (kind) releaseSlot(kind);}
     const errors = (await runs())[id]?.flow?.errors || {};
     if (errors[decision.step]) await saveFlow(id,{errors:{...errors, [decision.step]:0}});
-    await flowRecord(id,{at:startedAt, step:decision.step, name:FLOW_STEP_NAMES[decision.step] || decision.step, why:decision.why, ms:Date.now() - startedAt, ...(result.note ? {note:String(result.note).slice(0, 300)} : {}), ...(result.phases ? {phases:result.phases} : {})});
+    if (!result.quiet) await flowRecord(id,{at:startedAt, step:decision.step, name:FLOW_STEP_NAMES[decision.step] || decision.step, why:decision.why, ms:Date.now() - startedAt, ...(result.note ? {note:String(result.note).slice(0, 300)} : {}), ...(result.phases ? {phases:result.phases} : {})});
     if (result.settled) {flowTell(id, result.settled.message);return;}
     flowKick(id);
   } catch (error) {
     await flowFailed(id, seen?.s, decision, error, startedAt).catch(() => {});
-  } finally {locks.delete(id);}
+  } finally {locks.delete(id);rememberFlow(id).catch(() => {});}
 }
 // A step that failed is tried again after a growing gap; one that cannot work (site access, an
 // ended job, ChatGPT signed out) or keeps failing hands the job to you with the reason.
@@ -2441,16 +2477,91 @@ async function flowGiveUp(id, s, decision, reason) {
       outcome = await finishAutoFill(id,{closing:'Finish this page yourself, or click Auto-fill again.'});
     }
   }
+  else if (run.submitWatch) {
+    await saveRun(id,{submitWatch:null,autoSummary:{text:`Needs you: the submission could not be checked (${reason}). Check the page.`,needsYou:true}});
+    outcome = {message:`The submission could not be checked: ${reason}`};
+  }
   if (outcome) flowTell(id, outcome.message);
 }
 // Every job that is running and not resting on ChatGPT is looked at again: one whose page you
 // finished (a CAPTCHA, a sign-in) carries on, and a job the extension was restarted in the
 // middle of picks up where it was.
 async function flowHeartbeat() {
+  await restoreFlows().catch(() => {});
   for (const [id, run] of Object.entries(await runs())) {
-    if (!(run?.fullAuto?.active || run?.autopilot?.active)) continue;
+    if (!(run?.fullAuto?.active || run?.autopilot?.active || run?.submitWatch)) continue;
     if (flowRunning.has(id) || flowQueue.includes(id) || flowTimers.has(id) || slotWaiters.has(id)) continue;
     flowKick(id);
+  }
+}
+// ---------- Carrying on after Chrome or the extension restarts ----------
+// A job's run lives in session storage, which Chrome empties when it restarts or the extension is
+// reloaded. So each running job's state (what Full auto or Auto-fill was doing, what it was waiting
+// for, and the addresses of its job page and its ChatGPT conversation) is also kept in local
+// storage after every step, and dropped once the job stops. After a restart the job's tabs are
+// found again by those addresses (a ChatGPT conversation's address belongs to that job alone), or
+// its windows are reopened, and it carries on from its step.
+const FLOW_KEEP = ['fullAuto','autopilot','flow','responseMonitor','resumeReceipt','answerReceipt','pendingResumeResponse','pendingResumeUrl','pendingResumeMatched','submitWatch','codeRounds'];
+const flowKey = id => `flow:${id}`;
+async function rememberFlow(id) {
+  const run = (await runs())[id];
+  if (!(run?.fullAuto?.active || run?.autopilot?.active || run?.submitWatch)) {await chrome.storage.local.remove(flowKey(id));return;}
+  const kept = Object.fromEntries(FLOW_KEEP.filter(key => run[key] !== undefined).map(key => [key, run[key]]));
+  if (kept.flow) kept.flow = {...kept.flow, log:(kept.flow.log || []).slice(-10)};
+  const urls = {};
+  for (const [name, tabId] of [['jobUrl', run.jobTabId], ['chatUrl', run.chatTabId]]) {
+    const tab = tabId ? await chrome.tabs.get(tabId).catch(() => null) : null;
+    if (tab?.url) urls[name] = tab.url;
+  }
+  await chrome.storage.local.set({[flowKey(id)]:{...kept, ...urls, savedAt:Date.now()}});
+}
+async function forgetFlows() {
+  const stored = await chrome.storage.local.get(null);
+  await chrome.storage.local.remove(Object.keys(stored).filter(key => key.startsWith('flow:')));
+}
+// The job's tabs after a restart: its ChatGPT conversation by its own address, and its job page by
+// the address it was on, in the same window where Chrome put both back.
+async function tabsAfterRestart(saved) {
+  if (!saved.chatUrl || !/\/c\//.test(saved.chatUrl) || !saved.jobUrl) return null;
+  const chats = (await chrome.tabs.query({})).filter(tab => tab.url === saved.chatUrl);
+  for (const chat of chats) {
+    const pages = (await chrome.tabs.query({})).filter(tab => tab.url === saved.jobUrl && tab.id !== chat.id);
+    const job = pages.find(tab => tab.windowId === chat.windowId) || (pages.length === 1 ? pages[0] : null);
+    if (job) return {jobTabId:job.id, chatTabId:chat.id, windowId:job.windowId, ready:false};
+  }
+  return null;
+}
+let flowsRestored = false;
+async function restoreFlows() {
+  if (flowsRestored) return;
+  flowsRestored = true;
+  const stored = await chrome.storage.local.get(null), live = await runs();
+  for (const [key, saved] of Object.entries(stored)) {
+    if (!key.startsWith('flow:')) continue;
+    const id = key.slice(5), current = live[id];
+    // Still running in this session (Chrome only put the extension to sleep): nothing to restore.
+    if (current?.fullAuto?.active || current?.autopilot?.active || current?.submitWatch) continue;
+    try {
+      const job = await request(jobPath(id));
+      if (['completed','unlinked'].includes(job.status)) {await chrome.storage.local.remove(key);continue;}
+      let reopened = false;
+      if (!current?.jobTabId) {
+        const found = await tabsAfterRestart(saved) || await recoverRun(id).catch(() => null);
+        if (found) await saveRun(id, found);
+        else {await openTabs(id,{checkReady:false});reopened = true;}
+      }
+      const state = Object.fromEntries(FLOW_KEEP.filter(name => saved[name] !== undefined).map(name => [name, saved[name]]));
+      const flow = {...(state.flow || newFlow()), entry:(state.flow?.entry || 0) + 1, scanned:null, drawTries:0, moveTries:0, corrected:null, dueStep:null, dueAt:0, waitingFor:null};
+      // Windows opened afresh hold no ChatGPT conversation and no submitted form: a reply that was
+      // being waited for is asked for again, and a submission that cannot be checked is yours.
+      if (reopened) {
+        if (state.responseMonitor?.status === 'waiting') {delete state.responseMonitor;delete state.resumeReceipt;delete state.answerReceipt;flow.resumeSent = null;flow.prefetched = false;}
+        if (state.submitWatch) {delete state.submitWatch;state.autoSummary = {text:'Needs you: Chrome restarted after Submit was clicked. Check whether the application went through.',needsYou:true};}
+      }
+      await saveRun(id,{...state, flow, ...(state.autopilot ? {autopilot:{...state.autopilot, previousPage:null}} : {})});
+      flowRecord(id,{at:Date.now(), step:'restore', name:'Carry on after a restart', why:'Chrome or the extension restarted in the middle of this job', ms:0, note:reopened ? 'its windows were opened again' : 'its tabs were found again'});
+      flowKick(id);
+    } catch (_) {flowsRestored = false;}
   }
 }
 // The job page finished loading: a job waiting for you there is looked at at once.
@@ -2914,6 +3025,9 @@ function runAppCommands(state) {
 // opened is left behind. Tabs you opened yourself are never touched, and a job whose windows
 // close this way is not ended: the board offers Reopen windows for it next time.
 async function closeAppWindows() {
+  // Closing the app's windows ends what was running in them: nothing is carried on next time.
+  await forgetFlows().catch(() => {});
+  for (const id of [...flowQueue]) flowDrop(id);
   const all = await runs();
   for (const [id, run] of Object.entries(all)) {
     if (!run) continue;
@@ -3314,7 +3428,7 @@ chrome.action.onClicked.addListener(tab => {
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === 'heartbeat') {resumeResponseMonitors();checkWaitingReplies().catch(() => {});resumeSubmitWatches().catch(() => {});flowHeartbeat().catch(() => {});startWatcher();request('/v1/state').then(state => {rememberAppArea(state);return openNewAssignments(state);}).catch(() => {});}
 });
-chrome.runtime.onStartup.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});
+chrome.runtime.onStartup.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();flowHeartbeat().catch(() => {});});
 chrome.runtime.onInstalled.addListener(() => {chrome.alarms.create('heartbeat',{periodInMinutes:0.5});startWatcher();});
 startWatcher();
 

@@ -1385,6 +1385,10 @@ export function decideNext(s = {}) {
   const step = (name, why, extra = {}) => ({step:name, why, ...extra});
   if (!s.mode) return {stop:'not-running', why:'Full auto and Auto-fill are not running for this job.'};
   if (s.ended) return {stop:'ended', why:'This application has already ended.'};
+  // Submit was clicked: the site's answer is checked every few seconds until it confirms the
+  // application, asks for something, or the wait runs out.
+  if (s.mode === 'submit') return s.submitChecks ? step('confirmSubmit', 'checking again whether the site took the application', {after:s.checkMs || 2000})
+    : step('confirmSubmit', 'Submit was clicked: did the site take the application?');
   if (s.mode === 'full') {
     if (!s.tabsOpen) return step('openTabs', 'the job page or its ChatGPT tab is not open');
     if (s.exported) return step('startFill', 'the resume is exported: on to the application');
@@ -1404,6 +1408,9 @@ export function decideNext(s = {}) {
   if (kind && kind !== 'captcha') return step('waitForYou', s.blocker.message || 'the page needs you');
   if (!s.scanned) return step('scan', 'this page has not been read yet');
   if (!s.fieldsCount && (s.drawTries || 0) > 0 && s.drawTries < FLOW_DRAW_TRIES) return step('scan', 'no questions yet: the page may still be drawing', {after:FLOW_RESCAN_MS});
+  // Next did not move the page: what the page says is wrong is read once (and fields it names that
+  // have an answer are filled again) before it is read again and again.
+  if (s.samePage && (s.moveTries || 0) >= 2 && !s.errorsChecked) return step('checkErrors', 'Next was clicked, but the page has not moved on: what does it say is wrong?');
   if (s.samePage && (s.moveTries || 0) < FLOW_MOVE_TRIES) return step('scan', 'the page has not moved on since Next yet', {after:FLOW_RESCAN_MS});
   if (s.samePage) return step('stepDidNotMove', 'Next was clicked, but the form did not move on');
   if (s.uploadDue) return step('upload', 'a resume box on this page is empty');
@@ -1416,5 +1423,5 @@ export function decideNext(s = {}) {
   return step('advance', 'this page is done');
 }
 // Which steps share Chrome's processes or the app, and so take a limited slot.
-export const FLOW_STEP_KIND = {scan:'page', upload:'page', correct:'page', fillKnown:'page', advance:'page', prefetchForm:'page', exportResume:'export'};
+export const FLOW_STEP_KIND = {checkErrors:'page', scan:'page', upload:'page', correct:'page', fillKnown:'page', advance:'page', prefetchForm:'page', exportResume:'export'};
 export const FLOW_LIMITS = {page:3, export:2};
