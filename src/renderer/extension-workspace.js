@@ -157,55 +157,135 @@
   const QUEUE_WAITS = {'chatgpt-resume':'ChatGPT writing the resume', 'chatgpt-answers':'ChatGPT answering questions', you:'Waiting for you', 'next look':'Between checks'};
   const ago2 = since => since ? seconds(Math.max(0, Date.now() - since)) : '';
   const clockSeconds = time => new Date(time).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
-  let queueArgs = null;
+  let queueArgs = null, queueHeight = 0;
+  const QUEUE_OPEN_KEY = 'queueOpen', QUEUE_LINE_MAX = 40;
+  // How long a site's form is, as Site priority ranks it: [words, bar colour].
+  const siteEase = rank => rank <= 20 ? ['Short form', 'bg-lz-success-solid'] : rank <= UNKNOWN_SITE_RANK ? ['Medium form', 'bg-lz-info-solid'] : ['Long form', 'bg-lz-warning-solid'];
   function renderQueue(own, jobs) {
-    const box = $('extension-queue');
-    if (!box) return;
+    const box = $('extension-queue'), view = $('extension-queue-view');
+    if (!box || !view) return;
     queueArgs = [own, jobs];
-    // Opened: filled in at once, not on the next refresh.
-    if (!box.dataset.wired) {box.dataset.wired = '1';box.addEventListener('toggle', () => {if (box.open && queueArgs) renderQueue(...queueArgs);});}
-    const runners = own.map(client => client.runner).filter(Boolean);
-    const byId = new Map(jobs.map(job => [job.id, job]));
-    const named = id => {const job = byId.get(id);return job ? jobName(job) : 'A job';};
-    const steps = jobs.flatMap(job => (job.steps || []).slice(-15).map(step => ({...step, job}))).sort((a, b) => b.at - a.at).slice(0, 60);
-    box.hidden = !runners.length && !steps.length;
+    if (!box.dataset.wired) {
+      box.dataset.wired = '1';
+      try {box.open = localStorage.getItem(QUEUE_OPEN_KEY) !== 'no';} catch (_) { /* open */ }
+      box.addEventListener('toggle', () => {
+        try {localStorage.setItem(QUEUE_OPEN_KEY, box.open ? 'yes' : 'no');} catch (_) { /* not kept */ }
+        if (queueArgs) renderQueue(...queueArgs);
+      });
+      $('extension-queue-log').addEventListener('toggle', () => {if (queueArgs) renderQueue(...queueArgs);});
+    }
+    const plan = autoPlan(), runners = own.map(client => client.runner).filter(Boolean);
+    const working = jobs.filter(job => column(job) === 'progress'), yours = jobs.filter(job => column(job) === 'waiting');
+    const hadSteps = jobs.some(job => (job.steps || []).length);
+    box.hidden = !plan.unsent.length && !plan.skipped && !working.length && !yours.length && !hadSteps;
     if (box.hidden) return;
-    const all = key => runners.flatMap(runner => runner[key] || []);
-    const running = all('running'), queued = all('queued'), later = all('later'), slot = all('slot'), resting = all('resting');
-    const waitingFor = kind => resting.filter(item => (item.for === kind) || (kind === 'chatgpt' && /^chatgpt/.test(item.for)));
-    const slots = runners[0] ? runners[0].slots || {} : {}, limits = runners[0] ? runners[0].limits || {} : {};
-    const parts = [running.length && `${running.length} running`, queued.length && `${queued.length} next`, later.length && `${later.length} paused`, slot.length && `${slot.length} waiting for a free slot`,
-      waitingFor('chatgpt').length && `${waitingFor('chatgpt').length} waiting for ChatGPT`, waitingFor('you').length && `${waitingFor('you').length} waiting for you`].filter(Boolean);
-    const pages = limits.page ? ` · pages ${slots.page || 0}/${limits.page}` : '';
-    $('extension-queue-summary').textContent = runners.length ? (parts.length ? parts.join(' · ') + pages : 'Idle: nothing is running') : 'The browser has not reported its queue yet';
-    if (!box.open) return;
-    const line = (title, detail, extra, tone = 'text-ink') => {
-      const item = el('li', 'flex min-w-0 items-baseline gap-2 py-0.5 text-[13px]');
-      item.append(el('span', `min-w-0 truncate font-semibold ${tone}`, title));
-      if (detail) item.append(el('span', 'min-w-0 flex-1 truncate text-muted', detail));
-      if (extra) item.append(el('span', 'ml-auto whitespace-nowrap text-xs tabular-nums text-muted', extra));
-      return item;
-    };
-    const group = (title, items) => {
-      if (!items.length) return null;
-      const section = el('section', 'mb-2');
-      section.append(el('h4', 'm-0 mb-0.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted', `${title} · ${items.length}`));
-      const list = el('ul', 'm-0 list-none p-0');list.append(...items);section.append(list);
-      return section;
-    };
-    const now = el('div', 'min-w-0');
-    const groups = [
-      group('Running now', running.map(item => line(named(item.id), item.name, ago2(item.since), 'text-accent'))),
-      group('Next in the queue', queued.map(id => line(named(id), 'its next step'))),
-      group('Paused', later.map(item => line(named(item.id), item.name || 'Try again', item.at ? `in ${seconds(Math.max(0, item.at - Date.now()))}` : ''))),
-      group('Waiting for a free slot', slot.map(id => line(named(id), `at most ${limits.page || 3} jobs work on pages at once`))),
-      group('Waiting for ChatGPT', waitingFor('chatgpt').map(item => line(named(item.id), QUEUE_WAITS[item.for] || item.for))),
-      group('Waiting for you', waitingFor('you').map(item => line(named(item.id), item.why || 'The page needs you', '', 'text-lz-warning'))),
-      group('Between checks', resting.filter(item => !/^chatgpt/.test(item.for) && item.for !== 'you').map(item => line(named(item.id), QUEUE_WAITS[item.for] || item.for))),
-    ].filter(Boolean);
-    now.append(...(groups.length ? groups : [el('p', 'm-0 text-[13px] text-muted', 'Nothing is running.')]));
-    const log = el('div', 'min-w-0');
-    log.append(el('h4', 'm-0 mb-0.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted', 'Latest steps, all jobs'));
+    $('extension-queue-summary').textContent = `${working.length} working · ${plan.unsent.length} in line · ${yours.length} waiting for you`;
+    if (box.open) {
+      const fresh = queueView(plan, working, yours, runners, own);
+      const print = fingerprint(fresh.outerHTML);
+      // Drawn again only when something moved; the running clocks are updated in place.
+      if (view.dataset.print !== print) {
+        const before = new Map([...view.querySelectorAll('[data-queue-key]')].map(node => [node.dataset.queueKey, node.getBoundingClientRect()]));
+        const scroll = view.querySelector('.queue-line')?.scrollLeft || 0;
+        view.replaceChildren(fresh);
+        view.dataset.print = print;
+        const line = view.querySelector('.queue-line');if (line) line.scrollLeft = scroll;
+        moveQueue(view, before);
+      }
+      view.querySelectorAll('[data-since]').forEach(node => {node.textContent = ago2(Number(node.dataset.since));});
+      view.querySelectorAll('[data-at]').forEach(node => {const left = Number(node.dataset.at) - Date.now();node.textContent = left > 0 ? `in ${Math.ceil(left / 1000)} s` : 'now';});
+      if ($('extension-queue-log').open) queueLog(jobs);
+    }
+    // The board below is sized to what is left of the window.
+    if (box.offsetHeight !== queueHeight) {queueHeight = box.offsetHeight;fitBoard();}
+  }
+  // A job that moved up the line, or out of it to a place, slides there; a new one fades in.
+  function moveQueue(view, before) {
+    if (!before.size || calm()) return;
+    view.querySelectorAll('[data-queue-key]').forEach(node => {
+      const from = before.get(node.dataset.queueKey), to = node.getBoundingClientRect();
+      if (!from) {node.animate?.([{opacity:0}, {opacity:1}], {duration:300});return;}
+      const dx = from.left - to.left, dy = from.top - to.top;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) node.animate?.([{transform:`translate(${dx}px,${dy}px)`}, {transform:'none'}], {duration:MOVE_MS, easing:'ease-out'});
+    });
+  }
+  // What a job in a place is doing, and its turn among the others: the step runner takes steps
+  // first come, first served.
+  function queueTurn(job, runners) {
+    const inList = key => {for (const runner of runners) {const at = (runner[key] || []).findIndex(item => (item.id || item) === job.id);if (at >= 0) return [runner[key][at], at + 1];}return null;};
+    let hit;
+    if ((hit = inList('running'))) return {order:0, text:hit[0].name || 'Working', since:hit[0].since, live:true};
+    if ((hit = inList('queued'))) return {order:100 + hit[1], text:`Next step: number ${hit[1]}`};
+    if ((hit = inList('slot'))) return {order:200 + hit[1], text:`Waiting for a page slot: number ${hit[1]}`};
+    if ((hit = inList('later'))) return {order:300, text:hit[0].name || 'Try again', at:hit[0].at};
+    if ((hit = inList('resting'))) return {order:/^chatgpt/.test(hit[0].for) ? 400 : 500, text:QUEUE_WAITS[hit[0].for] || hit[0].for || 'Between checks'};
+    return {order:600, text:headline(job)};
+  }
+  function queueView(plan, working, yours, runners, own) {
+    const limit = autoLimit();
+    const root = el('div', 'flex flex-col gap-2');
+    const heading = (text, note) => {const row = el('div', 'mb-1 flex min-w-0 items-baseline gap-2');row.append(el('h4', 'm-0 whitespace-nowrap text-[11px] font-bold uppercase tracking-[0.06em] text-muted', text));if (note) row.append(el('span', 'min-w-0 truncate text-xs text-muted', note));return row;};
+    const open = (node, job) => {node.type = 'button';node.title = `${jobName(job)}: show details`;node.addEventListener('click', () => openDetails(job.id));return node;};
+    const top = el('div', 'grid grid-cols-[minmax(200px,300px)_auto_minmax(0,1fr)] gap-2');
+    // The places being worked: one per application automatic mode runs at a time.
+    const desk = el('section', 'min-w-0');
+    desk.append(heading('Working now', limit ? `${plan.running.length} of ${limit} places taken` : ''));
+    const places = el('div', 'flex max-h-[232px] flex-col gap-1 overflow-y-auto');
+    for (const {job, turn} of working.map(job => ({job, turn:queueTurn(job, runners)})).sort((a, b) => a.turn.order - b.turn.order)) {
+      const place = open(el('button', `flex min-h-[44px] w-full flex-none cursor-pointer items-center gap-2 rounded-lg border px-2 py-1 text-left ${turn.live ? 'border-accent bg-lz-info-bg' : 'border-line bg-jr-card'}`), job);
+      place.dataset.queueKey = job.url;
+      const identity = jobIdentity(job, job.url), words = el('span', 'min-w-0 flex-1');
+      words.append(el('span', 'block truncate text-[13px] font-semibold text-ink', identity.company || identity.host), el('span', 'block truncate text-xs text-muted', turn.text));
+      place.append(avatar(identity), words);
+      if (turn.live) place.append(spinner('text-accent'));
+      if (turn.since || turn.at) {const time = el('span', 'flex-none text-xs tabular-nums text-muted');if (turn.since) time.dataset.since = String(turn.since);else time.dataset.at = String(turn.at);place.append(time);}
+      places.append(place);
+    }
+    for (let free = limit - plan.running.length; free > 0; free--) places.append(el('div', 'grid min-h-[44px] flex-none place-items-center rounded-lg border border-dashed border-line-strong text-xs text-muted', 'Free place'));
+    if (!places.children.length) places.append(el('div', 'grid min-h-[44px] place-items-center rounded-lg border border-dashed border-line-strong text-xs text-muted', 'Nothing is running'));
+    desk.append(places);
+    // The line, its front next to the places.
+    const line = el('section', 'min-w-0');
+    const gate = !own.some(client => client.connected) ? 'Stopped: Chrome is not connected' : !limit ? 'Not moving by itself: Automatic mode is off' : !driving ? 'Run by another window of this app'
+      : plan.full ? `Stopped: ${plan.waiting} jobs wait for you (the limit is ${waitLimit()})` : plan.running.length >= limit ? 'Number 1 goes in when a place is free' : 'Moving';
+    line.append(heading('In line', plan.unsent.length ? `${gate} · ${sortMode() === 'site' ? 'shortest form first' : 'in the order added'}` : ''));
+    const row = el('div', 'queue-line flex gap-1.5 overflow-x-auto pb-1.5');
+    plan.unsent.slice(0, QUEUE_LINE_MAX).forEach((link, index) => {
+      const site = siteOf(link), identity = jobIdentity(null, link), [ease, bar] = siteEase(site.rank);
+      const tile = el('div', `relative flex w-[124px] flex-none flex-col gap-1 overflow-hidden rounded-lg border px-2 pb-2 pt-2.5 ${index ? 'border-line bg-jr-card' : 'border-accent bg-jr-selected'}`);
+      tile.dataset.queueKey = link;tile.title = link;
+      const head = el('span', 'flex items-center justify-between');
+      head.append(el('span', `grid h-6 min-w-6 place-items-center rounded-full px-1 text-xs font-bold tabular-nums ${index ? 'bg-jr-neutral text-jr-text' : 'bg-jr-brand text-jr-on-brand'}`, String(index + 1)), avatar(identity));
+      tile.append(el('span', `absolute inset-x-0 top-0 h-1 ${bar}`), head,
+        el('span', 'truncate text-[13px] font-semibold text-ink', identity.company || identity.host),
+        el('span', 'truncate text-xs text-muted', site.name || identity.host), el('span', 'truncate text-xs text-muted', ease));
+      row.append(tile);
+    });
+    if (plan.unsent.length > QUEUE_LINE_MAX) row.append(el('div', 'grid w-[90px] flex-none place-items-center rounded-lg border border-dashed border-line-strong text-center text-xs text-muted', `${plan.unsent.length - QUEUE_LINE_MAX} more`));
+    if (!plan.unsent.length) row.append(el('div', 'grid min-h-[44px] flex-1 place-items-center rounded-lg border border-dashed border-line-strong text-xs text-muted', 'No jobs in line'));
+    line.append(row);
+    if (plan.skipped) line.append(el('p', 'm-0 text-xs text-muted', `${plan.skipped} more in To do not in line: their sites are not chosen in Sites.`));
+    const arrow = el('span', 'self-center text-xl text-muted', '←');arrow.setAttribute('aria-hidden', 'true');
+    top.append(desk, arrow, line);
+    root.append(top);
+    // Out of the line until you act.
+    if (yours.length) {
+      const aside = el('section', 'min-w-0'), chips = el('div', 'flex gap-1.5 overflow-x-auto pb-1');
+      aside.append(heading('Waiting for you'));
+      for (const job of yours) {
+        const chip = open(el('button', 'flex max-w-[260px] flex-none cursor-pointer items-baseline gap-1.5 rounded-lg border border-lz-warning-solid bg-lz-warning-bg px-2 py-1 text-left text-xs'), job);
+        const identity = jobIdentity(job, job.url);
+        chip.dataset.queueKey = job.url;
+        chip.append(el('span', 'flex-none font-semibold text-lz-warning', identity.company || identity.host), el('span', 'min-w-0 truncate text-ink', headline(job)));
+        chips.append(chip);
+      }
+      aside.append(chips);root.append(aside);
+    }
+    return root;
+  }
+  // The latest steps of every job, newest first.
+  function queueLog(jobs) {
+    const steps = jobs.flatMap(job => (job.steps || []).slice(-15).map(step => ({...step, job}))).sort((a, b) => b.at - a.at).slice(0, 60);
     const list = el('ol', 'm-0 max-h-[260px] list-none overflow-y-auto p-0');
     for (const step of steps) {
       const failed = !!step.error, waiting = step.step === 'wait';
@@ -219,10 +299,10 @@
       item.append(body);list.append(item);
     }
     if (!steps.length) list.append(el('li', 'text-[12px] text-muted', 'No steps yet.'));
-    log.append(list);
-    const scroll = $('extension-queue-body').querySelector('ol') ? $('extension-queue-body').querySelector('ol').scrollTop : 0;
-    $('extension-queue-body').replaceChildren(now, log);
-    list.scrollTop = scroll;
+    const area = $('extension-queue-steps'), print = fingerprint(list.outerHTML);
+    if (area.dataset.print === print) return;
+    const scroll = area.querySelector('ol')?.scrollTop || 0;
+    area.replaceChildren(list);area.dataset.print = print;list.scrollTop = scroll;
   }
   const isOpen = job => !['completed', 'unlinked'].includes(job.status);
   const STATUS_LABELS = {'assigned':'Opening in Chrome','tabs-opened':'Tabs open','tabs-ready':'Ready','jd-received':'Job read','resume-exported':'Resume ready','questions-scanned':'Questions scanned','answers-reviewed':'Answers reviewed','filled':'Form filled','completed':'Ended','unlinked':'Unlinked'};
@@ -1591,6 +1671,27 @@
     if (!browserOnline(job)) return false;
     return Date.now() - (lastChange(job) || job.createdAt || 0) >= AUTO_SETTLE_MS;
   }
+  // Where every job stands for automatic mode: what it is running, and the line of jobs it sends
+  // next, in order. The Queue panel draws the same line, so it cannot show another order.
+  function autoPlan() {
+    const running = [], stalled = [];
+    let unsent = [], waiting = 0, skipped = 0;
+    for (const link of workflow.normalizeJobLinks(currentProfile.extensionJobLinks)) {
+      const job = sentJob(link);
+      // Waiting on You counts every site: each waiting job holds a Chrome window open.
+      if (job && column(job) === 'waiting') waiting++;
+      // Jobs on sites not chosen in Sites are left to you, wherever they are on the board.
+      if (!siteChosen(link)) {if (!job) skipped++;continue;}
+      if (!job) {unsent.push(link);continue;}
+      const spent = (autoTries.get(job.id) || 0) >= AUTO_TRIES;
+      // A job automatic mode has given up on is yours now: it no longer holds a slot, so the
+      // queue keeps moving.
+      if (column(job) === 'progress' && !spent) running.push(job);
+      else if (loadingStall(job) && !spent) stalled.push(job);
+    }
+    if (sortMode() === 'site') unsent = unsent.sort((a, b) => siteOf(a).rank - siteOf(b).rank);
+    return {running, stalled, unsent, waiting, skipped, full:waitLimit() > 0 && waiting >= waitLimit()};
+  }
   async function driveAutomatic() {
     if (!driving) return;
     if (!autoLimit() || autoBusy || !liveState || !currentProfile || (drag && drag.started)) return;
@@ -1598,22 +1699,7 @@
     autoBusy = true;
     const active = token;
     try {
-      const links = workflow.normalizeJobLinks(currentProfile.extensionJobLinks);
-      const running = [], unsent = [], stalled = [];
-      let waiting = 0;
-      for (const link of links) {
-        const job = sentJob(link);
-        // Waiting on You counts every site: each waiting job holds a Chrome window open.
-        if (job && column(job) === 'waiting') waiting++;
-        // Jobs on sites not chosen in Sites are left to you, wherever they are on the board.
-        if (!siteChosen(link)) continue;
-        if (!job) {unsent.push(link);continue;}
-        const spent = (autoTries.get(job.id) || 0) >= AUTO_TRIES;
-        // A job automatic mode has given up on is yours now: it no longer holds a slot, so the
-        // queue keeps moving.
-        if (column(job) === 'progress' && !spent) running.push(job);
-        else if (loadingStall(job) && !spent) stalled.push(job);
-      }
+      const {running, stalled, unsent, waiting, full} = autoPlan();
       // One thing per round, so each change is seen before the next is decided.
       // 1. A job of its own that nothing is working on: carry it on with Full auto.
       for (const job of [...running, ...stalled]) {
@@ -1625,7 +1711,6 @@
       }
       // 2. Room for another: send the next To do card, in the order To do shows them - unless
       // Waiting on You is full, then nothing new until you have dealt with some.
-      const full = waitLimit() > 0 && waiting >= waitLimit();
       if (full !== waitPaused) {
         waitPaused = full;
         if (active === token) $('extension-dispatch-status').textContent = full
@@ -1634,8 +1719,7 @@
       }
       if (full) return;
       if (running.length >= autoLimit() || !unsent.length) return;
-      const next = sortMode() === 'site' ? unsent.slice().sort((a, b) => siteOf(a).rank - siteOf(b).rank)[0] : unsent[0];
-      await sendJob(next);
+      await sendJob(unsent[0]);
     } catch (_) { /* the next round tries again */ } finally {autoBusy = false;}
   }
   // ---------- Sites automatic mode applies to ----------
