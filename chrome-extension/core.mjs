@@ -1425,3 +1425,20 @@ export function decideNext(s = {}) {
 // Which steps share Chrome's processes or the app, and so take a limited slot.
 export const FLOW_STEP_KIND = {checkErrors:'page', scan:'page', upload:'page', correct:'page', fillKnown:'page', advance:'page', prefetchForm:'page', exportResume:'export'};
 export const FLOW_LIMITS = {page:3, export:2};
+
+// How often a job may repeat one step on one page before it counts as a loop: the same step about
+// the same questions, and the same step whatever it is about.
+export const FLOW_SAME_STEP_LIMIT = 5, FLOW_STEP_LIMIT = 30;
+export function flowTryKeys(step, s = {}) {
+  const end = `|${s.pageKey || ''}|${s.entry || 0}`;
+  return {key:`${step}|${[...new Set(s.about || [])].sort().join('~')}${end}`, total:`${step}|*${end}`};
+}
+// The failures that still stand after a fill. On the page being filled, one whose question has
+// since been filled, or is no longer on the page (left over from the page before), is dropped.
+export function liveFailures(autopilot, results, failures, fields) {
+  const start = autopilot.pageFailures || 0, earlier = autopilot.failed.slice(0, start);
+  const onPage = new Set(fields.map(field => field.label));
+  const failing = new Set(failures.map(item => item.label));
+  const fixed = new Set(results.filter(item => item.filled && !failing.has(item.label)).map(item => item.label));
+  return [...earlier, ...[...autopilot.failed.slice(start), ...failures].filter(item => !fixed.has(item.label) && (!onPage.size || !item.label || onPage.has(item.label)))];
+}

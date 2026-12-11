@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {decideNext, FLOW_STEP_KIND, FLOW_LIMITS, FLOW_DRAW_TRIES, APP_URL, mailCode, pickCodeMail, pickLinkMails, asksForEmailLink, pickVerifyLink, jobInFlight, experienceAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {decideNext, liveFailures, flowTryKeys, FLOW_SAME_STEP_LIMIT, FLOW_STEP_LIMIT, FLOW_STEP_KIND, FLOW_LIMITS, FLOW_DRAW_TRIES, APP_URL, mailCode, pickCodeMail, pickLinkMails, asksForEmailLink, pickVerifyLink, jobInFlight, experienceAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -1216,7 +1216,9 @@ async function checkWaitingReplies() {
   }));
 }
 const outcomeKey=field=>`${field.frameId}|${field.type}|${field.label}`;
-const AUTO_ROUNDS=4,AUTO_PAGES=15;
+// Only questions ChatGPT was never asked count as a round, so a form that reveals the next question
+// after each answer needs many; the limit is only there to end a form that never stops.
+const AUTO_ROUNDS=12,AUTO_PAGES=15;
 // Each field stands alone: one that cannot be filled never stops the others.
 async function fillFields(id,run,requested) {
   await requireReady(run);
@@ -1282,7 +1284,8 @@ async function finishFill(id,results) {
   const fillOutcomes=new Map(results.filter(r=>r.field).map(({field,filled,error})=>[outcomeKey(field),{filled:!!filled,error}]));
   let newQuestions=0;
   try {await page((await getRun(id)).jobTabId,'settled').catch(()=>{});newQuestions=(await scanQuestions(id,{fillOutcomes})).newQuestions;}catch(_){}
-  if(results.length && results.every(r=>r.filled))await request(jobPath(id)+'/status',{status:'filled'});
+  // New questions are still open: the form is not filled yet.
+  if(results.length && results.every(r=>r.filled) && !newQuestions)await request(jobPath(id)+'/status',{status:'filled'});
   const failures=fillResults.filter(r=>r.error),count=fillResults.length-failures.length;
   const summary=[`Filled ${count} of ${fillResults.length} fields.`];
   if(failures.length)summary.push(`Needs attention: ${failures.map(r=>`${r.label || 'Unknown field'} (${r.error})`).join('; ')}`);
@@ -1308,7 +1311,7 @@ async function settleFill(id,run,results,{allowPicks=true}={}) {
   const done=await finishFill(id,results);
   const current=await getRun(id);
   if(!current.autopilot?.active)return done;
-  const autopilot={...current.autopilot,filled:current.autopilot.filled+done.filled,failed:[...current.autopilot.failed,...done.failures]};
+  const autopilot={...current.autopilot,filled:current.autopilot.filled+done.filled,failed:liveFailures(current.autopilot,done.results,done.failures,current.fields || [])};
   await saveRun(id,{autopilot});
   // What comes next (more questions, Next) is the step runner's to decide.
   return done;
@@ -2011,7 +2014,6 @@ function reportRunner() {
   }, 400);
 }
 // The same step on the same page with nothing changing: a loop, not progress.
-const FLOW_SAME_STEP_LIMIT = 5;
 // A step that failed is tried again after these gaps before the job is handed to you.
 const FLOW_RETRY_MS = [1500, 4000, 9000];
 const FLOW_STEP_NAMES = {openTabs:'Open the job pages', readJd:'Read the job description', jdMissing:'Job description not found',
@@ -2112,6 +2114,9 @@ async function observeFlow(id) {
   if (!s.fieldsCount && s.drawTries < FLOW_DRAW_TRIES || s.samePage || s.uploadDue || !s.corrected) return {s, run, flow, job};
   const plan = await fillPlan(run);
   Object.assign(s, {requested:plan.requested.length, unasked:plan.unasked.length, blankRequired:plan.blankRequired.length});
+  // The questions the next step is about: the same step for other questions is progress, not a loop.
+  const about = new Set([...plan.requested.map(item => item.id), ...plan.unasked, ...plan.blankRequired.map(field => field.id)]);
+  s.about = fields.filter(field => about.has(field.id)).map(outcomeKey);
   return {s, run, flow, job, plan};
 }
 // What is left to put on this page: answers already known (filled without ChatGPT), questions
@@ -2449,14 +2454,14 @@ async function flowStep(id) {
       return;
     }
     // The same step on the same page again and again with nothing changing is a loop.
-    const key = `${decision.step}|${seen.s.pageKey || ''}|${seen.s.entry || 0}`;
-    const tries = ((seen.flow.attempts || {})[key] || 0) + 1;
-    if (!['scan','readJd','confirmSubmit'].includes(decision.step) && tries > FLOW_SAME_STEP_LIMIT) {
+    const tried = seen.flow.attempts || {}, {key, total} = flowTryKeys(decision.step, seen.s);
+    const tries = (tried[key] || 0) + 1, totalTries = (tried[total] || 0) + 1;
+    if (!['scan','readJd','confirmSubmit'].includes(decision.step) && (tries > FLOW_SAME_STEP_LIMIT || totalTries > FLOW_STEP_LIMIT)) {
       await flowGiveUp(id, seen.s, decision, `It kept repeating "${FLOW_STEP_NAMES[decision.step] || decision.step}" on this page with nothing changing.`);
       return;
     }
     const attempts = Object.fromEntries(Object.entries(seen.flow.attempts || {}).filter(([name]) => name.endsWith(`|${seen.s.entry || 0}`)));
-    await saveFlow(id,{attempts:{...attempts, [key]:tries}, dueStep:null, dueAt:0, waitingFor:null});
+    await saveFlow(id,{attempts:{...attempts, [key]:tries, [total]:totalTries}, dueStep:null, dueAt:0, waitingFor:null});
     flowCurrent.set(id,{step:decision.step, name:FLOW_STEP_NAMES[decision.step] || decision.step, why:decision.why, since:Date.now()});
     reportRunner();
     if (kind) flowSlots[kind]++;
@@ -2483,7 +2488,9 @@ async function flowFailed(id, s, decision, error, startedAt) {
   const errors = run.flow?.errors || {}, count = errors[step] || 0;
   flowRecord(id,{at:startedAt, step, name:FLOW_STEP_NAMES[step] || step, why:decision?.why || '', ms:Date.now() - startedAt, error:message.slice(0, 300)});
   if (!error?.final && !FLOW_FINAL.test(message) && count < FLOW_RETRY_MS.length) {
-    await saveFlow(id,{errors:{...errors, [step]:count + 1}});
+    // The form changed after it was read: the same stale reading would fail again, so it is read afresh.
+    const stale = /scan questions again|scan and review again|rescan/i.test(message);
+    await saveFlow(id,{errors:{...errors, [step]:count + 1}, ...(stale ? {scanned:null} : {})});
     flowKick(id, FLOW_RETRY_MS[count]);
     return;
   }

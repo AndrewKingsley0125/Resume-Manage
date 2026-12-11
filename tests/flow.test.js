@@ -95,3 +95,23 @@ test('after Submit the site is checked until it confirms: first at once, then ev
   assert.equal(decideNext({mode:'submit', submitChecks:3, checkMs:2000}).after, 2000);
   assert.equal(decideNext({mode:'submit', ended:true}).stop, 'ended', 'confirmed: the job has ended');
 });
+
+test('a form that reveals new questions after each answer is progress, not a loop', async () => {
+  const {flowTryKeys} = await import('../chrome-extension/core.mjs');
+  const at = about => flowTryKeys('fillKnown', {pageKey:'1|2', entry:3, about});
+  assert.notEqual(at(['0|text|Salary']).key, at(['0|text|Stack']).key);
+  assert.equal(at(['a','b']).key, at(['b','a']).key);
+  assert.equal(at(['a']).total, at(['b']).total);
+  assert.ok(at(['a']).key.endsWith('|3') && at(['a']).total.endsWith('|3'));
+});
+
+test('failures from questions gone from the page, or filled since, no longer hold the job', async () => {
+  const {liveFailures} = await import('../chrome-extension/core.mjs');
+  const bad = label => ({label, error:'x'});
+  const autopilot = {pageFailures:1, failed:[bad('Earlier page'), bad('To month'), bad('County')]};
+  const fields = [{label:'County'}, {label:'Salary'}];
+  assert.deepEqual(liveFailures(autopilot, [], [], fields).map(x => x.label), ['Earlier page','County']);
+  assert.deepEqual(liveFailures(autopilot, [{label:'County',filled:true}], [], fields).map(x => x.label), ['Earlier page']);
+  assert.deepEqual(liveFailures(autopilot, [{label:'County',filled:true},bad('County')], [bad('County')], fields).map(x => x.label), ['Earlier page','County','County']);
+  assert.equal(liveFailures(autopilot, [], [], []).length, 3);
+});
