@@ -59,7 +59,10 @@
     // JobDiva's candidate portal (www1.jobdiva.com/portal): the description follows its "Job
     // Description" title; the page has no article or main.
     [/(?:^|\.)jobdiva\.com$/, 'jobdiva', '.row:has(.jd-desc-title) .notranslate, .jd-desc-title ~ .notranslate', '.jd-job-title', 'form, .modal-content', true],
-    [/(?:^|\.)adp\.com$/, 'adp', 'cx-job-details-section .section-content, #cx-job-details-page .section-content', '.title-content .text-4xl, .title-content .font-bold, h1', 'form', true],
+    // ADP Workforce Now (workforcenow.adp.com): the posting in .job-description-data (its parent
+    // .job-description-content also holds the Share menu and an accommodation notice), its title
+    // an h2.job-description-title (an h1 there is a heading inside the description).
+    [/(?:^|\.)adp\.com$/, 'adp', 'cx-job-details-section .section-content, #cx-job-details-page .section-content, .job-description-data', '.job-description-title, .title-content .text-4xl, .title-content .font-bold, h1', 'form', true],
   ];
   const adapter = sites.find(([pattern]) => pattern.test(location.hostname)) || [null, 'generic', 'article, main', 'h1', 'form'];
   // The user's own last click or key press. Everything the extension does is
@@ -161,6 +164,12 @@
     if(canonical)links.push(canonical);
     return [...new Set(links.filter(link=>/^https?:/i.test(link) && link.split('#')[0]!==here))].slice(0,4);
   }
+  // A phone box holding only the country code the site put there ("+1", ADP's Mobile Number) is
+  // still empty; a box that asks for the code itself is not.
+  function dialCodeOnly(el,field) {
+    if(!(el.type==='tel' || /phone|mobile|cell/i.test(field.label || '')) || /code/i.test(field.label || ''))return false;
+    return /^\+\s?\d{1,4}$/.test(String(fieldText(el) || '').trim());
+  }
   async function job() {
     const walk = value => {
       if (!value || typeof value !== 'object') return null;
@@ -199,7 +208,7 @@
     // Form fields on the page and links back to the posting: the background uses them to
     // tell an application form from a posting and to find the posting.
     // A posting's reference number drawn inside its title (JobDiva: "Data Engineer #26-08585") is not part of it.
-    return {title:posting && posting.title || text(document.querySelector(adapter[3])).replace(/\s*#\s*[\w-]*\d[\w-]*$/, '') || document.title, company, description:description.slice(0,200000), source:adapter[1], found, url:location.href, fields:fieldCount(document), postingLinks:postingLinks()};
+    return {title:posting && posting.title || (adapter[1]==='adp'?adapter[3].split(',').map(sel=>text(document.querySelector(sel.trim()))).find(Boolean) || '':text(document.querySelector(adapter[3]))).replace(/\s*#\s*[\w-]*\d[\w-]*$/, '') || document.title, company, description:description.slice(0,200000), source:adapter[1], found, url:location.href, fields:fieldCount(document), postingLinks:postingLinks()};
   }
   // Text fields nobody can see or reach are bot traps, even when they have a
   // layout box. Choice and file inputs are often visually hidden on purpose.
@@ -893,6 +902,24 @@
     }
     return found;
   }
+  // The page's words, those drawn inside web components included: ADP's dialogs keep their titles
+  // ("Get your verification code", "Enter the Verification Code") in a shadow root.
+  function deepText() {
+    let said=document.body?.innerText || '';
+    for(const shadow of openShadowRoots())for(const el of shadow.children)if(!/^(?:STYLE|SCRIPT|TEMPLATE)$/.test(el.tagName) && visible(el))said+='\n'+(el.innerText || '');
+    return said;
+  }
+  // Every element matching, in the page and in its open shadow roots.
+  const deepAll=selector=>[...document.querySelectorAll(selector),...openShadowRoots().flatMap(shadow=>[...shadow.querySelectorAll(selector)])];
+  // The element's host when it sits in a shadow root, or its parent: climbing out of web components.
+  const upDeep=el=>el.parentElement || el.getRootNode?.()?.host || null;
+  // The dialog an element is in, across shadow roots: an element marked as one, or a web component
+  // (ADP's sdf modal) that draws one in its shadow root around the element.
+  function dialogOf(el) {
+    for(let node=el;node && node!==document.body;node=upDeep(node))
+      if(node.matches?.('[role="dialog"],[aria-modal="true"],dialog') || node.shadowRoot?.querySelector('[role="dialog"],[aria-modal="true"]'))return node;
+    return null;
+  }
   function scan() {
     scanned = new Map();scanUrl = location.href;scanId = crypto.randomUUID();
     // A CAPTCHA's own frame ("I'm not a robot", hCaptcha's language menu) holds no application
@@ -925,7 +952,7 @@
       const input=el.matches('input,textarea')?el:comboInput(el);
       if(input)field.inputHints=Object.fromEntries(Object.entries({placeholder:input.getAttribute('placeholder'),autocomplete:input.getAttribute('autocomplete'),inputMode:input.getAttribute('inputmode'),pattern:input.getAttribute('pattern'),maxLength:input.maxLength>0?input.maxLength:null}).filter(([,value])=>value!=null && value!==''));
       if ((type === 'radio' || type === 'checkbox') && members.length > 1) {field.label = groupLabel(members) || el.name || field.label;if(labelStarred)field.required=true;}
-      field.answered=['radio','checkbox'].includes(type)?members.some(member=>member.checked===true || member.getAttribute('aria-checked')==='true' || member.getAttribute('aria-pressed')==='true'):type==='file'?el.files?.length>0:type==='combobox'?!!(comboInput(el)?.value || singleValue(el) || multiValues(el).length):!!String(fieldText(el) || '').trim();
+      field.answered=['radio','checkbox'].includes(type)?members.some(member=>member.checked===true || member.getAttribute('aria-checked')==='true' || member.getAttribute('aria-pressed')==='true'):type==='file'?el.files?.length>0:type==='combobox'?!!(comboInput(el)?.value || singleValue(el) || multiValues(el).length):!!String(fieldText(el) || '').trim() && !dialCodeOnly(el,field);
       field.preset=field.answered && preset(el,members,type);
       // Workday's work-experience and education entries: which job or school, and which part.
       const slot=experienceSlot(el,field.label,historyAnchors);
@@ -1461,6 +1488,14 @@
       let matches=available.filter(option=>normalized(text(option))===normalized(value));
       if(!matches.length)matches=available.filter(option=>choiceKey(text(option),field)===choiceKey(value,field));
       if(!matches.length)matches=dialCodeOptions(available,value);
+      // The same choice in another company's wording: "Asian (United States of America)" is
+      // "Asian (Not Hispanic or Latino) (United States of America)" here. Only one may fit.
+      if(!matches.length) {
+        const bare=label=>normalized(String(label || '').replace(/\([^)]*\)/g,' '));
+        const plain=bare(value);
+        if(plain && plain!==normalized(value) || /\(/.test(String(value))) {const same=available.filter(option=>bare(text(option))===plain);if(same.length===1)matches=same;}
+        else if(plain) {const same=available.filter(option=>/\(/.test(text(option)) && bare(text(option))===plain);if(same.length===1)matches=same;}
+      }
       // An answer naming a group and its choice ("Job Sites: LinkedIn") against a flat list:
       // the choice when the list has it, else the group.
       if(!matches.length && workdayPath(value)) {
@@ -1839,6 +1874,19 @@
     if(!same.length && rescannedFor!==item.scanId){rescannedFor=item.scanId;try{scan();}catch(_){}same=find();}
     if(same.length===1){item.id=same[0][0];item.scanId=scanId;}
   }
+  // An address box with Google's place suggestions under it (ADP's Address Line 1): the address
+  // is kept as typed and the list closed, so it covers nothing and no suggestion is taken. A
+  // suggestion would rewrite the address in Google's words and overwrite City, State and Zip,
+  // which are filled from your profile as their own questions.
+  async function closePlaceList(el,typed) {
+    await pause(350);
+    const open=()=>[...document.querySelectorAll('.pac-container')].filter(visible);
+    for(const type of ['keydown','keyup'])el.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true}));
+    if(document.activeElement===el)el.blur();
+    await pause(150);
+    for(const list of open())list.style.display='none';
+    if(String(el.value)!==String(typed)){setValue(el,typed);el.blur();await pause(150);for(const list of open())list.style.display='none';}
+  }
   async function fillOne(item) {
       relocate(item);
       const entry = scanned.get(item.id);
@@ -1904,6 +1952,7 @@
           let typed=monthName>=0 && /^[a-z]/i.test(String(item.answer).trim())?String(monthName+1):dated?dated.text:String(item.answer);
           focusControl(el);setValue(el,typed);blurControl(el);
           if(el.getAttribute('role')==='spinbutton')await commitWorkdayDate(el);
+          if(el.matches('.pac-target-input'))await closePlaceList(el,typed);
           // Input masks restyle values such as phone numbers; losing the content is the failure.
           const compact=value=>String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g,'');
           let wanted=compact(typed);
@@ -2281,21 +2330,76 @@
     // A sign-in that asks for the email first and the password on the next page (iCIMS).
     if(guestOnly())return {kind:'login',message:'This site asks how to apply. Auto-fill takes the way without an account.'};
     if(emailFirst() || revealSignIn())return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
+    if(codeChannel())return {kind:'code-channel',message:'The site asks where to send a code. Choose Email on the page. Auto-fill will continue by itself.'};
     if(codeBoxes().length)return {kind:'verification-code',message:'Enter the code the site sent you. Auto-fill will continue by itself.'};
     return null;
+  }
+  // A page that asks where to send a code (ADP: email or text to the mobile). Email is always the
+  // one taken: the code is read from Gmail, never from a phone. Only a page that offers both an
+  // email way and a phone way, as radio buttons or as buttons, counts.
+  const CHANNEL_PAGE=/get your (?:verification |security |one[- ]time )?code|(?:how|where) (?:would|do|should|can) (?:you|we) (?:like (?:to |us to )?|want (?:to |us to )?)?(?:receive|get|send|deliver|verify)|(?:send|receive|deliver|get|text|email) (?:the |your |a |my |this )?(?:verification |security |one[- ]time |access )?(?:code|passcode|pin)\b[^.]{0,30}\b(?:to|by|via|using)\b|verification (?:method|option)s?|(?:choose|select|pick) (?:a |an |how |where |the |one )?[^.]{0,40}(?:code|verif)/i;
+  const EMAIL_WAY=/e-?mail|@/i, PHONE_WAY=/\b(?:text|sms|phone|mobile|call|voice|cell)\b|\*{2,}[\s-]*\d{2,4}\b/i;
+  const contactFree=name=>String(name || '').replace(/\S+@\S+/g,'(email)').replace(/[*xX•]{2,}[\s\d()*xX•-]*\d{2,4}/g,'(phone)').replace(/\s+/g,' ').trim().slice(0,80);
+  function codeChannel() {
+    const said=deepText();
+    if(!CHANNEL_PAGE.test(said) || !/\b(?:code|passcode|one[- ]time|verif\w*)\b/i.test(said))return null;
+    // A radio drawn inside a web component (sdf-radio) is taken as the component itself, once.
+    const radioHost=el=>{const host=el.getRootNode?.()?.host;return host && /radio/i.test(host.tagName + ' ' + (host.getAttribute('role') || ''))?host:null;};
+    const radioEls=[...new Set(deepAll('input[type="radio"],[role="radio"],sdf-radio').map(el=>radioHost(el) || el))];
+    const radios=radioEls.filter(el=>!radioEls.some(other=>other!==el && other.contains(el))).map(el=>{
+      const box=el.labels?.[0] || el.closest('label') || (el.matches('input')?el.parentElement:el);
+      return {el,kind:'radio',name:text(box) || el.getAttribute('label') || el.value || el.getAttribute('aria-label') || '',shown:visible(el) || visible(box)};
+    }).filter(item=>item.shown && !item.el.disabled && item.el.getAttribute('aria-disabled')!=='true');
+    const buttons=deepAll('button,[role="button"],a[href],a[role="link"]').filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true')
+      .map(el=>({el,kind:'button',name:buttonName(el)})).filter(item=>item.name.length<=80 && !/sign (?:in|up)|log ?in|google|linkedin|facebook|apple|indeed/i.test(item.name));
+    for(const set of [radios,buttons]) {
+      const email=set.filter(item=>EMAIL_WAY.test(item.name) && !PHONE_WAY.test(item.name.replace(/\S+@\S+/g,'')));
+      const phone=set.filter(item=>PHONE_WAY.test(item.name) && !EMAIL_WAY.test(item.name));
+      if(email.length===1 && phone.length)return email[0];
+    }
+    return null;
+  }
+  // Takes the email way and asks for the code: the email option's own button, or the radio and
+  // then the Send/Continue button in the choice's own box (dialog or form). Submit is pressed only
+  // inside such a box, never the page's own. {picked, sent, name, button}, contact details masked.
+  const SEND_CODE_BUTTON=/^(?:send|send (?:the |a |my )?(?:verification |security |one[- ]time )?(?:code|passcode)(?: to (?:my )?e-?mail)?|get (?:the |a )?code|continue|next|verify|confirm|ok|submit)$/i;
+  async function chooseCodeEmail() {
+    const email=codeChannel();
+    if(!email)return {picked:false,message:'This page does not ask where to send a code.'};
+    const name=contactFree(email.name);
+    clickChoice(email.el);
+    if(email.kind==='button')return {picked:true,sent:true,name};
+    await new Promise(resolve=>setTimeout(resolve,500));
+    const inner=email.el.shadowRoot?.querySelector('input[type="radio"]');
+    const kept=email.el.matches('input')?email.el.checked:email.el.checked===true || inner?.checked===true || email.el.getAttribute('aria-checked')==='true' || (email.el.checked===undefined && !inner && email.el.getAttribute('aria-checked')!=='false');
+    if(!kept)return {picked:false,message:'The page did not keep the email choice.'};
+    // The choice's dialog (ADP keeps "Continue" of the form behind it on the page), else its form.
+    const dialog=dialogOf(email.el), area=dialog || email.el.closest('form') || document.body;
+    const usable=[...area.querySelectorAll('button,[role="button"],input[type="submit"]'),...(area.shadowRoot?[...area.shadowRoot.querySelectorAll('button,[role="button"]')]:[])]
+      .filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true');
+    const send=usable.find(el=>/^send|^get (?:the |a )?code$/i.test(buttonName(el)) && SEND_CODE_BUTTON.test(buttonName(el)))
+      || (area!==document.body?usable.find(el=>SEND_CODE_BUTTON.test(buttonName(el)) && (dialog || !/^submit$/i.test(buttonName(el)))):null);
+    if(!send)return {picked:true,sent:false,name};
+    const button=buttonName(send);
+    clickChoice(send);
+    return {picked:true,sent:true,name,button};
   }
   // The boxes a page is waiting for an emailed code in - empty only, so a code already typed is
   // never written over. Sites use one box for the whole code, or one box per digit.
   const CODE_PAGE=/security code|verification code|enter the (?:\d-digit |\w+ )?code|one[- ]time (?:pass)?code|\b\d-digit code|code (?:was |has been )?(?:sent|emailed)|code (?:that )?we (?:just )?(?:sent|emailed)|passcode (?:was |has been )?sent/i;
   function codeBoxes() {
-    if(!CODE_PAGE.test(document.body?.innerText || ''))return [];
-    const hint=input=>[input.name,input.id,input.placeholder,input.getAttribute('aria-label'),input.autocomplete,input.labels?.[0]?.innerText].join(' ');
-    const named=[...document.querySelectorAll('input:not([type="hidden"])')].filter(input=>visible(input) && !input.disabled && !input.readOnly && /\bcode\b|otp|verif|one.?time|security[-_ ]?(?:code|input|pin)/i.test(hint(input)));
+    if(!CODE_PAGE.test(deepText()))return [];
+    // A box inside a web component (ADP's sdf-input) is named by the component.
+    const hint=input=>{const host=input.getRootNode?.()?.host;return [input.name,input.id,input.placeholder,input.getAttribute('aria-label'),input.autocomplete,input.labels?.[0]?.innerText,host?.getAttribute('label'),host?.getAttribute('aria-label'),host?.id,host?.getAttribute('placeholder')].join(' ');};
+    const named=deepAll('input:not([type="hidden"])').filter(input=>visible(input) && !input.disabled && !input.readOnly && /\bcode\b|otp|verif|one.?time|security[-_ ]?(?:code|input|pin)/i.test(hint(input)));
     if(named.length)return named;
     // One box per digit, named nothing useful: short, numeric, and several in a row.
-    const digits=[...document.querySelectorAll('input:not([type="hidden"])')].filter(input=>visible(input) && !input.disabled && !input.readOnly
+    const digits=deepAll('input:not([type="hidden"])').filter(input=>visible(input) && !input.disabled && !input.readOnly
       && (input.maxLength===1 || /^[0-9]$/.test(input.getAttribute('maxlength') || '')) && /text|tel|number|^$/i.test(input.type || ''));
-    return digits.length>=4 && digits.length<=8?digits:[];
+    if(digits.length>=4 && digits.length<=8)return digits;
+    // A code dialog with a single box and nothing naming it (ADP): that box.
+    const lone=deepAll('input:not([type="hidden"])').filter(input=>visible(input) && !input.disabled && !input.readOnly && /^(?:text|tel|number|password|)$/i.test(input.type || '') && dialogOf(input));
+    return lone.length===1?lone:[];
   }
   // Puts the emailed code in. One box takes the whole code; a row of boxes takes a digit each.
   // Only ever into empty boxes, and never a submit: the page's own Next is clicked as usual.
@@ -2308,8 +2412,8 @@
     const put=(box,text)=>{
       const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box),'value')?.set;
       if(setter)setter.call(box,text);else box.value=text;
-      box.dispatchEvent(new Event('input',{bubbles:true}));
-      box.dispatchEvent(new Event('change',{bubbles:true}));
+      box.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+      box.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
     };
     if(boxes.length===1) {
       boxes[0].focus();put(boxes[0],value);
@@ -2329,7 +2433,7 @@
   function codeArea() {
     const boxes=codeBoxes();
     if(!boxes.length)return null;
-    let area=boxes[0].closest('form,[role="dialog"],[aria-modal="true"]');
+    let area=dialogOf(boxes[0]) || boxes[0].closest('form,[role="dialog"],[aria-modal="true"]');
     if(!area) {area=boxes[0].parentElement;for(let depth=0;area && area!==document.body && depth<6 && !area.querySelector('button,[role="button"],input[type="submit"]');depth++)area=area.parentElement;}
     return {boxes,area:area || document.body};
   }
@@ -2339,7 +2443,7 @@
     const others=[...found.area.querySelectorAll('input:not([type="hidden"]),select,textarea')].filter(el=>visible(el) && !found.boxes.includes(el));
     // A whole application form around the code box: not a code page's button.
     if(others.length>3)return null;
-    const candidates=[...found.area.querySelectorAll('button,[role="button"],input[type="submit"]')].filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true');
+    const candidates=[...found.area.querySelectorAll('button,[role="button"],input[type="submit"]'),...(found.area.shadowRoot?[...found.area.shadowRoot.querySelectorAll('button,[role="button"]')]:[])].filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true');
     return candidates.find(el=>CODE_BUTTON.test(buttonName(el))) || null;
   }
   // Presses the code's button, if the page has not moved on by itself. {pressed, name}.
@@ -2352,7 +2456,7 @@
   }
   // Whether the page still asks for the code, and what it said about the one typed.
   function codeState() {
-    const asking=CODE_PAGE.test(document.body?.innerText || '') && codeBoxes().length>0;
+    const asking=CODE_PAGE.test(deepText()) && codeBoxes().length>0;
     const said=[...document.querySelectorAll('[role="alert"],[aria-live],[class*="error" i],[id*="error" i],[class*="invalid" i]')].filter(visible).map(el=>text(el)).join(' ');
     const error=(CODE_ERROR.exec(said) || CODE_ERROR.exec(asking?document.body.innerText:'') || [''])[0].replace(/\s+/g,' ').trim().slice(0,160);
     return {asking,error,filled:asking && codeBoxes().every(box=>String(box.value || '').trim())};
@@ -2477,13 +2581,16 @@
         return {clicked:'Application',url:target};
       }
     }
-    const name=el=>(text(el) || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+    // Named without arrows and chevrons ("Apply Now →"), web components' buttons included.
+    const name=el=>buttonName(el);
     const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && el.getAttribute('data-disabled')!=='true' && !el.closest('footer,[id*="cookie" i],[class*="cookie" i]')
       && !(el.closest('form')?.querySelector('input:not([type="hidden"]),textarea,select'));
-    const controls=[...document.querySelectorAll('a[href],button,[role="button"],[role="tab"],input[type="button"]')].filter(usable);
+    const controls=[...new Set(deepAll('a[href],button,[role="button"],[role="tab"],input[type="button"]'))].filter(usable)
+      .filter(el=>!/linked ?in|indeed|google|facebook|seek|glassdoor|ziprecruiter/i.test(name(el)));
     // Workday asks how to start after Apply: Autofill with Resume is chosen, so Workday reads
     // the generated resume (uploaded on the next step) rather than starting from a blank form.
-    const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| online| for this (?:job|position|role)(?: online)?| to (?:this )?(?:job|position|role)(?: online)?)?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i,/^(?:let'?s )?get started$/i];
+    const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| online| for this (?:job|position|role)(?: online)?| to (?:this )?(?:job|position|role)(?: online)?)?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i,/^(?:let'?s )?get started$/i,
+      /^apply (?:for|to) (?:this|the) (?:job|position|role|opening|opportunity)$/i,/^(?:quick|easy|1-click|one-click) apply$/i,/^apply (?:manually|without (?:an account|signing in|registering)|as (?:a )?guest|with (?:my )?resume|today)$/i,/^(?:continue|proceed) as (?:a )?guest$/i,/^apply to job$/i];
     for(const pattern of wanted) {
       const control=controls.find(el=>pattern.test(name(el)));
       if(!control)continue;
@@ -2497,9 +2604,17 @@
     }
     return null;
   }
+  // A step button the page shows greyed out (ADP's Next until the resume is uploaded): the page is
+  // not finished, which is not the same as having no Next at all (the last page).
+  function disabledNext() {
+    const shown=[...document.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]')].filter(button=>visible(button) && !button.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]'));
+    const off=button=>button.disabled || button.getAttribute('aria-disabled')==='true';
+    if(shown.some(button=>!off(button) && (FINAL_NAME.test(buttonName(button)) || /\bsubmit\b/i.test(buttonName(button)))))return null;
+    return shown.find(button=>off(button) && NEXT_NAME.test(buttonName(button)) && !FINAL_NAME.test(buttonName(button)) && !/\bsubmit\b/i.test(buttonName(button))) || null;
+  }
   function clickNext() {
     const button=nextButton();
-    if(!button)return null;
+    if(!button){const off=disabledNext();return off?{disabled:true,name:buttonName(off) || 'Next'}:null;}
     const name=buttonName(button) || 'Next';
     // After returning, because the click can replace this page.
     setTimeout(()=>button.click(),50);
@@ -2625,6 +2740,116 @@
     const shown=String(document.body?.innerText || '').replace(/\s+/g,' ').slice(0,50000);
     return [...new Set([...shown.matchAll(confirmationPattern)].map(match=>match[0].toLowerCase().replace(/\s+/g,' ').trim()))];
   }
+  // The largest box around a scanned question that holds no other question.
+  function questionBoxOf(entry) {
+    const controls=item=>[item.el,...(item.members || [])].filter(Boolean);
+    const mine=new Set(controls(entry)),others=[...scanned.values()].filter(item=>item!==entry && item.el?.isConnected).flatMap(controls);
+    let box=entry.el.parentElement;
+    for(let depth=0;box && box.parentElement && box.parentElement!==document.body && depth<5;depth++) {
+      const up=box.parentElement;
+      if(others.some(other=>!mine.has(other) && up.contains(other)))break;
+      box=up;
+    }
+    return box || entry.el;
+  }
+  // A question's markup for ChatGPT to say how to fill it: tags, roles, ids, names, labels and
+  // options, with every typed value, script, style and picture taken out.
+  const MARKUP_KEEP=/^(?:id|name|type|role|for|placeholder|title|tabindex|contenteditable|readonly|disabled|hidden|data-(?:automation-id|testid|qa|test|id|value)|aria-[\w-]+)$/i;
+  function fieldMarkup(id) {
+    const entry=scanned.get(id);
+    if(!entry?.el?.isConnected)return {error:'Field changed. Rescan.'};
+    const copy=questionBoxOf(entry).cloneNode(true);
+    copy.querySelectorAll('script,style,svg,img,picture,video,canvas,iframe,link,meta,noscript').forEach(node=>node.remove());
+    for(const el of [copy,...copy.querySelectorAll('*')]) {
+      for(const attr of [...el.attributes]) {
+        const keepValue=attr.name==='value' && el.matches('option,input[type="radio"],input[type="checkbox"]');
+        if(attr.name==='class')el.setAttribute('class',attr.value.split(/\s+/).filter(name=>name && name.length<40 && !/\d{3,}|^css-|^sc-|^jsx-/.test(name)).slice(0,4).join(' '));
+        else if(!MARKUP_KEEP.test(attr.name) && !keepValue)el.removeAttribute(attr.name);
+      }
+      if(el.matches('input:not([type="radio"]):not([type="checkbox"]),textarea'))el.removeAttribute('value');
+      if(el.matches('textarea'))el.textContent='';
+    }
+    return {markup:copy.outerHTML.replace(/\s+/g,' ').replace(/> </g,'><').slice(0,6000)};
+  }
+  // Carries out ChatGPT's plan for one question (see methodPrompt in core.mjs): only the fixed
+  // steps, only on the question's own box or a list or popup it opened, and never on a button
+  // that moves the form on, submits, signs in, or a link away from the page.
+  const PLAN_FORBIDDEN=/\b(?:submit|apply|next|continue|save|cancel|delete|remove|sign (?:in|up|out)|log ?(?:in|out)|register|back|previous|finish|send)\b/i;
+  const POPUP='[role="listbox"],[role="menu"],[role="dialog"],[role="grid"],[role="tree"],[role="tooltip"],[class*="dropdown" i],[class*="popover" i],[class*="popup" i],[class*="menu" i],[class*="option" i],[class*="calendar" i],[class*="picker" i],.pac-container';
+  async function runFillPlan(id,steps=[],expect=[]) {
+    const entry=scanned.get(id);
+    if(!entry?.el?.isConnected)return {error:'Field changed. Rescan.'};
+    const box=questionBoxOf(entry),log=[];
+    // What the question shows before and after, for widgets the scan cannot read a value from.
+    const shown=()=>{const control=[...box.querySelectorAll('input:not([type="hidden"]),textarea')].map(el=>el.value).join(' ');return normalized(`${text(box)} ${control}`);};
+    const wanted=[...new Set(expect.map(normalized).filter(value=>value.length>=1))];
+    const before=shown();
+    const allowed=el=>{
+      if(!el || !visible(el))return false;
+      const inBox=box.contains(el) || !!el.getRootNode?.()?.host && box.contains(el.getRootNode().host);
+      if(!inBox && !el.closest(POPUP))return false;
+      const clickable=el.closest('button,[role="button"],a[href],input[type="submit"],input[type="button"]');
+      if(clickable && !box.contains(clickable) && PLAN_FORBIDDEN.test(buttonName(clickable)))return false;
+      if(clickable && box.contains(clickable) && (clickable.type==='submit' || FINAL_NAME.test(buttonName(clickable)) || NEXT_NAME.test(buttonName(clickable))))return false;
+      const link=el.closest('a[href]');
+      if(link && !/^(?:#|javascript:)/i.test(link.getAttribute('href') || ''))return false;
+      return true;
+    };
+    const find=selector=>{
+      let found=[];
+      try {found=[...(box.matches(selector)?[box]:[]),...box.querySelectorAll(selector),...document.querySelectorAll(selector)];}catch(_){return null;}
+      return found.find(allowed) || null;
+    };
+    const KEYS={Enter:13,Tab:9,Escape:27,ArrowDown:40,ArrowUp:38,Space:32,Backspace:8};
+    for(const step of steps.slice(0,8)) {
+      if(step.do==='wait'){await pause(Math.min(2000,Number(step.ms) || 0));continue;}
+      if(step.do==='press') {
+        const target=document.activeElement && document.activeElement!==document.body?document.activeElement:entry.el;
+        if(!allowed(target) && target!==entry.el)return {error:`The plan pressed ${step.key} outside the question.`,log};
+        for(const type of ['keydown','keypress','keyup'])target.dispatchEvent(new KeyboardEvent(type,{key:step.key==='Space'?' ':step.key,code:step.key,keyCode:KEYS[step.key],which:KEYS[step.key],bubbles:true,cancelable:true}));
+        log.push(`pressed ${step.key}`);await pause(150);continue;
+      }
+      if(step.do==='choose') {
+        const want=normalized(step.option);
+        // Any element of the question or of a list it opened whose own words are the option; the
+        // innermost one (the option, not the list around it). <option>s of a select too.
+        const options=[...new Set([...box.querySelectorAll('*'),...document.querySelectorAll(`:is(${POPUP}) *`)])].filter(node=>node.tagName==='OPTION'?allowed(node.closest('select')):allowed(node));
+        const innermost=list=>list.filter(node=>!list.some(other=>other!==node && node.contains(other)));
+        const option=innermost(options.filter(node=>normalized(text(node))===want))[0] || innermost(options.filter(node=>normalized(text(node)).includes(want))).sort((a,b)=>text(a).length-text(b).length)[0];
+        if(!option)return {error:`The plan's option "${step.option.slice(0,60)}" is not on the page.`,log};
+        if(option.tagName==='OPTION'){const select=option.closest('select');select.value=option.value;select.dispatchEvent(new Event('change',{bubbles:true}));}
+        else clickChoice(option);
+        log.push(`chose "${text(option).slice(0,40)}"`);await pause(200);continue;
+      }
+      const el=find(step.target);
+      if(!el)return {error:`The plan's target ${step.target.slice(0,80)} is not in this question.`,log};
+      if(step.do==='click'){clickChoice(el);log.push('clicked '+step.target.slice(0,60));await pause(200);continue;}
+      if(step.do==='type') {
+        const box_=el.matches('input,textarea,[contenteditable="true"],[contenteditable=""]')?el:el.querySelector('input,textarea,[contenteditable="true"]');
+        if(!box_ || !allowed(box_))return {error:'The plan typed into something that is not a text box.',log};
+        focusControl(box_);
+        if(editableBox(box_)){box_.focus();document.execCommand('selectAll');document.execCommand('insertText',false,step.text);}
+        else setValue(box_,step.text);
+        log.push('typed into '+step.target.slice(0,60));await pause(200);continue;
+      }
+    }
+    await pause(300);
+    const after=shown();
+    // Shown now and not before: the plan put it there.
+    const appeared=wanted.some(value=>` ${after} `.includes(` ${value} `) && !` ${before} `.includes(` ${value} `));
+    return {done:true,log,appeared};
+  }
+  // A page shown after the application went in: Workday's completed task, JazzHR's confirm page,
+  // Lever's thanks page, Greenhouse's confirmation, or a confirmation message with no form on
+  // screen. {submitted, said, byUrl}.
+  function submittedPage() {
+    const url=location.href;
+    const byUrl=/\.myworkday(?:jobs|site)\.com\/.*\/jobTasks\/completed\//i.test(url) || /applytojob\.com\/apply\/confirm\//i.test(url)
+      || /jobs\.(?:eu\.)?lever\.co\/[^/]+\/[^/]+\/thanks/i.test(url) || /greenhouse\.io\/.*\/confirmation/i.test(url);
+    const said=confirmations()[0] || '';
+    const formUp=[...document.querySelectorAll('input:not([type="hidden"]):not([type="search"]),textarea,select')].filter(el=>visible(el) && !el.closest('header,nav,footer')).length>=3;
+    return {submitted:(byUrl || !!said) && !formUp,said,byUrl};
+  }
   // You clicked a final Submit yourself: the background then watches this tab for a
   // confirmation that was not on the page before the click. "Apply" buttons that open a
   // form do not count, and the extension's own clicks (isTrusted false) never do.
@@ -2664,6 +2889,55 @@
       // button (the same one Auto-fill would click), never a look-alike elsewhere on the page.
       if(isFinalSubmit(button))globalThis.ResumeApplyReportSubmit?.(name);
     },true);
+  }
+  // After Next or Submit did not go through: each question of the last scan that the page marks
+  // as wrong. Marked by the page (aria-invalid), by the message tied to the box or written inside
+  // the question's own box, by the browser's own check of the box (a pattern, a type, a length),
+  // or simply required and still empty. {id, label, error, empty, hints}: never the value typed.
+  function fieldProblems() {
+    const all=[...scanned.values()].filter(entry=>entry.el?.isConnected);
+    const controls=entry=>[entry.el,...(entry.members || [])].filter(Boolean);
+    const everyControl=all.flatMap(controls);
+    // The largest box around the question that holds no other question.
+    const questionBox=entry=>{
+      const mine=new Set(controls(entry));let box=entry.el.parentElement;
+      for(let depth=0;box && box.parentElement && box.parentElement!==document.body && depth<5;depth++) {
+        const up=box.parentElement;
+        if(everyControl.some(other=>!mine.has(other) && up.contains(other)))break;
+        box=up;
+      }
+      return box;
+    };
+    const clip=value=>String(value || '').replace(/\s+/g,' ').trim().slice(0,200);
+    const problems=[];
+    for(const entry of all) {
+      const {el,field}=entry;
+      if(field.manualOnly || field.type==='file')continue;
+      const own=controls(entry);
+      if(!own.some(control=>visible(control)) && !['radio','checkbox'].includes(field.type))continue;
+      let error='';
+      for(const control of own)for(const attr of ['aria-errormessage','aria-describedby'])for(const ref of (control.getAttribute?.(attr) || '').split(/\s+/).filter(Boolean)) {
+        const node=document.getElementById(ref);
+        const said=node && visible(node)?clip(text(node)):'';
+        if(said && !error && (attr==='aria-errormessage' || /error|invalid|alert/i.test(`${node.className} ${node.id} ${node.getAttribute('role') || ''}`)))error=said;
+      }
+      if(!error) {
+        const box=questionBox(entry);
+        const node=box && [...box.querySelectorAll('[role="alert"],[aria-live="assertive"],[class*="error" i],[id*="error" i],[class*="invalid" i],[data-automation-id*="error" i]')]
+          .find(candidate=>visible(candidate) && !candidate.matches('input,select,textarea') && !candidate.querySelector('input,select,textarea') && clip(text(candidate)));
+        if(node)error=clip(text(node));
+      }
+      const flagged=own.some(control=>control.getAttribute?.('aria-invalid')==='true');
+      const validity=el.willValidate && el.validity && !el.validity.valid?el.validity:null;
+      // The browser's own check: a value in the wrong form (valueMissing is the empty case below).
+      const badForm=validity && (validity.patternMismatch || validity.typeMismatch || validity.tooShort || validity.tooLong || validity.rangeUnderflow || validity.rangeOverflow || validity.stepMismatch || validity.badInput);
+      if(!error && badForm)error=clip(el.validationMessage) || 'The value is not in the form the box wants.';
+      const empty=!field.answered;
+      if(!error && !flagged && !(field.required && empty))continue;
+      const hints=Object.fromEntries(Object.entries({pattern:el.getAttribute?.('pattern'),placeholder:el.getAttribute?.('placeholder'),title:el.getAttribute?.('title'),maxLength:el.maxLength>0?el.maxLength:null,minLength:el.minLength>0?el.minLength:null,type:el.type || null}).filter(([,value])=>value!=null && value!==''));
+      problems.push({id:field.id,label:clip(field.label),error:error || (empty?'Required and still empty.':'The page marks this answer as invalid.'),empty,hints});
+    }
+    return problems;
   }
   // For the issue log: what this page shows when a job stops on it, so the cause can be found
   // later. The site this script took the page for, its headings, the error messages it shows
@@ -2850,5 +3124,5 @@
     if (page.length < 2000 && area !== document.body) page = safeMarkup(document.body, SNAPSHOT_PAGE);
     return {url:location.origin + location.pathname, title:document.title.slice(0, 200), at:new Date().toISOString(), fields, lists, page, version};
   }
-  globalThis.ResumeApplyPage = {version,alive,pageReport,postingGone,postingClosed,submitCode,codeState,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,alive,pageReport,postingGone,postingClosed,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,fieldProblems,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
 })();

@@ -55,6 +55,10 @@ test('a sign-in, a code or a CAPTCHA in the middle of a form is handled where it
   const code = {kind:'verification-code', message:'Enter the code'}, login = {kind:'login', message:'Sign in'}, captcha = {kind:'captcha', message:'Solve the CAPTCHA'};
   assert.equal(decideNext(fill({blocker:code, codeRoundsLeft:true})).step, 'enterCode');
   assert.equal(decideNext(fill({blocker:code, codeRoundsLeft:false})).step, 'waitForYou');
+  // ADP asks where to send the code: email, once; a page that keeps asking is handed to you.
+  const channel = {kind:'code-channel', message:'Choose Email'};
+  assert.equal(decideNext(fill({blocker:channel, codeRoundsLeft:true})).step, 'chooseEmail');
+  assert.equal(decideNext(fill({blocker:channel, channelTried:true})).step, 'waitForYou');
   assert.equal(decideNext(fill({blocker:login})).step, 'signIn');
   assert.equal(decideNext(fill({blocker:login, signInTried:true})).step, 'waitForYou');
   // A CAPTCHA beside the questions does not stop them being answered: only Next waits for you.
@@ -72,13 +76,26 @@ test('a page still drawing, or one that did not move after Next, is read again a
   const drawing = decideNext(fill({fieldsCount:0, drawTries:1}));
   assert.equal(drawing.step, 'scan');
   assert.equal(drawing.after, FLOW_RESCAN_MS);
-  // Given up on drawing: the empty page goes on to Next / finish as before.
-  assert.equal(decideNext(fill({fieldsCount:0, drawTries:FLOW_DRAW_TRIES})).step, 'advance');
+  // Given up on drawing: an empty page stops for you (only Workday's Review step goes on).
+  assert.equal(decideNext(fill({fieldsCount:0, drawTries:FLOW_DRAW_TRIES})).step, 'noQuestions');
   assert.equal(decideNext(fill({samePage:true, moveTries:1})).step, 'scan');
   // Still not moved: what the page says is wrong is read once, then it is read again as before.
   assert.equal(decideNext(fill({samePage:true, moveTries:2})).step, 'checkErrors');
   assert.equal(decideNext(fill({samePage:true, moveTries:2, errorsChecked:true})).step, 'scan');
   assert.equal(decideNext(fill({samePage:true, moveTries:FLOW_MOVE_TRIES, errorsChecked:true})).step, 'stepDidNotMove');
+});
+
+test('a page that did not take the answers is fixed before Next is clicked again, a set number of times', async () => {
+  const {decideNext} = await core;
+  // Next greyed out, or Submit refused: what the page still wants is found first.
+  assert.equal(decideNext(fill({fixFirst:true})).step, 'checkErrors');
+  // ...but a resume box to fill comes before it, since that is often what the page waits for.
+  assert.equal(decideNext(fill({fixFirst:true, uploadDue:true})).step, 'upload');
+  // Rounds used up: on as usual, and a page that still does not move is handed to you.
+  assert.equal(decideNext(fill({fixFirst:true, errorsChecked:true})).step, 'advance');
+  // Fixed answers waiting for ChatGPT are waited for, then filled.
+  assert.equal(decideNext(fill({answersWaiting:true, fixFirst:true})).wait, 'chatgpt-answers');
+  assert.equal(decideNext(fill({requested:2})).step, 'fillKnown');
 });
 
 test('every step the runner can choose has a slot kind or runs freely, and the limits are sane', async () => {
@@ -114,4 +131,68 @@ test('failures from questions gone from the page, or filled since, no longer hol
   assert.deepEqual(liveFailures(autopilot, [{label:'County',filled:true}], [], fields).map(x => x.label), ['Earlier page']);
   assert.deepEqual(liveFailures(autopilot, [{label:'County',filled:true},bad('County')], [bad('County')], fields).map(x => x.label), ['Earlier page','County','County']);
   assert.equal(liveFailures(autopilot, [], [], []).length, 3);
+});
+
+test('a page with no questions is never clicked through, except Workday review', async () => {
+  const {decideNext} = await core;
+  assert.equal(decideNext(fill({fieldsCount:0, drawTries:8})).step, 'noQuestions');
+  assert.equal(decideNext(fill({fieldsCount:0, drawTries:8, reviewStep:true})).step, 'advance');
+  assert.equal(decideNext(fill({fieldsCount:0, drawTries:3})).step, 'scan');
+});
+
+test('a job checking its Submit reports itself busy', async () => {
+  const {runProgress} = await core;
+  assert.deepEqual(runProgress({submitWatch:{at:1}}), {text:'Confirming the application went through', level:'busy', key:'submit-check'});
+});
+
+test('a saved answer is used only for its own question, not one that shares a word with it', async () => {
+  const {ownAnswerFor, ownAnswers} = await core;
+  const own = ownAnswers({customAnswers:[{question:'Do you identify by your legal gender?', answer:'Yes'}, {question:'What is your Sexual Orientation?(optional) --', answer:'Heterosexual'}, {question:'Are you willing to relocate', answer:'No'}]});
+  assert.equal(ownAnswerFor({label:'Gender'}, own), null);
+  assert.equal(ownAnswerFor({label:'What is your Sex?'}, own), null);
+  assert.equal(ownAnswerFor({label:'Do you identify by your legal gender?*'}, own), 'Yes');
+  assert.equal(ownAnswerFor({label:'What is your sexual orientation?'}, own), 'Heterosexual');
+  assert.equal(ownAnswerFor({label:'Are you willing to relocate for this role?'}, own), 'No');
+});
+
+test('a failure on an optional question never stops the job; one on a required or unknown question does', async () => {
+  const {liveFailures, blockingFailures} = await core;
+  const fields = [{label:'GPA', required:false}, {label:'Gender', required:true}];
+  const failed = liveFailures({failed:[], pageFailures:0}, [], [{label:'GPA', error:'No answer'}, {label:'Gender', error:'No match'}, {label:'Degree (school 1)', error:'No match'}], fields);
+  assert.deepEqual(blockingFailures(failed).map(item => item.label), ['Gender']);
+  // A failure that cannot be tied to a question (no required mark) still stops the job.
+  assert.deepEqual(blockingFailures([{label:'Degree (school 1)', error:'No match'}]).map(item => item.label), ['Degree (school 1)']);
+});
+
+test('a choice the site would not take is settled from its real options, or left for ChatGPT', async () => {
+  const {fallbackChoice, CHOICE_FAILURE} = await core;
+  const pick = (label, options, answer) => fallbackChoice({label}, options, answer);
+  assert.equal(pick('Gender', ['Man', 'Woman', 'I prefer not to answer'], 'Male'), 'Man');
+  assert.equal(pick('Gender', ['Female', 'Male', 'Decline'], 'Male'), 'Male', 'never Female for Male');
+  assert.equal(pick('Please select your race:', ['Asian (Not Hispanic or Latino)', 'I do not wish to answer'], 'Asian'), 'Asian (Not Hispanic or Latino)');
+  assert.equal(pick('Please select your race:', ['Asian (Not Hispanic or Latino)', 'I do not wish to answer'], 'Two or more races'), 'I do not wish to answer');
+  assert.equal(pick('How Did You Hear About Us?', ['Employee Referral', 'Indeed', 'LinkedIn', 'Other'], 'Company website'), 'LinkedIn');
+  assert.equal(pick('How Did You Hear About Us?', ['Career Fair', 'Job Board', 'Other'], 'LinkedIn'), 'Job Board');
+  assert.equal(pick('Time Zone', ['Pacific Time (US & Canada)', 'Pacific Time - Tijuana', 'Eastern Time (US & Canada)'], 'Pacific Time'), 'Pacific Time (US & Canada)');
+  // No safe pick: ChatGPT chooses from the options instead.
+  assert.equal(pick('Skill level', ['Beginner', 'Intermediate', 'Expert'], 'Advanced'), null);
+  assert.equal(pick('Gender', [], 'Male'), null);
+  assert.ok(CHOICE_FAILURE.test('No matching dropdown option appeared. Check this field manually.'));
+  assert.ok(CHOICE_FAILURE.test('Several results could match. Choose it manually.'));
+  assert.ok(!CHOICE_FAILURE.test('Field changed or requires manual input. Rescan.'));
+});
+
+test('a box the usual fill could not do is handed to ChatGPT for a plan, from a fixed set of steps only', async () => {
+  const {decideNext, parseMethodPlans, planFor, METHOD_MAX_STEPS} = await core;
+  assert.equal(decideNext(fill({methodDue:2})).step, 'askMethod');
+  // Answers still to fill or to ask come first; the plan is only for what is left.
+  assert.equal(decideNext(fill({methodDue:2, requested:1})).step, 'fillKnown');
+  const reply = '```json\n{"plans":[{"id":"m1","steps":[{"do":"click","target":"#dob"},{"do":"type","target":"#dob input","text":"{{answer}}"},{"do":"press","key":"Enter"}]},'
+    + '{"id":"m2","steps":[{"do":"eval","code":"document.forms[0].submit()"}]},{"id":"m3","steps":[{"do":"press","key":"F5"}]},{"id":"m9","steps":[{"do":"wait","ms":100}]}]}\n```';
+  const plans = parseMethodPlans(reply, ['m1', 'm2', 'm3']);
+  assert.deepEqual(Object.keys(plans), ['m1'], 'a step outside the set drops the plan; an id not asked about is ignored');
+  assert.equal(planFor(plans.m1, '01/02/1990')[1].text, '01/02/1990');
+  const long = {plans:[{id:'m1', steps:Array.from({length:METHOD_MAX_STEPS + 1}, () => ({do:'wait', ms:10}))}]};
+  assert.deepEqual(parseMethodPlans(JSON.stringify(long), ['m1']), {});
+  assert.equal(parseMethodPlans('{"plans":[{"id":"m1","steps":[{"do":"wait","ms":99999}]}]}', ['m1']).m1[0].ms, 2000);
 });

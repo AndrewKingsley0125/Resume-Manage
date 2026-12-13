@@ -1665,7 +1665,10 @@
     if (pendingWork(job)) return false;
     if (job.progress && job.progress.level === 'busy') return false;
     // A step of its own is in hand, even if it reported itself idle for a moment.
-    if (['full-auto','chatgpt-working','auto-filling'].includes((job.progress && job.progress.key) || '')) return false;
+    if (['full-auto','chatgpt-working','auto-filling','submit-check'].includes((job.progress && job.progress.key) || '')) return false;
+    // The browser's step runner has it: running, queued, paused, or resting until ChatGPT or Submit
+    // answers. Starting Full auto again would go back over what it has done.
+    if (runnerHas(job)) return false;
     // Its Chrome windows are still being opened.
     if (job.status === 'assigned') return false;
     if (!browserOnline(job)) return false;
@@ -1692,6 +1695,8 @@
     if (sortMode() === 'site') unsent = unsent.sort((a, b) => siteOf(a).rank - siteOf(b).rank);
     return {running, stalled, unsent, waiting, skipped, full:waitLimit() > 0 && waiting >= waitLimit()};
   }
+  const runnerHas = job => !!(liveState && liveState.connections.some(client => client.id === job.connectionId && client.runner
+    && ['running','queued','later','slot','resting'].some(key => (client.runner[key] || []).some(item => (item.id || item) === job.id))));
   async function driveAutomatic() {
     if (!driving) return;
     if (!autoLimit() || autoBusy || !liveState || !currentProfile || (drag && drag.started)) return;
