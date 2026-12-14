@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('api', {
   extensionCommand: args => ipcRenderer.invoke('extension:command', args),
   extensionReset: args => ipcRenderer.invoke('extension:reset', args),
   extensionSetCompany: args => ipcRenderer.invoke('extension:setCompany', args),
+  extensionJobRecord: jobId => ipcRenderer.invoke('extension:jobRecord', jobId),
+  extensionOpenJobFile: args => ipcRenderer.invoke('extension:openJobFile', args),
   extensionSiteAnswers: profileId => ipcRenderer.invoke('extension:siteAnswers', profileId),
   extensionSaveSiteAnswer: args => ipcRenderer.invoke('extension:saveSiteAnswer', args),
   extensionDeleteSiteAnswer: args => ipcRenderer.invoke('extension:deleteSiteAnswer', args),

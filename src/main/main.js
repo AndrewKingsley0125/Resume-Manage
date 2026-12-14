@@ -1642,6 +1642,14 @@ app.whenReady().then(async () => {
       return {...rest, folderError: `Could not delete its resume folder: ${err && err.message ? err.message : err}`};
     }
   });
+  // A Done card's record: what was filled, the confirmation picture, and the job's resume files.
+  ipcMain.handle('extension:jobRecord', (_event, jobId) => extensionBridge.jobRecord(String(jobId || '')));
+  ipcMain.handle('extension:openJobFile', async (_event, args) => {
+    const file = extensionBridge.jobFile(String(args && args.jobId || ''), String(args && args.which || ''));
+    const problem = await shell.openPath(file);
+    if (problem) throw new Error(problem);
+    return true;
+  });
   ipcMain.handle('extension:setCompany', (_event, args) => extensionBridge.setCompany(args.profileId, args.jobId, args.company));
   // Saved answers for each job site (the Saved answers window on the board).
   ipcMain.handle('extension:siteAnswers', (_event, profileId) => extensionBridge.siteAnswers(String(profileId || '')));

@@ -711,3 +711,24 @@ test('learned site wording is kept with the site\'s answers, listed, and can be 
   list = s.bridge.deleteSiteAnswer('p1',{site:'workday', key:item.key});
   assert.equal(list.find(entry => entry.site === 'workday').answers.filter(entry => entry.wording).length,0);
 });
+
+test('a job keeps what each page was filled with and its confirmation picture, for its Done card', async t => {
+  const s = await service(t), one = await s.pair('Work Chrome');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  const page = (n, fields, url = 'https://example.com/apply') => s.send('/v1/jobs/'+job.id+'/record',{page:{n, url, title:'Apply', fields}},one.token);
+  assert.equal((await page(1,[{label:'First Name',value:'Test'},{label:'Skills',value:['Go','SQL']},{label:'',value:'dropped'}])).status,200);
+  await page(2,[{label:'Authorized to work?',value:'Yes'}]);
+  // The same page again (filled again after Next did not move): the newest stands.
+  await page(2,[{label:'Authorized to work?',value:'Yes'},{label:'Sponsorship?',value:'No'}]);
+  const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  assert.equal((await s.send('/v1/jobs/'+job.id+'/record',{screenshot:pixel},one.token)).status,200);
+  assert.equal((await s.send('/v1/jobs/'+job.id+'/record',{screenshot:'data:text/html;base64,PHNjcmlwdD4='},one.token)).status,400);
+  const record = s.bridge.jobRecord(job.id);
+  assert.deepEqual(record.pages.map(item => item.fields.map(field => `${field.label}=${field.value}`)), [['First Name=Test','Skills=Go, SQL'],['Authorized to work?=Yes','Sponsorship?=No']]);
+  assert.equal(record.screenshot, pixel);
+  assert.equal(s.bridge.dashboard('p1').jobs.find(j => j.id === job.id).record.pages, 2);
+  // Only the job's own files open; anything else is refused.
+  assert.ok(fs.existsSync(s.bridge.jobFile(job.id,'screenshot')));
+  assert.throws(() => s.bridge.jobFile(job.id,'../../state'), /not there/);
+  assert.throws(() => s.bridge.jobFile('nope','screenshot'), /not found/);
+});

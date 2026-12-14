@@ -95,7 +95,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       later:list(body.later).map(item).filter(entry => entry.id), slot:list(body.slot).map(id).filter(Boolean),
       resting:list(body.resting, 200).map(item).filter(entry => entry.id), slots, limits};
   }
-  const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, needsCompany:!!job.needsCompany, needsPassword:!!job.needsPassword, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], steps:job.steps || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null});
+  const summary = job => ({id:job.id, profileId:job.profileId, connectionId:job.connectionId, url:job.url, company:job.company || '', title:job.title || '', status:job.status, needsCompany:!!job.needsCompany, needsPassword:!!job.needsPassword, completedAt:job.completedAt || null, outcome:job.outcome || null, failure:job.failure || null, exported:!!job.files, error:job.error || '', progress:job.progress || null, events:job.events || [], steps:job.steps || [], page:job.page || null, pendingResume:job.pendingResume || '', commands:pendingCommands(job).map(c => ({id:c.id, action:c.action, at:c.at, ...(c.response ? {response:c.response} : {})})), lastCommand:job.lastCommand || null,
+    record:job.record ? {pages:(job.record.pages || []).length, screenshot:!!job.record.screenshot, at:job.record.at || 0} : null});
   // Steps the app can start for a job; its extension runs them and reports back.
   const COMMANDS = ['open','fullAuto','prepare','confirmResume','replaceResume','auto','scan','ask','fill','complete','fail','focus','details','stop'];
   const pendingCommands = job => (job.commands || []).filter(c => !c.done);
@@ -146,7 +147,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     return crypto.createHash('sha1').update(JSON.stringify([job.profileId, job.connectionId, job.url, job.company, job.title, job.status,
       job.needsCompany, job.needsPassword, job.completedAt, job.outcome, job.failure, !!job.files, job.error, job.progress,
       events.length, events.at(-1), (job.steps || []).length, (job.steps || []).at(-1), job.page && job.page.title, icon.length, icon.slice(-32), pending.length, pending.slice(-64),
-      pendingCommands(job).map(c => [c.id, c.action, c.at, c.response ? c.response.length : 0]), job.lastCommand])).digest('base64').slice(0, 16);
+      pendingCommands(job).map(c => [c.id, c.action, c.at, c.response ? c.response.length : 0]), job.lastCommand, job.record && job.record.at])).digest('base64').slice(0, 16);
   }
   // The board asks every second or so. It says which jobs it already has (id: fingerprint), and
   // those come back as {id, fp, same:true} instead of in full: a profile with a thousand finished
@@ -486,6 +487,36 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       if (job.status !== body.status) logEvent(job, STATUS_EVENTS[body.status]);
       job.status = body.status;persist();return summary(job);
     }
+    // What the application was filled with, page by page, and the site's confirmation as a
+    // picture: kept with the job so a Done card shows what went out. The picture is a file next
+    // to the app's data, never sent anywhere.
+    if (kind === 'record') {
+      const record = job.record || (job.record = {pages:[], screenshot:'', at:0});
+      if (body.page && typeof body.page === 'object') {
+        const value = item => typeof item === 'string' ? text(item, 2000) : typeof item === 'boolean' || typeof item === 'number' ? String(item)
+          : Array.isArray(item) ? item.filter(entry => typeof entry === 'string').slice(0, 30).map(entry => text(entry, 300)).join(', ') : '';
+        const fields = (Array.isArray(body.page.fields) ? body.page.fields : []).slice(0, 200)
+          .map(field => ({label:text(field && field.label, 300).trim(), value:value(field && field.value)})).filter(field => field.label);
+        const page = {n:Math.max(1, Math.min(99, Math.floor(Number(body.page.n)) || record.pages.length + 1)), url:text(body.page.url, 500), title:text(body.page.title, 200), at:now(), fields};
+        // The same page recorded again (filled again after Next did not move): the newest stands.
+        const at = record.pages.findIndex(item => item.n === page.n && item.url === page.url);
+        if (at >= 0) record.pages[at] = page;else record.pages.push(page);
+        if (record.pages.length > 40) record.pages.splice(0, record.pages.length - 40);
+      }
+      if (typeof body.screenshot === 'string') {
+        const picture = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/.exec(body.screenshot);
+        if (!picture) throw fail('Invalid screenshot.');
+        if (statePath) {
+          const folder = path.join(path.dirname(statePath), 'application-records', job.id);
+          fs.mkdirSync(folder, {recursive:true});
+          const file = path.join(folder, `confirmation.${picture[1] === 'png' ? 'png' : 'jpg'}`);
+          fs.writeFileSync(file, Buffer.from(picture[2], 'base64'));
+          record.screenshot = file;record.screenshotAt = now();
+        }
+      }
+      record.at = now();
+      persist();return {ok:true};
+    }
     if (kind === 'complete') {
       if (body.confirmed !== true) throw fail('Confirm manually that the application ended.');
       // Ended means it went through; a job ended without a resume, or marked failed, is Failed.
@@ -713,7 +744,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         client.lastSeen = now();
         return reply(200,clientState(client));
       }
-      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result|issue|step))?$/.exec(req.url);
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result|issue|step|record))?$/.exec(req.url);
       if (!match || req.method !== (!match[2] || ['docx','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
     } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
@@ -755,6 +786,30 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
   // How well each site runs (issue-log.js siteStats), for the app's Site results window.
   function siteResults(options = {}) {return siteStats(state.jobs, {now:now(), ...options});}
   const profileOfJob = id => (state.jobs.find(job => job.id === id) || {}).profileId || '';
-  return {profileOfJob, start, stop, closeBrowserWindows, passwordSaved, issueReport, siteResults, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
+  // A job's record for the app window: its pages of answers, its confirmation picture (as a data
+  // URL, read from its own file) and which resume files it has.
+  function jobRecord(jobId) {
+    const job = state.jobs.find(item => item.id === jobId);
+    if (!job) throw fail('Job not found.', 404);
+    const record = job.record || {pages:[]};
+    let screenshot = null;
+    try {
+      if (record.screenshot && fs.existsSync(record.screenshot)) screenshot = `data:image/${/\.png$/i.test(record.screenshot) ? 'png' : 'jpeg'};base64,${fs.readFileSync(record.screenshot).toString('base64')}`;
+    } catch (_) {screenshot = null;}
+    const exists = file => !!file && fs.existsSync(file);
+    return {pages:record.pages || [], screenshot, screenshotAt:record.screenshotAt || 0,
+      resume:job.files ? {pdf:exists(job.files.path), docx:exists(job.files.docxPath), folder:exists(job.files.folder)} : null};
+  }
+  // Opens one of the job's own files (its resume, its folder, its confirmation picture): only
+  // those paths, never one the window names.
+  function jobFile(jobId, which) {
+    const job = state.jobs.find(item => item.id === jobId);
+    if (!job) throw fail('Job not found.', 404);
+    const files = job.files || {}, record = job.record || {};
+    const file = {pdf:files.path, docx:files.docxPath, folder:files.folder, screenshot:record.screenshot}[which];
+    if (!file || !fs.existsSync(file)) throw fail('That file is not there any more.', 404);
+    return file;
+  }
+  return {profileOfJob, jobRecord, jobFile, start, stop, closeBrowserWindows, passwordSaved, issueReport, siteResults, dashboard, assign, unlink, rotateCode, command, reset, setCompany, exportedLinks, siteAnswers, saveSiteAnswer, deleteSiteAnswer};
 }
 module.exports = { createExtensionBridge, PORT };

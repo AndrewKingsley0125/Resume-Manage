@@ -1160,6 +1160,81 @@
     document.querySelectorAll('#extension-job-list .is-active[data-job]').forEach(card => card.classList.remove('is-active'));
     if (id) document.querySelector(`#extension-job-list [data-job="${CSS.escape(id)}"]`)?.focus?.();
   }
+  // ---------- What went out: a job's resume, answers and confirmation ----------
+  // Read from the app when the panel opens and again when the job's record changes. The picture
+  // is shown through a blob: link, so the panel's print (its HTML) stays small.
+  const records = new Map(), loadingRecords = new Set();
+  function recordOf(job) {
+    const key = `${job.record ? job.record.at : 0}|${job.exported ? 1 : 0}`, held = records.get(job.id);
+    if ((!held || held.key !== key) && !loadingRecords.has(job.id) && window.api && window.api.extensionJobRecord) {
+      loadingRecords.add(job.id);
+      window.api.extensionJobRecord(job.id).then(async data => {
+        let picture = '';
+        // Decoded here: the page's policy lets fetch() reach only the app's own files, not data: links.
+        if (data && data.screenshot) {
+          try {
+            const [, type, base64] = /^data:([^;,]+);base64,(.*)$/s.exec(data.screenshot) || [];
+            if (base64) picture = URL.createObjectURL(new Blob([Uint8Array.from(atob(base64), c => c.charCodeAt(0))], {type}));
+          } catch (_) {picture = '';}
+        }
+        if (held && held.picture) URL.revokeObjectURL(held.picture);
+        records.set(job.id, {key, data:{...data, screenshot:null}, picture});
+      }).catch(() => records.set(job.id, {key, data:null, picture:''}))
+        .finally(() => {loadingRecords.delete(job.id);if (detailsJobId === job.id) renderDetails();});
+    }
+    return held || null;
+  }
+  function openJobFile(job, which) {
+    window.api.extensionOpenJobFile({jobId:job.id, which}).catch(error => {const status = $('extension-dispatch-status');if (status) status.textContent = String(error && error.message || error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');});
+  }
+  function recordSection(job) {
+    if (!job.exported && !job.record) return null;
+    const held = recordOf(job), data = held && held.data;
+    const box = el('div', 'job-record flex flex-col gap-4');
+    if (!held) {box.append(el('p', 'm-0 text-[13px] text-muted', 'Loading…'));return detailsSection('Application', box);}
+    // The resume that was sent with it.
+    if (data && data.resume) {
+      const row = el('div', 'flex flex-wrap items-center gap-1.5');
+      row.append(el('span', 'mr-1 text-[13px] font-semibold text-ink', 'Resume'));
+      for (const [which, label] of [['pdf', 'Open PDF'], ['docx', 'Open DOCX'], ['folder', 'Show folder']]) {
+        if (!data.resume[which]) continue;
+        const button = el('button', 'btn btn-ghost btn-sm', label);button.type = 'button';button.dataset.action = `open-${which}`;
+        button.addEventListener('click', () => openJobFile(job, which));
+        row.append(button);
+      }
+      box.append(row);
+    }
+    // The site's confirmation, as it looked.
+    if (held.picture) {
+      const figure = el('figure', 'm-0');
+      const shot = el('img', 'block w-full cursor-zoom-in rounded-lg border border-line');
+      shot.src = held.picture;shot.alt = 'The confirmation page after submitting';shot.title = 'Open the full picture';
+      shot.addEventListener('click', () => openJobFile(job, 'screenshot'));
+      figure.append(shot);
+      if (data.screenshotAt) figure.append(el('figcaption', 'mt-1 text-xs text-muted', `Confirmation · ${ago(data.screenshotAt)}`));
+      box.append(figure);
+    }
+    // Each page's questions and what was filled in.
+    const pages = (data && data.pages) || [];
+    if (pages.length) {
+      const list = el('div', 'flex flex-col gap-2');
+      for (const page of [...pages].sort((a, b) => a.n - b.n)) {
+        const fold = el('details', 'rounded-xl border border-line bg-sunken');
+        if (pages.length === 1) fold.open = true;
+        const head = el('summary', 'cursor-pointer px-3 py-2 text-[13px] font-semibold text-ink', `Page ${page.n}${page.title ? ` · ${page.title}` : ''} · ${page.fields.length} answer${page.fields.length === 1 ? '' : 's'}`);
+        head.title = page.url || '';
+        const rows = el('dl', 'm-0 grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-x-3 gap-y-1.5 border-t border-line px-3 py-2.5 text-[13px]');
+        for (const field of page.fields) {
+          rows.append(el('dt', 'm-0 text-muted [overflow-wrap:anywhere]', field.label), el('dd', 'm-0 text-ink whitespace-pre-wrap [overflow-wrap:anywhere]', field.value || '—'));
+        }
+        fold.append(head, rows);
+        list.append(fold);
+      }
+      box.append(list);
+    }
+    if (box.childElementCount === 0) box.append(el('p', 'm-0 text-[13px] text-muted', 'Nothing was recorded for this job (it was applied to before this was kept).'));
+    return detailsSection('Application', box);
+  }
   function detailsSection(title, ...nodes) {
     const box = el('section', 'job-details-section mt-6 first:mt-0');
     box.append(el('h3', 'mb-2 mt-0 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted', title), ...nodes);
@@ -1186,6 +1261,9 @@
     const changed = lastChange(job);
     if (changed) now.append(el('p', 'm-0 mt-2.5 text-xs text-muted', `Updated ${ago(changed)}`));
     const sections = [detailsSection('Now', now)];
+    // What went out with it: the resume, each page's answers, the confirmation picture.
+    const record = recordSection(job);
+    if (record) sections.push(record);
     // The last step you started, and how it went
     if (job.lastCommand) {
       const last = el('p', job.lastCommand.ok ? 'job-last-command m-0 text-[13px] leading-relaxed text-ink [overflow-wrap:anywhere]' : 'job-last-command is-error m-0 text-[13px] leading-relaxed text-lz-danger [overflow-wrap:anywhere]',

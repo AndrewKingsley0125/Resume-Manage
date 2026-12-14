@@ -625,6 +625,47 @@ async function codeAfterSubmit(id,run,watch) {
   if(again)say(`Entered the emailed code and clicked "${again.clicked}" again. Confirming the application went through.`);
 }
 // The submission is confirmed: move the job to Done and close its windows.
+// What this page of the application holds now, question by question, kept with the job in the
+// app (the Done card shows it). Passwords never; files by name only. Read from the page itself,
+// so what you changed by hand is what is kept.
+async function recordPage(id,run) {
+  try {
+    const fields=(run.fields || []).filter(field=>field.type!=='password' && !/password/i.test(field.label || ''));
+    if(!fields.length)return;
+    const values=new Map();
+    for(const frameId of [...new Set(fields.map(field=>field.frameId))]) {
+      const read=await page(run.jobTabId,'values',[],frameId).catch(()=>null);
+      for(const item of read?.values || [])values.set(`${frameId}:${item.id}`,item.value);
+    }
+    const shown=value=>Array.isArray(value)?value.filter(item=>item!=null && item!=='').map(String):value==null?'':typeof value==='object'?String(value.name || value.label || ''):String(value);
+    const rows=fields.map(field=>({label:field.label,value:field.type==='file'?(field.answered?'(file attached)':''):shown(values.get(field.id))}))
+      .filter(row=>row.label && (Array.isArray(row.value)?row.value.length:String(row.value).trim()));
+    const tab=await chrome.tabs.get(run.jobTabId).catch(()=>null);
+    await request(jobPath(id)+'/record',{page:{n:run.autopilot?.page || 1,url:tab?.url || '',title:tab?.title || '',fields:rows}});
+  }catch(_){ /* the record must never stop the application */ }
+}
+// A picture of the job tab as the site shows its confirmation, kept with the job in the app.
+// Taken through the debugger session the job already has (it works with the window behind
+// others or minimized), else from the window if it is the one on screen.
+async function captureConfirmation(id,run) {
+  try {
+    const tabId=run?.jobTabId;
+    if(!Number.isInteger(tabId))return;
+    await new Promise(resolve=>setTimeout(resolve,1200));
+    let picture='';
+    if(await emulateFocus(tabId)) {
+      for(const quality of [60,35]) {
+        const shot=await chrome.debugger.sendCommand({tabId},'Page.captureScreenshot',{format:'jpeg',quality}).catch(()=>null);
+        if(shot?.data){picture=`data:image/jpeg;base64,${shot.data}`;if(picture.length<900000)break;}
+      }
+    }
+    if(!picture || picture.length>=900000) {
+      const tab=await chrome.tabs.get(tabId);
+      if(tab.active)picture=await chrome.tabs.captureVisibleTab(tab.windowId,{format:'jpeg',quality:40}).catch(()=>'');
+    }
+    if(picture && picture.length<1000000)await request(jobPath(id)+'/record',{screenshot:picture});
+  }catch(_){ /* no picture: the job still moves to Done */ }
+}
 async function onSubmitSucceeded(id,watch,state) {
   const run=(await runs())[id];
   await saveRun(id,{submitWatch:null});
@@ -635,6 +676,7 @@ async function onSubmitSucceeded(id,watch,state) {
     const reason=state.confirmation?`the site confirmed it ("${state.confirmation}")`:`"${watch.clicked}" was submitted and the form closed`;
     await request(jobPath(id) + '/complete',{confirmed:true,outcome:'submitted',reason}).catch(()=>{});
   }
+  await captureConfirmation(id,run);
   const how=state.confirmation?`The site confirmed your application ("${state.confirmation}").`:`Your application was submitted ("${watch.clicked}").`;
   chrome.runtime.sendMessage({event:'fill-progress',id,message:`${how} Moved to Done; these windows close in a few seconds.`}).catch(()=>{});
   closeRunWindows(run,SUBMIT_CLOSE_MS,id);
@@ -2067,6 +2109,7 @@ async function filledNow(run) {
 // clicked and the tab watched for the site's confirmation, which moves the job to Done.
 // Off, or no Submit button found: it stops here for you to submit.
 async function lastPage(id,run,frameId) {
+  await recordPage(id,run);
   const job=await request(jobPath(id)).catch(()=>null);
   if(!job?.autoSubmit)return finishAutoFill(id);
   const clicked=await page(run.jobTabId,'clickSubmit',[],frameId).catch(()=>null);
@@ -2653,6 +2696,8 @@ const FLOW_STEPS = {
     // A required box still empty after ChatGPT was asked for it: Next is clicked anyway, so the
     // page itself says what it is missing (and that is fixed), instead of stopping here unasked.
     const tryAnyway = requiredGap && !resumeMissing && autopilot.requiredRetry === pageKeyOf(run) && !(run.flow?.errorRounds?.entry === run.flow?.entry && run.flow.errorRounds.n >= FIX_ROUNDS);
+    // This page's answers are kept with the job before it is left (the Done card shows them).
+    if (!needsYou || workday || tryAnyway) await recordPage(id,run);
     let moved = (!needsYou || workday || tryAnyway) && await page(run.jobTabId,'clickNext',[],frameId).catch(() => null);
     // Next greyed out (ADP keeps it off until the page is complete, a resume upload included):
     // given a few seconds to come on, and never taken for the last page.
