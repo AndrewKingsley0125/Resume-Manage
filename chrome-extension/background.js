@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {decideNext, liveFailures, blockingFailures, fallbackChoice, CHOICE_FAILURE, methodPrompt, parseMethodPlans, planFor, flowTryKeys, FLOW_SAME_STEP_LIMIT, FLOW_STEP_LIMIT, FLOW_STEP_KIND, FLOW_LIMITS, FLOW_DRAW_TRIES, APP_URL, mailCode, pickCodeMail, pickLinkMails, asksForEmailLink, pickVerifyLink, jobInFlight, experienceAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {decideNext, liveFailures, blockingFailures, fallbackChoice, CHOICE_FAILURE, methodPrompt, parseMethodPlans, planFor, flowTryKeys, FLOW_SAME_STEP_LIMIT, FLOW_STEP_LIMIT, FLOW_STEP_KIND, FLOW_LIMITS, FLOW_DRAW_TRIES, APP_URL, mailCode, pickCodeMail, pickLinkMails, asksForEmailLink, pickVerifyLink, jobInFlight, experienceAnswers, resumeEmployerAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
 const locks = new Set();
 let watching = false;
 let runWrites = Promise.resolve();
@@ -463,7 +463,8 @@ async function knownAnswers(job,fields) {
     for(const item of result.answers)site.set(item.id,item.answer);
   }
   const profile=profileAnswers(restored,job.profile);
-  return {fields:restored,site,profile:new Map(profile.answers.map(item=>[item.id,item.answer])),fixed:new Set(profile.fixed)};
+  const employers=resumeEmployerAnswers(job,restored);
+  return {fields:restored,site,profile:new Map([...profile.answers,...employers].map(item=>[item.id,item.answer])),fixed:new Set([...profile.fixed,...employers.map(item=>item.id)]),employerIds:new Set(employers.map(item=>item.id))};
 }
 // Reads what the form shows now, including the user's own corrections, and saves it.
 async function harvestAnswers(id,run) {
@@ -3506,7 +3507,7 @@ async function scanQuestions(id,{fillOutcomes=null,auto=false,openForm=2,quietSt
   const recalled=currentAnswers({fields,answerBook:run.answerBook,askedIds:carried.askedIds,answers:carried.answers});
   const known=await knownAnswers(await request(jobPath(id)),recalled.fields);
   const answers=recalled.answers.map(item=>{
-    if(item.answer!=null)return item;
+    if(item.answer!=null && !known.employerIds.has(item.id))return item;
     if(known.fixed.has(item.id))return {id:item.id,answer:known.profile.get(item.id) ?? null};
     const answer=known.site.has(item.id)?known.site.get(item.id):known.profile.get(item.id);
     return answer==null?item:{id:item.id,answer};

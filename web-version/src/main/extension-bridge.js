@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { MAX_EXTENSIONS, parseJobLinks } = require('../shared/profile-workflow');
 const Resume = require('../shared/resume');
-const { insertJd, isJdDriven } = require('./prompt');
+const { insertJd } = require('./prompt');
 const { normalize: applicationDetails } = require('../shared/application-profile');
 const PORT = 17373;
 const originPattern = /^chrome-extension:\/\/[a-p]{32}$/;
@@ -233,29 +233,16 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     if (!client) throw fail('Extension is not linked. Pair with the app again.', 401);
     client.lastSeen = now();return client;
   }
-  // A JD-driven profile holds employment periods only: ChatGPT chose the employers for this job,
-  // so application questions about work history are answered from this job's own resume.
-  function workHistoryFor(profile, job) {
-    if (!isJdDriven(profile)) return profile.workHistory || '';
-    if (!job || !job.resume) return profile.jdWorkHistory || '';
-    try {
-      return Resume.experience(profile, job.resume).map(role => ({company:role.company, role:role.title, period:role.period, location:role.location, workType:role.workType, workArrangement:role.workArrangement}));
-    } catch (_) {return profile.jdWorkHistory || '';}
-  }
-  // The jobs the resume shows, newest first: title, company, location, period, overview and
-  // bullets. A form that asks for work history entry by entry (Workday's My Experience) is set
-  // from these, so it matches the resume sent with the application. Before a resume exists, the
-  // profile's own work history.
+  // Work history on the application uses the employers printed on this job resume.
   function experienceFor(profile, job) {
-    if (!profile) return [];
+    if (!profile || !job?.resume) return [];
     try {
-      const roles = job && job.resume ? Resume.experience(profile, job.resume)
-        : Resume.workOf(profile).map(w => ({company:w.company || '', title:w.role || w.title || '', location:w.location || '', period:w.period || '', overview:'', sentences:[]}));
+      const roles = Resume.experience({...profile, useJsonEmployerNames:true}, job.resume);
       return roles.map(role => ({company:role.company || '', title:role.title || '', location:role.location || '', period:role.period || '', overview:role.overview || '', sentences:role.sentences || []}));
     } catch (_) {return [];}
   }
-  function questionProfile(profile, job) {
-    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','workHistory','education','certifications','customAnswers'].map(key => [key,key === 'workHistory' ? workHistoryFor(profile, job) : profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
+  function questionProfile(profile) {
+    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','education','certifications','customAnswers'].map(key => [key,profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
   }
   function detail(job) {
     const profile = profileFor(job);
@@ -272,7 +259,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // switches are therefore forced while it is on, whatever the profile has saved, so turning
     // it off brings the saved settings back.
     const hands = autoPilot(profile) > 0;
-    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile, job), experience:experienceFor(profile, job), resume:job.resume || null,
+    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), experience:experienceFor(profile, job), resume:job.resume || null,
       // Automatic mode opens a job's window behind yours without the focus; otherwise in front.
       automatic:hands,
       fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,

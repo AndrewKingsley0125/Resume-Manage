@@ -996,7 +996,7 @@ async function exportPdf(args) {
   let docxBuffer;
   try {
     Resume.validate(args.resumeData, profile);
-    docxBuffer = buildDocx(profile, args.resumeData, args.style);
+    docxBuffer = buildDocx(args.useJsonEmployerNames ? {...profile, useJsonEmployerNames:true} : profile, args.resumeData, args.style);
   } catch (err) {
     return { error: err.message, code: 'INVALID_RESUME' };
   }
@@ -1596,11 +1596,11 @@ app.whenReady().then(async () => {
       resume.company = company;
       const folder = company;
       const result = await exportPdf({
-        html: renderExtensionResume(profile, resume, job.style),
+        html: renderExtensionResume({...profile, useJsonEmployerNames:true}, resume, job.style),
         saveFolder: profile.saveFolder,
         companyName: folder,
         fileName: 'resume.pdf',
-        jd: job.jd, jobUrl: job.url, profileId: profile.id, resumeData: resume, style: job.style,
+        jd: job.jd, jobUrl: job.url, profileId: profile.id, resumeData: resume, style: job.style, useJsonEmployerNames:true,
         ...(replace && job.files && job.files.folder ? {replaceIn: job.files.folder} : {}),
       });
       if (result.error) return result;

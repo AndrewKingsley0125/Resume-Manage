@@ -98,7 +98,7 @@ function createHandlers({ dataDir, cipher, version, broadcast }) {
     let docxBuffer;
     try {
       Resume.validate(args.resumeData, profile);
-      docxBuffer = buildDocx(profile, args.resumeData, args.style);
+      docxBuffer = buildDocx(args.useJsonEmployerNames ? {...profile, useJsonEmployerNames:true} : profile, args.resumeData, args.style);
     } catch (err) {
       return { error: err.message, code: 'INVALID_RESUME' };
     }
@@ -231,9 +231,9 @@ function createHandlers({ dataDir, cipher, version, broadcast }) {
         if (!company) return {error: 'This job has no hiring company yet: ChatGPT\'s resume names none and none was typed for the job.', code: 'COMPANY_NEEDED'};
         resume.company = company;
         const result = await exportPdf({
-          html: renderExtensionResume(profile, resume, job.style),
+          html: renderExtensionResume({...profile, useJsonEmployerNames:true}, resume, job.style),
           saveFolder: profile.saveFolder, companyName: company, fileName: 'resume.pdf',
-          jd: job.jd, jobUrl: job.url, profileId: profile.id, resumeData: resume, style: job.style,
+          jd: job.jd, jobUrl: job.url, profileId: profile.id, resumeData: resume, style: job.style, useJsonEmployerNames:true,
           ...(replace && job.files && job.files.folder ? {replaceIn: job.files.folder} : {}),
         });
         if (result.error) return result;
