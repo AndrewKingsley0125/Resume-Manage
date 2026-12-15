@@ -120,6 +120,36 @@ test('DOCX retrieval serves only the assigned job generated file to its linked e
   assert.equal(changed.status,409);assert.match(changed.body.error,/not the file on disk/);
 });
 
+test('the PDF is served like the DOCX, and the profile says which one uploads use', async t => {
+  let folder;
+  const s=await service(t,{exportResume:async(profile,response)=>({resume:Resume.parse(response,profile),files:{path:path.join(folder,'resume.pdf'),docxPath:path.join(folder,'resume.docx'),folder}})});
+  folder=s.dir;
+  const owner=await s.pair('Owner');
+  const job=s.bridge.assign('p1','https://example.com/job',owner.id);
+  // Nothing exported yet: neither file is there to hand over.
+  assert.equal((await s.send('/v1/jobs/'+job.id+'/pdf',undefined,owner.token)).status,409);
+  const pdf=Buffer.from('%PDF-1.4 sample'), resume={...Resume.seed(profiles[0]),company:'Acme',title:'Engineer'};
+  fs.writeFileSync(path.join(folder,'resume.pdf'),pdf);
+  fs.writeFileSync(path.join(folder,'resume.docx'),require('../src/main/docx').buildDocx(profiles[0],resume,{}));
+  await s.send('/v1/jobs/'+job.id+'/jd',{company:'Acme',description:'Build services.'},owner.token);
+  await s.send('/v1/jobs/'+job.id+'/resume',{response:JSON.stringify(resume)},owner.token);
+  const served=await s.send('/v1/jobs/'+job.id+'/pdf',undefined,owner.token);
+  assert.equal(served.status,200);assert.equal(served.body.name,'resume.pdf');assert.equal(served.body.type,'application/pdf');
+  assert.deepEqual(Buffer.from(served.body.base64,'base64'),pdf);assert.equal(served.body.resume.company,'Acme');
+  assert.match((s.bridge.dashboard('p1').jobs.find(j=>j.id===job.id).events||[]).map(event=>event.text).join(' | '),/resume\.pdf handed to Owner for upload/);
+  // DOCX unless the profile chose PDF; anything else is DOCX.
+  const detail=async()=>(await s.send('/v1/jobs/'+job.id,undefined,owner.token)).body;
+  assert.equal((await detail()).uploadFormat,'docx');
+  profiles[0].uploadFormat='pdf';t.after(()=>{delete profiles[0].uploadFormat;});
+  assert.equal((await detail()).uploadFormat,'pdf');
+  profiles[0].uploadFormat='exe';
+  assert.equal((await detail()).uploadFormat,'docx');
+  // A PDF changed on disk since it was exported is refused, as a changed DOCX is.
+  fs.writeFileSync(path.join(folder,'resume.pdf'),Buffer.concat([pdf,Buffer.from('tampered')]));
+  const changed=await s.send('/v1/jobs/'+job.id+'/pdf',undefined,owner.token);
+  assert.equal(changed.status,409);assert.match(changed.body.error,/PDF exported for this job is not the file on disk/);
+});
+
 test('a resume exported from an unmatched reply is marked, and the DOCX served says so', async t => {
   let docxPath;
   const s=await service(t,{exportResume:async(profile,response)=>({resume:Resume.parse(response,profile),files:{path:'resume.pdf',docxPath,folder:path.dirname(docxPath)}})});

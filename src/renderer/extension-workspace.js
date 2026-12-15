@@ -1887,6 +1887,9 @@
     // Reading an emailed code is yours to allow, automatic mode included: it reads your mailbox.
     const codes = $('extension-email-codes');
     if (codes) {codes.checked = profile.emailCodes === true;codes.disabled = !saveSetting;}
+    // Yours in automatic mode too: it only says which of the two exported files goes in.
+    const format = $('extension-upload-format');
+    if (format) {format.value = profile.uploadFormat === 'pdf' ? 'pdf' : 'docx';format.disabled = !saveSetting;}
     syncSiteChoices();
   }
   // Whether a password is saved for this profile's job-site accounts. The password itself is
@@ -2347,6 +2350,14 @@
           ? "A job waiting for an emailed code now reads it from the Gmail this profile's Chrome is signed in to, and types it in."
           : 'Jobs now wait for you to type an emailed code.';
       } catch (error) {event.target.checked = !on;$('extension-dispatch-status').textContent = error.message;}
+    });
+    $('extension-upload-format')?.addEventListener('change', async event => {
+      const format = event.target.value === 'pdf' ? 'pdf' : 'docx', before = format === 'pdf' ? 'docx' : 'pdf';
+      try {
+        await saveSetting({uploadFormat:format});
+        if (currentProfile) currentProfile.uploadFormat = format;
+        $('extension-dispatch-status').textContent = `Resume uploads now use resume.${format}${format === 'pdf' ? '' : ' (the default)'}. A site that only takes the other type gets that one.`;
+      } catch (error) {event.target.value = before;$('extension-dispatch-status').textContent = error.message;}
     });
     $('extension-delete-chat')?.addEventListener('change', async event => {
       const on = event.target.checked;

@@ -1899,20 +1899,22 @@
         if(field.type==='combobox') {
           await fillCombo(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');},item);
         } else if(field.type==='file') {
-          if(!field.resumeUpload || !item.file || item.file.name!=='resume.docx')throw new Error('Only the generated resume.docx can be uploaded here.');
-          const mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+          // Only the job's own exported resume, as DOCX or PDF.
+          const KINDS={'resume.docx':['.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document'],'resume.pdf':['.pdf','application/pdf']};
+          if(!field.resumeUpload || !item.file || !KINDS[item.file.name])throw new Error('Only the generated resume can be uploaded here.');
+          const fileName=item.file.name, [extension,mime]=KINDS[fileName];
           // An upload behind a button is opened first; the box it reveals is the one filled.
           const box=field.opensPicker?await revealUpload(entry):el;
           const accept=(box.accept || '').toLowerCase().split(',').map(value=>value.trim()).filter(Boolean);
-          if(accept.length && !accept.some(value=>['.docx',mime,'application/*','*/*'].includes(value)))throw new Error('This upload field does not accept DOCX. Choose a file manually.');
+          if(accept.length && !accept.some(value=>[extension,mime,'application/*','*/*'].includes(value)))throw new Error(`This upload field does not accept ${extension.slice(1).toUpperCase()}. Choose a file manually.`);
           const bytes=Uint8Array.from(atob(item.file.base64),char=>char.charCodeAt(0));
           entry.uploadArea=entry.uploadBox || box.closest('.file-upload,[role="group"],fieldset,.form-group') || box.parentElement;
-          const transfer=new DataTransfer();transfer.items.add(new File([bytes],'resume.docx',{type:mime}));
+          const transfer=new DataTransfer();transfer.items.add(new File([bytes],fileName,{type:mime}));
           box.files=transfer.files;box.dispatchEvent(new Event('input',{bubbles:true}));box.dispatchEvent(new Event('change',{bubbles:true}));
           // A site may take the file and empty its box at once (Workday does): whether it kept
           // the file is judged by uploadFinished, from the file name the page shows.
-          if(box.files[0]?.name!=='resume.docx' && !onWorkday())throw new Error('The site did not keep the selected file. Upload it manually.');
-          entry.uploadInput=box;
+          if(box.files[0]?.name!==fileName && !onWorkday())throw new Error('The site did not keep the selected file. Upload it manually.');
+          entry.uploadInput=box;entry.uploadName=fileName;
         } else if (field.type === 'select' || field.type === 'multiselect') {
           if(field.fillMode==='local') {
             const found=closestOption([...el.options].filter(o=>o.value && !o.disabled).map(text),String(item.answer),field);
@@ -2052,6 +2054,8 @@
   async function uploadFinished(id,ms=45000) {
     const entry=scanned.get(id);
     if(!entry)return {status:'failed',message:'The upload field changed. Check it on the form.'};
+    // The file that went in (resume.docx or resume.pdf), as the site will show its name.
+    const fileName=entry.uploadName || 'resume.docx', NAMED=new RegExp(`\\b${fileName.replace('.','\\.')}\\b`,'i');
     const area=()=>entry.uploadArea?.isConnected?entry.uploadArea:document.body;
     const progress='[role="progressbar"],progress,[class*="progress" i]';
     // A page-wide search also finds bars that have nothing to do with the upload, such as
@@ -2060,7 +2064,7 @@
     // Workday lists the uploaded file apart from its drop zone (file-upload-item): first as
     // uploading, then as "Successfully Uploaded!".
     const listed=()=>[...document.querySelectorAll('[data-automation-id*="file-upload" i],[data-automation-id*="fileUpload" i]')]
-      .filter(node=>visible(node) && /\bresume\.docx\b/i.test(node.textContent || ''));
+      .filter(node=>visible(node) && NAMED.test(node.textContent || ''));
     const listedDone=()=>{
       const nodes=listed();
       return nodes.some(node=>/successfully uploaded|upload(?:ed)? (?:complete|successful)/i.test(node.textContent || '')) ||
@@ -2076,21 +2080,21 @@
     await pause(300);
     const until=Date.now()+ms;
     while((busy() && !listedDone() || reading()) && Date.now()<until)await pause(200);
-    if(reading())return {status:'stuck',message:'The site is still reading resume.docx.'};
-    if(busy() && !listedDone())return {status:'stuck',message:'The site started uploading resume.docx but did not finish.'};
+    if(reading())return {status:'stuck',message:`The site is still reading ${fileName}.`};
+    if(busy() && !listedDone())return {status:'stuck',message:`The site started uploading ${fileName} but did not finish.`};
     await pause(300);
     // An autofill box hands the file on: the site then shows it beside its own resume field
     // ("resume.docx  Replace file", Workable) rather than in the box it went into.
     const besideUpload=()=>[...document.querySelectorAll('input[type="file"]')].some(input=>{
       let node=input.parentElement;
-      for(let depth=0;node && depth<4;depth++,node=node.parentElement)if(/\bresume\.docx\b/i.test(node.innerText || ''))return true;
+      for(let depth=0;node && depth<4;depth++,node=node.parentElement)if(NAMED.test(node.innerText || ''))return true;
       return false;
     });
-    const nameShown=normalized(text(area())).includes('resume docx') || listedDone() || besideUpload();
+    const nameShown=normalized(text(area())).includes(normalized(fileName)) || listedDone() || besideUpload();
     // The field itself, or the box a button revealed when the resume went in.
     const filled=entry.uploadInput?.isConnected?entry.uploadInput:entry.el;
-    if(nameShown || filled.isConnected && filled.files?.[0]?.name==='resume.docx')return {status:'done'};
-    return {status:'failed',message:'The site did not keep resume.docx.'};
+    if(nameShown || filled.isConnected && filled.files?.[0]?.name===fileName)return {status:'done'};
+    return {status:'failed',message:`The site did not keep ${fileName}.`};
   }
   // Screens only the user can get past. Invisible reCAPTCHA badges don't count.
   // ---------- Signing in, signing up, or going on as a guest ----------

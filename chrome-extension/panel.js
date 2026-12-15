@@ -122,8 +122,9 @@ function preview() {
     const note=text=>{const line=document.createElement('p');line.className='meta mb-0 mt-[3px] text-[12px] text-[#a6b3ce]';line.textContent=text;row.append(line);};
     if(field.fillResult?.error)note(field.fillResult.error);
     if(resumeUpload){
-      if(!selected.files?.docx)note('Generate and export the resume first.');
-      const upload=document.createElement('button');upload.type='button';upload.className='secondary compact mx-0 mb-0 mt-[5px] w-auto px-2.5 py-[5px] text-[12px] leading-[normal]';upload.textContent='Upload resume.docx';upload.disabled=!selected.files?.docx;
+      const format=selected.uploadFormat==='pdf'?'pdf':'docx';
+      if(!selected.files?.[format])note('Generate and export the resume first.');
+      const upload=document.createElement('button');upload.type='button';upload.className='secondary compact mx-0 mb-0 mt-[5px] w-auto px-2.5 py-[5px] text-[12px] leading-[normal]';upload.textContent=`Upload resume.${format}`;upload.disabled=!selected.files?.[format];
       upload.addEventListener('click',()=>perform(async()=>{const result=await call('uploadResume',{fieldId:field.id});await loadDetail();return result;}));
       row.append(upload);
     }else if(onSite) {

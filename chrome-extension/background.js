@@ -1542,8 +1542,19 @@ const uploadKey=field=>`${field.pageUrl}|${field.autofill?'autofill':'resume'}|$
 // it against what it exported for the job, so another job's resume, or a file changed on disk
 // since it was written, is never attached: such a file is refused and the error is shown here
 // instead. Returns how to name what went in, so it can be checked at a glance.
+// Which exported file goes in: the one the profile chose (DOCX unless it chose PDF), or the
+// other one when the upload box names the file types it takes and the chosen one is not among
+// them while the other is.
+const RESUME_TYPES={docx:['.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document'],pdf:['.pdf','application/pdf']};
+function uploadFormat(job,field) {
+  const chosen=job?.uploadFormat==='pdf'?'pdf':'docx', other=chosen==='pdf'?'docx':'pdf';
+  const accept=String(field?.accept || '').toLowerCase().split(',').map(value=>value.trim()).filter(Boolean);
+  const takes=format=>!accept.length || accept.some(value=>[...RESUME_TYPES[format],'application/*','*/*'].includes(value));
+  return !takes(chosen) && takes(other) && job?.files?.[other]?other:chosen;
+}
 async function uploadResumeField(id,run,field) {
-  const file=await request(jobPath(id)+'/docx');
+  const job=await request(jobPath(id));
+  const file=await request(jobPath(id)+'/'+uploadFormat(job,field));
   const results=await page(run.jobTabId,'fill',[[{...field,id:field.localId,file}]],field.frameId);
   if(results[0]?.error)throw new Error(results[0].error);
   const upload=await page(run.jobTabId,'uploadFinished',[field.localId],field.frameId);
@@ -1553,7 +1564,7 @@ async function uploadResumeField(id,run,field) {
   const named=[file.resume?.title,file.resume?.company].filter(Boolean).join(' at ');
   const when=file.exportedAt?new Date(file.exportedAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'';
   const doubt=file.source==='unmatched'?". It came from the newest reply in this job's ChatGPT chat, which could not be matched to this job's own request: check it in the app":'';
-  return `resume.docx${named?` (${named})`:''}${when?`, written at ${when}`:''}${file.fromCurrentJd===false?'. It was written from an earlier reading of the job description: write the resume again if the page has changed':''}${doubt}`;
+  return `${file.name}${named?` (${named})`:''}${when?`, written at ${when}`:''}${file.fromCurrentJd===false?'. It was written from an earlier reading of the job description: write the resume again if the page has changed':''}${doubt}`;
 }
 const pageSignature=fields=>`${fields[0]?.pageUrl || ''}|${fields.map(field=>field.label).join('|')}`;
 async function pageBlocker(run) {
@@ -2627,7 +2638,7 @@ const FLOW_STEPS = {
     if (!target) return {};
     const job = await request(jobPath(id));
     let note = 'Resume not uploaded: generate and export it first.';
-    if (job.files?.docx) try {
+    if (job.files?.docx || job.files?.pdf) try {
       const what = await uploadResumeField(id,run,target);
       // Says which resume went into which box, so the right one can be checked at a glance.
       chrome.runtime.sendMessage({event:'fill-progress',id,message:`Uploaded ${what} to "${target.label}".`}).catch(() => {});

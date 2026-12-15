@@ -255,6 +255,8 @@
       // A job waiting for a code the site emailed reads it from the Gmail its Chrome profile is
       // signed in to (off, unless you turn it on: it reads your mailbox).
       emailCodes: p.emailCodes === true,
+      // The resume file put into job sites' resume uploads (DOCX unless PDF was chosen).
+      uploadFormat: p.uploadFormat === 'pdf' ? 'pdf' : 'docx',
       // Questions you answered yourself, for the ones application forms ask that nothing else
       // here fills. Each is used wherever that question comes up again.
       customAnswers: (Array.isArray(p.customAnswers) ? p.customAnswers : [])

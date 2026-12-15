@@ -329,35 +329,41 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       // On unless this profile turned it off, automatic mode included: it is about tidiness,
       // not about how the application is run.
       deleteChat:profile?.deleteChat !== false,
+      // Which of the exported files goes into a site's resume upload: DOCX unless the profile
+      // chose PDF. The extension takes the other one only where a site's upload refuses it.
+      uploadFormat:profile?.uploadFormat === 'pdf' ? 'pdf' : 'docx',
       files:job.files ? {pdf:job.files.path, docx:job.files.docxPath, jd:job.files.jdPath} : null};
   }
   async function action(client, id, kind, body) {
     const job = state.jobs.find(j => j.id === id && j.connectionId === client.id);
     if (!job) throw fail('Assigned job not found.', 404);
     if (kind === 'detail') return detail(job);
-    if (kind === 'docx') {
-      const file=job.files && job.files.docxPath;
-      if(!file)throw fail('Generate and export the resume DOCX first.',409);
+    if (kind === 'docx' || kind === 'pdf') {
+      const KIND=kind.toUpperCase(), name=`resume.${kind}`;
+      const file=job.files && (kind === 'pdf' ? job.files.path : job.files.docxPath);
+      if(!file)throw fail(`Generate and export the resume ${KIND} first.`,409);
       const absolute=path.resolve(file);
-      if(path.extname(absolute).toLowerCase()!=='.docx')throw fail('This job has no generated DOCX.',409);
+      if(path.extname(absolute).toLowerCase()!=='.'+kind)throw fail(`This job has no generated ${KIND}.`,409);
       if(job.files.folder && path.dirname(absolute)!==path.resolve(job.files.folder))throw fail('Invalid generated-file location.',403);
-      let stat;try{stat=fs.lstatSync(absolute);}catch(_){throw fail('Generated DOCX no longer exists. Export it again.',404);}
-      if(!stat.isFile() || stat.isSymbolicLink() || stat.size>10*1024*1024)throw fail('Generated DOCX is not available for upload.',409);
+      let stat;try{stat=fs.lstatSync(absolute);}catch(_){throw fail(`Generated ${KIND} no longer exists. Export it again.`,404);}
+      if(!stat.isFile() || stat.isSymbolicLink() || stat.size>10*1024*1024)throw fail(`Generated ${KIND} is not available for upload.`,409);
       const bytes=fs.readFileSync(absolute);
       // A browser is only ever handed the very file this job exported. One that no longer
       // matches what was written (overwritten, rebuilt elsewhere, or edited) is refused rather
       // than uploaded to a job site under this job's name.
-      const stamp=job.docxStamp;
-      if(stamp && stamp.sha256 && (bytes.length!==stamp.bytes || digest(bytes)!==stamp.sha256))
-        throw fail('The DOCX exported for this job is not the file on disk any more. Export the resume again before uploading it.',409);
+      // The PDF has a stamp of its own; when, from where and from which JD come from the DOCX's,
+      // as both are written together.
+      const stamp=job.docxStamp, own=kind === 'pdf' ? job.pdfStamp : stamp;
+      if(own && own.sha256 && (bytes.length!==own.bytes || digest(bytes)!==own.sha256))
+        throw fail(`The ${KIND} exported for this job is not the file on disk any more. Export the resume again before uploading it.`,409);
       // Whether it was written from the job description this job holds now: a description read
       // again after the resume was exported means the resume is for the older one.
       const fromCurrentJd=!stamp || !stamp.jd || stamp.jd===jdStamp(job.jd);
       const named=[job.resume && job.resume.title, job.resume && job.resume.company].filter(Boolean).join(' at ');
       // Kept in the job's own history, so which resume went to the job site can be checked.
-      logEvent(job, `resume.docx handed to ${client.name || 'the browser'} for upload${named ? ': ' + named : ''}${fromCurrentJd ? '' : ' - written from an earlier job description; write the resume again to match the page'}`, fromCurrentJd ? 'info' : 'attention');
+      logEvent(job, `${name} handed to ${client.name || 'the browser'} for upload${named ? ': ' + named : ''}${fromCurrentJd ? '' : ' - written from an earlier job description; write the resume again to match the page'}`, fromCurrentJd ? 'info' : 'attention');
       persist();
-      return {name:'resume.docx',type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',base64:bytes.toString('base64'),
+      return {name,type:kind === 'pdf' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',base64:bytes.toString('base64'),
         resume:{company:(job.resume && job.resume.company) || '', title:(job.resume && job.resume.title) || ''},
         exportedAt:(stamp && stamp.at) || null, fromCurrentJd, source:(stamp && stamp.source) || ''};
     }
@@ -464,6 +470,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         const sources = {confirmed:'you reviewed and confirmed it', matched:"ChatGPT's reply to this job's own resume request", unmatched:"the newest reply in this job's ChatGPT conversation, which could not be matched to this job's request"};
         const source = Object.keys(sources).includes(body.source) ? body.source : '';
         job.docxStamp = {at:now(), jd:jdStamp(job.jd), source, ...(fileStamp(job.files && job.files.docxPath) || {})};
+        job.pdfStamp = fileStamp(job.files && job.files.path) || null;
         if (source) logEvent(job, `Resume written from ${sources[source]}`, source === 'unmatched' ? 'attention' : 'info');
         logEvent(job, replacing ? 'Resume replaced with the revised one (PDF and DOCX)' : 'Resume exported (PDF and DOCX)');persist();return detail(job);
       } catch (e) {
@@ -744,8 +751,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         client.lastSeen = now();
         return reply(200,clientState(client));
       }
-      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|credentials|progress|command-result|issue|step|record))?$/.exec(req.url);
-      if (!match || req.method !== (!match[2] || ['docx','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|pdf|credentials|progress|command-result|issue|step|record))?$/.exec(req.url);
+      if (!match || req.method !== (!match[2] || ['docx','pdf','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
     } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
   }
