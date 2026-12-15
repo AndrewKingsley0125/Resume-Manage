@@ -360,6 +360,24 @@
     } catch (_) { /* ignore */ }
   }
 
+  // Takes in what any window saved. Profiles are updated in place, as tiles and the open
+  // workspace hold on to them.
+  async function syncProfiles() {
+    let list;
+    try { list = await window.api.listProfiles(); } catch (_) { return; }
+    if (!Array.isArray(list)) return;
+    const fresh = list.map(normalizeProfile).filter(Boolean);
+    if (JSON.stringify(fresh) === JSON.stringify(profiles)) return;
+    const held = new Map(profiles.map((p) => [p.id, p]));
+    profiles = fresh.map((p) => held.has(p.id) ? Object.assign(held.get(p.id), p) : p);
+    render();
+    if (barProfileId && document.body.dataset.view === 'workspace') {
+      const open = barProfile();
+      if (open) window.App.ExtensionWorkspace.refreshSettings(open);
+      else handleRoute();
+    }
+  }
+
   async function persist() {
     try {
       await window.api.saveProfiles(profiles);
@@ -1665,4 +1683,5 @@
 
   initTheme();
   loadProfiles().then(() => handleRoute());
+  if (window.api.onProfilesChanged) window.api.onProfilesChanged(syncProfiles);
 })();

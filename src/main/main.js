@@ -1675,7 +1675,11 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('profiles:save', (_event, profiles) => {
     if (!Array.isArray(profiles)) return false;
-    return writeProfiles(profiles);
+    const saved = writeProfiles(profiles);
+    // Every window holds its own copy of the list and saves all of it, so each one reads it
+    // again after any save: a window with an older copy would undo the others' changes.
+    if (saved) for (const win of appWindows) if (!win.isDestroyed()) win.webContents.send('profiles:changed');
+    return saved;
   });
 
   ipcMain.handle('resume:get', (_event, profileId) => readResume(profileId));

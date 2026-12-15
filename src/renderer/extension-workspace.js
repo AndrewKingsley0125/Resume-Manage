@@ -2500,5 +2500,9 @@
     editProfile = null;
   }
 
-  window.App.ExtensionWorkspace = { open, close };
+  // The open profile was changed in another window: its settings are shown as they are now.
+  function refreshSettings(profile) {
+    if (currentProfile && currentProfile === profile) syncAutoControls();
+  }
+  window.App.ExtensionWorkspace = { open, close, refreshSettings };
 })();

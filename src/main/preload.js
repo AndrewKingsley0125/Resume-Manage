@@ -60,6 +60,12 @@ contextBridge.exposeInMainWorld('api', {
   },
   generatePrompt: (profileId) => ipcRenderer.invoke('prompt:generate', profileId),
   listProfiles: () => ipcRenderer.invoke('profiles:list'),
+  // The profiles were saved, by this window or another one.
+  onProfilesChanged: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('profiles:changed', listener);
+    return () => ipcRenderer.removeListener('profiles:changed', listener);
+  },
   saveProfiles: (profiles) => ipcRenderer.invoke('profiles:save', profiles),
 
   getResume: (profileId) => ipcRenderer.invoke('resume:get', profileId),
