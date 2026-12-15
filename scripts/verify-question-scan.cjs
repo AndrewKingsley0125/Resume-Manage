@@ -107,11 +107,33 @@ const cases=[
     html:`<form><fieldset><legend>Are you, or your close relative, currently employed by Deloitte? By answering Yes, I consent to receive text messages about my job application.</legend>${radios('d')}</fieldset>
       <fieldset><legend>Do you consent to complete identity verification?</legend>${radios('c')}</fieldset><label><input type="checkbox" name="smsConsent">Send me texts</label></form>`,
     check:fields=>assert.deepEqual(fields.map(field=>field.manualOnly),[false,false,false])},
+  // React forms: a button marked on the click whose value is set on the release, one that shows
+  // its choice by styling only, and a toggle. The page refused them all, so each is chosen again.
+  {name:'a choice that only looks made is made again when the page refused it, and a toggle stays on',
+    html:`<form><div role="radiogroup" aria-label="Remote?"><button type="button" role="radio" aria-checked="true" id="ry">Yes</button><button type="button" role="radio" aria-checked="false">No</button></div>
+      <div role="radiogroup" aria-label="Travel?"><button type="button" role="radio" id="ty">Yes</button><button type="button" role="radio">No</button></div>
+      <fieldset><legend>Skills</legend><div role="checkbox" aria-checked="true" tabindex="0" id="sk">Go</div><div role="checkbox" aria-checked="false" tabindex="0">Rust</div></fieldset>
+      <fieldset><legend>Adult?</legend><label><input type="radio" name="adult" value="y" id="ay">Yes</label><label><input type="radio" name="adult" value="n">No</label></fieldset></form>`,
+    setup:`window.held={};window.skill=0;document.getElementById('ry').addEventListener('mouseup',()=>{held.remote='Yes';});document.getElementById('ty').addEventListener('mouseup',()=>{held.travel='Yes';});
+      const sk=document.getElementById('sk');sk.addEventListener('click',()=>{skill++;sk.setAttribute('aria-checked',String(sk.getAttribute('aria-checked')!=='true'));held.skill=sk.getAttribute('aria-checked');});
+      const ay=document.getElementById('ay');ay.checked=true;ay.addEventListener('change',()=>{held.adult=ay.value;});`,
+    fill:`fields=>fields.map(field=>({...field,reselect:true,answer:field.type==='checkbox'?['Go']:'Yes'}))`,
+    after:`()=>({held,skill,adult:document.getElementById('ay').checked})`,
+    check:({filled,after})=>{
+      assert.ok(filled.length===4 && filled.every(item=>!item.error),JSON.stringify(filled));
+      assert.deepEqual(after,{held:{remote:'Yes',travel:'Yes',skill:'true',adult:'y'},skill:2,adult:true});
+    }},
+  {name:'a React choice the site never registers is reported, not called filled',
+    html:`<form><label><input type="checkbox" id="terms">I agree to the terms</label></form>`,
+    setup:`document.addEventListener('resume-apply-react-value',event=>{if(event.target.id==='terms')event.target.setAttribute('data-resume-apply-react','{"checked":false}');},true);`,
+    fill:`fields=>fields.map(field=>({...field,answer:[field.options[0]]}))`,
+    after:`()=>null`,
+    check:({filled})=>assert.match(filled[0].error || '',/did not register/)},
   {name:'a posting with no form opens its application from the Apply button, never from a search form',
     html:`<form role="search"><input name="q"><button>Apply</button></form><main><h1>Engineer</h1><button type="button" data-testid="Apply now" id="apply">Apply now</button></main>`,
     setup:`window.opened=0;document.getElementById('apply').addEventListener('click',()=>{opened++;});`,
     fill:`()=>[]`,
-    after:`()=>{const result=ResumeApplyPage.openApplication();return new Promise(resolve=>setTimeout(()=>resolve({result,opened}),150));}`,
+    after:`async()=>{const result=await ResumeApplyPage.openApplication();return new Promise(resolve=>setTimeout(()=>resolve({result,opened}),150));}`,
     check:({after})=>assert.deepEqual(after,{result:{clicked:'Apply now',url:''},opened:1})},
 
   {name:"Workday: a 'Select One' button beside its hidden validation box is a dropdown, and it fills",

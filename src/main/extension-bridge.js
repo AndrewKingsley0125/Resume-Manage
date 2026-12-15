@@ -282,6 +282,24 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       return roles.map(role => ({company:role.company || '', title:role.title || '', location:role.location || '', period:role.period || '', overview:role.overview || '', sentences:role.sentences || []}));
     } catch (_) {return [];}
   }
+  // The application's own list of companies, newest first: {company, title, location, period,
+  // overview, sentences}. It starts as the profile's employers; once ChatGPT's resume is in, it is
+  // the resume JSON's companies, kept on the job, and the form is answered from it alone. The JSON
+  // holds no dates, so each entry keeps the period of the profile job it was paired with.
+  // null for a resume written by the JD-driven prompt, whose employers ChatGPT chose: they are not
+  // the applicant's own, so that mode has no list and keeps its earlier handling.
+  function companiesFor(profile, job) {
+    if (job.companies !== undefined) return job.companies;
+    if (!profile || Resume.isJdDriven(profile)) return null;
+    if (job.resume) return experienceFor(profile, job);
+    return Resume.workOf(profile).map(w => ({company:w.company || '', title:w.role || w.title || '', location:w.location || '', period:w.period || '', overview:'', sentences:[]}));
+  }
+  // Names in the generated resume that are no employer of the profile, however worded.
+  function unknownCompanies(profile, companies) {
+    const plain = value => ` ${String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `;
+    const own = Resume.workOf(profile).map(w => plain(w.company)).filter(name => name.trim());
+    return companies.map(item => item.company).filter(name => name && !own.some(mine => plain(name).includes(mine) || mine.includes(plain(name))));
+  }
   function questionProfile(profile) {
     return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','education','certifications','customAnswers'].map(key => [key,profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
   }
@@ -300,7 +318,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // switches are therefore forced while it is on, whatever the profile has saved, so turning
     // it off brings the saved settings back.
     const hands = autoPilot(profile) > 0;
-    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), experience:experienceFor(profile, job), resume:job.resume || null,
+    return {...summary(job), jd:job.jd || '', resumePrompt:prompt, profile:questionProfile(profile), companies:companiesFor(profile, job), experience:companiesFor(profile, job) || experienceFor(profile, job), resume:job.resume || null,
       // Automatic mode opens a job's window behind yours without the focus; otherwise in front.
       automatic:hands,
       fullAutoReviewResume:!hands && profile?.fullAutoReviewResume === true,
@@ -450,6 +468,10 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
         if (!result || result.error) throw fail(result && result.error || 'Resume export failed.', result && result.code === 'DUPLICATE_FOLDER' ? 409 : 400, (result && result.code) || '');
         // The hiring company ChatGPT named in the resume JSON is the job's company.
         if (String(result.resume && result.resume.company || '').trim()) job.company = text(result.resume.company, 250).trim();
+        const profile = profileFor(job);
+        job.companies = Resume.isJdDriven(profile) ? null : experienceFor(profile, {resume:result.resume});
+        const unknown = job.companies ? unknownCompanies(profile, job.companies) : [];
+        if (unknown.length) logEvent(job, `Check the resume: ${unknown.join(', ')} ${unknown.length === 1 ? 'is not an employer' : 'are not employers'} in your profile`, 'attention');
         job.files = result.files;job.resume = result.resume;job.status = replacing && job.status !== 'jd-received' ? job.status : 'resume-exported';job.error = '';delete job.failure;
         // What was exported, to check the DOCX against when a browser asks for it later: the
         // file's own digest, a fingerprint of the job description it was written from, and

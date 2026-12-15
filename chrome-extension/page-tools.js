@@ -1,5 +1,5 @@
 (() => {
-  const version = 86;
+  const version = 87;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -672,6 +672,9 @@
     }
     for(const type of ['keydown','keypress','keyup'])target.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true,composed:true}));
   }
+  // Oracle's boxes that only suggest (ZIP Code, City, Address Line 1) and keep whatever is typed,
+  // unlike its dropdowns (Country, Veteran Status), which look the same but take only a choice.
+  const takesAnyText=input=>!!input && (input.matches('.cx-select-input--auto-suggest') || !!input.closest('.cx-single-select-combo-box,cx-autosuggest-form-element'));
   function dismissCombo(el) {
     const input=comboInput(el),target=input || el;
     // Oracle clears an already-closed selection on Escape. Only dismiss an
@@ -1073,7 +1076,7 @@
         if(!el.multiple && added.options.length>LONG_LIST){added.options=[];added.answerFormat='text';added.fillMode='local';added.optionsStatus='not-applicable';}
       } else if (type === 'combobox') {
         const input=comboInput(el),lists=comboLists(el);
-        const oracleFreeText=!!input && (input.matches('.cx-select-input--auto-suggest') || !!input.closest('.cx-single-select-combo-box,cx-autosuggest-form-element'));
+        const oracleFreeText=takesAnyText(input);
         const gridText=el.getAttribute('aria-haspopup')==='grid' || input?.getAttribute('aria-haspopup')==='grid' || !!input?.matches('.cx-select-input') || lists.some(list=>list.matches('[role="grid"],.cx-select__list'));
         const freeText=gridText || !!input && !input.readOnly && (oracleFreeText || /address|street/i.test(label(el)) && !/country|state|province|city|county|postal|zip/i.test(label(el)));
         const options=freeText?[]:[...new Set(listOptions(lists).map(text).filter(Boolean))];
@@ -1273,6 +1276,55 @@
     el.dispatchEvent(new CustomEvent('resume-apply-react-value'));
     const raw=el.getAttribute(attr);el.removeAttribute(attr);
     try {return raw?JSON.parse(raw).value:undefined;}catch(_){return undefined;}
+  }
+  // Whether React holds a radio or checkbox as chosen; undefined when it does not say.
+  function reactChecked(el) {
+    if(!el.matches('input[type="radio"],input[type="checkbox"]'))return undefined;
+    const attr='data-resume-apply-react';
+    el.removeAttribute(attr);
+    el.dispatchEvent(new CustomEvent('resume-apply-react-value'));
+    const raw=el.getAttribute(attr);el.removeAttribute(attr);
+    try {return raw?JSON.parse(raw).checked:undefined;}catch(_){return undefined;}
+  }
+  // What a choice shows: true, false, or undefined for a button that shows it only by styling.
+  function choiceShown(member) {
+    if(typeof member.checked==='boolean')return member.checked;
+    for(const name of ['aria-checked','aria-pressed'])if(member.hasAttribute(name))return member.getAttribute(name)==='true';
+    return undefined;
+  }
+  // Sets one radio, checkbox or choice button, and makes sure the site took it rather than only
+  // marking it. reselect: the page refused this question although the choice may already look
+  // made, so it is made again instead of being left as it is.
+  async function setChoice(member,desired,reselect) {
+    const native=member.matches('input');
+    const taken=()=>{const held=reactChecked(member),shown=choiceShown(member);return !member.isConnected || (shown===undefined || shown===desired) && (held===undefined || held===desired);};
+    const settled=async()=>{for(let tries=0;tries<8;tries++){await pause(tries?50:10);if(taken())return true;}return false;};
+    // Buttons decide on the press, its release or the click: all three, as a real press sends them.
+    const press=()=>{if(!native)pressControl(member);if(member.isConnected)clickChoice(member);};
+    // Chosen again from the opposite state, so the click is a change React cannot overlook.
+    const again=()=>{
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked').set.call(member,!desired);
+      member.dispatchEvent(new CustomEvent('resume-apply-react-forget'));
+      // A radio cannot be clicked off: choosing another one is what clears it.
+      if(desired || member.type!=='radio')clickChoice(member);
+    };
+    const shown=choiceShown(member);
+    if(shown===undefined) {
+      if(desired)press();
+      return;
+    }
+    if(shown!==desired)press();
+    else if(reselect && desired) {
+      if(native)again();
+      // A toggle goes off at the first press, so it is pressed once more.
+      else {press();await settled();if(choiceShown(member)===false)press();}
+    } else if(taken())return;
+    if(await settled())return;
+    if(native) {
+      again();
+      if(await settled())return;
+    }
+    if(choiceShown(member)===desired)throw new Error('The page shows this choice but the site did not register it. Choose it manually.');
   }
   // Types the way the browser does: execCommand fires trusted beforeinput and
   // input events, which components that ignore synthetic input still handle.
@@ -1574,7 +1626,7 @@
       // Already showing the answer (a site's default, such as Greenhouse's phone country "+1"):
       // left as it is. Picking it again from a list that words it differently ("United States
       // +1") could only fail.
-      if(!multiple) {
+      if(!multiple && !item.reselect) {
         const shown=normalized(display());
         if(shown && (shown===normalized(answers[0]) || choiceKey(display(),field)===choiceKey(answers[0],field) || dialCodeOptions([display()],answers[0],String).length)){dismissCombo(el);return;}
       }
@@ -1604,6 +1656,9 @@
           const toggle=el.querySelector('button[aria-controls],button[aria-label*="drop-down" i]');
           if(toggle)click(toggle);else arrowDown(input);
           suggestion=await waitFor(closest,2000);
+          // Nothing to pick: a box that takes any text (Oracle's ZIP Code, City, Address) gets the
+          // answer back. A list that takes only its own choices stays empty, and says so.
+          if(!suggestion && takesAnyText(input)){check();focusControl(input);setValue(input,value);}
         }
         const accepted=()=>choiceKey(input.value,field)===key || !!picked && normalized(input.value)===normalized(picked);
         if(suggestion) {
@@ -1923,16 +1978,27 @@
           }
           const answers = [].concat(item.answer);const options = [...el.options];
           if (answers.some(answer => !options.some(o => !o.disabled && text(o) === answer))) throw new Error('Option changed or missing.');
-          for (const option of options) option.selected = answers.includes(text(option));
-          el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+          const choose=()=>{
+            for (const option of options) option.selected = answers.includes(text(option));
+            el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+          };
+          choose();
+          // The list can show the choice while React still holds the old one.
+          if(!el.multiple) {
+            const wanted=el.value,registered=async()=>{for(let tries=0;tries<8;tries++){await pause(tries?50:10);const held=reactValue(el);if(held===undefined || held===wanted)return true;}return false;};
+            if(el.isConnected && !await registered()) {
+              focusControl(el);choose();blurControl(el);
+              if(el.isConnected && !await registered())throw new Error('The page shows this choice but the site did not register it. Choose it manually.');
+            }
+          }
         } else if (field.type === 'radio' || field.type === 'checkbox') {
           const answers = [].concat(item.answer);const labels = field.options;
           if (answers.some(a => !labels.includes(a))) throw new Error('Choose an exact option.');
           if (members.some(member => member.tagName === 'BUTTON' && member.type === 'submit' && !choiceButton(member))) throw new Error('This option may submit the form. Choose it manually.');
           for (let i=0;i<members.length;i++) {
             const member = members[i], desired = answers.includes(labels[i]);
-            const checked = member.checked === true || member.getAttribute('aria-checked') === 'true' || member.getAttribute('aria-pressed') === 'true';
-            if (field.type === 'radio' ? desired && !checked : desired !== checked) clickChoice(member);
+            // Radios: only the wanted one is touched; the site clears the others.
+            if (field.type !== 'radio' || desired) await setChoice(member,desired,item.reselect);
           }
         } else if (editableBox(el)) {
           // A contenteditable box takes text as typed input, so the site's editor sees it.
@@ -1952,6 +2018,8 @@
           // A date box takes the date in the way it shows it (its mm/dd/yyyy placeholder).
           const dated=dateBoxFormat(el)?dateAnswer(String(item.answer),dateBoxFormat(el)):null;
           let typed=monthName>=0 && /^[a-z]/i.test(String(item.answer).trim())?String(monthName+1):dated?dated.text:String(item.answer);
+          // Refused although it already reads the same: emptied first, so typing it is a change.
+          if(item.reselect && String(el.value)===typed)setValue(el,'');
           focusControl(el);setValue(el,typed);blurControl(el);
           if(el.getAttribute('role')==='spinbutton')await commitWorkdayDate(el);
           if(el.matches('.pac-target-input'))await closePlaceList(el,typed);

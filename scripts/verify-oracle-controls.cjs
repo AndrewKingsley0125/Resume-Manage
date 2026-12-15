@@ -27,6 +27,7 @@ app.whenReady().then(async()=>{
       gridSelect('gender','Gender',['Male','Female','Prefer not to disclose']);
       gridSelect('veteran','Veteran Status',['I am not a protected veteran','I identify as a protected veteran']);
       gridSelect('dial','Country code',['United States (+1)','United Kingdom (+44)']);
+      gridSelect('shift','Shift',[]);
       function freeText(id,label,auto){const row=document.createElement('div');row.className=auto?'input-row':'cx-single-select-combo-box';row.innerHTML='<label for="'+id+'">'+label+'</label><input id="'+id+'" name="'+id+'" class="cx-select-input '+(auto?'cx-select-input--auto-suggest':'')+'" role="combobox" aria-autocomplete="list" aria-haspopup="grid" aria-expanded="false">';form.append(row);const input=row.querySelector('input');input.onblur=()=>{committed[id]=input.value;};return input;}
       const postal=freeText('postalCode','ZIP Code',false);postal.maxLength=10;postal.placeholder='ZIP code';postal.setAttribute('autocomplete','postal-code');
       freeText('city','City',false);freeText('addressLine1','Address Line 1',true);
@@ -64,6 +65,10 @@ app.whenReady().then(async()=>{
     for(const [label,answer] of [['ZIP Code','12345'],['City','Test City'],['Address Line 1','12 Test Street']])assert.equal((await fill(label,answer)).filled,true,label);
     assert.equal(await win.webContents.executeJavaScript('committed.postalCode'),'12345');
     assert.equal(await win.webContents.executeJavaScript('committed.city'),'Test City');
+    assert.equal(await win.webContents.executeJavaScript('committed.addressLine1'),'12 Test Street');
+    // A dropdown whose list shows nothing that fits is not left holding the typed answer.
+    assert.ok((await fill('Shift','Nights')).error);
+    assert.equal(await win.webContents.executeJavaScript('document.querySelector("#shift").value'),'');
     assert.equal(await win.webContents.executeJavaScript('submitted'),false);
     console.log('PASS: text values commit on blur without invented dropdown choices or application submission.');
   }finally{win?.destroy();}

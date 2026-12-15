@@ -394,7 +394,7 @@ function rememberSite(job,fields,values) {
     const books=await siteBooksOf(job.profileId),basis=profileBasis(job.profile);
     let saved=0;
     for(const site of new Set(fields.map(field=>field.site).filter(Boolean))) {
-      const result=learnSiteAnswers(books[site],fields.filter(field=>field.site===site),values,{jobId:job.id,company:job.company,basis});
+      const result=learnSiteAnswers(books[site],fields.filter(field=>field.site===site),values,{jobId:job.id,company:job.company,basis,ownList:Array.isArray(job.companies)});
       await request('/v1/site-answers',{site,book:result.book});saved+=result.saved;
     }
     return saved;
@@ -457,14 +457,17 @@ async function knownAnswers(job,fields) {
   const books=await siteBooksOf(job.profileId).catch(()=>({})),basis=profileBasis(job.profile),site=new Map();
   let restored=fields;
   for(const name of new Set(fields.map(field=>field.site).filter(Boolean))) {
-    const result=recallSiteAnswers(restored.filter(field=>field.site===name),books[name],basis);
+    const result=recallSiteAnswers(restored.filter(field=>field.site===name),books[name],basis,{ownList:Array.isArray(job.companies)});
     const byId=new Map(result.fields.map(field=>[field.id,field]));
     restored=restored.map(field=>byId.get(field.id) || field);
     for(const item of result.answers)site.set(item.id,item.answer);
   }
   const profile=profileAnswers(restored,job.profile);
   const employers=resumeEmployerAnswers(job,restored);
-  return {fields:restored,site,profile:new Map([...profile.answers,...employers].map(item=>[item.id,item.answer])),fixed:new Set([...profile.fixed,...employers.map(item=>item.id)]),employerIds:new Set(employers.map(item=>item.id))};
+  // employerIds: only a company the list supplies replaces what the form holds; one you typed
+  // where it has none stays.
+  return {fields:restored,site,profile:new Map([...profile.answers,...employers].map(item=>[item.id,item.answer])),fixed:new Set([...profile.fixed,...employers.map(item=>item.id)]),
+    employerIds:new Set(employers.filter(item=>item.answer!=null).map(item=>item.id))};
 }
 // Reads what the form shows now, including the user's own corrections, and saves it.
 async function harvestAnswers(id,run) {
@@ -1422,11 +1425,13 @@ async function fillFields(id,run,requested) {
   await requireReady(run);
   const items=[],results=[];
   const books=requested.length?await siteBooksForJob(id):{};
+  // Questions the page refused: chosen again even where the answer already looks selected.
+  const refused=new Set(run.flow?.refill || []);
   for(const item of requested) {
     const field=(run.fields || []).find(f=>f.id===item.id);
     const answer=field && !field.manualOnly && field.type!=='file'?optionAnswer(field,inSiteWording(books,field,item.answer)):null;
     if(answer==null)results.push({id:item.id,field,error:field?'Choose an exact answer or complete it manually.':'Field changed. Rescan.'});
-    else items.push({...field,id:field.localId,answer,field,...(item.searchText?{searchText:item.searchText}:{})});
+    else items.push({...field,id:field.localId,answer,field,...(refused.has(item.id)?{reselect:true}:{}),...(item.searchText?{searchText:item.searchText}:{})});
   }
   for(const frameId of [...new Set(items.map(item=>item.frameId))]) {
     const group=items.filter(item=>item.frameId===frameId);
