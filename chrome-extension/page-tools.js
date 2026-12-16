@@ -1,5 +1,5 @@
 (() => {
-  const version = 87;
+  const version = 96;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -235,6 +235,9 @@
   // An id is looked up where the control lives: inside a web component's shadow root, its ids
   // are its own.
   const byId = (el, id) => {const home = el.getRootNode?.();return (home && home !== document && home.getElementById?.(id)) || document.getElementById(id);};
+  // A choice's words: its own, or the ones it draws inside its shadow root (ADP's
+  // <sdf-radio-button> shows "Yes" there and holds no text itself).
+  const choiceName = el => text(el) || ariaName(el) || text(el.shadowRoot?.querySelector('[part~="label"],label,.label-container')) || el.getAttribute('label') || '';
   const ariaName = el => (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => text(byId(el, id))).filter(Boolean).join(' ') || el.getAttribute('aria-label') || '';
   // A trailing * is the only sign of a required question on many forms.
   let labelStarred=false;
@@ -538,7 +541,13 @@
     return '';
   }
   let scanned = new Map(), scanUrl = '', scanId = '';
-  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  // Stop raises haltCount: what was under way here ends at its next wait or next question, and a
+  // click about to be made is not made.
+  const STOPPED='Stopped by you.';
+  let haltCount=0;
+  const halt=()=>{haltCount++;};
+  const pause=ms=>{const at=haltCount;return new Promise((resolve,reject)=>setTimeout(()=>at===haltCount?resolve():reject(new Error(STOPPED)),ms));};
+  const soon=click=>{const at=haltCount;setTimeout(()=>{if(at===haltCount)click();},50);};
   const normalized=value=>String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
   // Sites change the #hash or query while you work (tabs, "#" links, step state).
   // That is the same document; a real navigation clears this script's scan anyway,
@@ -920,8 +929,167 @@
   // (ADP's sdf modal) that draws one in its shadow root around the element.
   function dialogOf(el) {
     for(let node=el;node && node!==document.body;node=upDeep(node))
-      if(node.matches?.('[role="dialog"],[aria-modal="true"],dialog') || node.shadowRoot?.querySelector('[role="dialog"],[aria-modal="true"]'))return node;
+      if(node.matches?.('[role="dialog"],[aria-modal="true"],dialog,[data-sdf-modal],sdf-focus-pane') || node.shadowRoot?.querySelector('[role="dialog"],[aria-modal="true"]'))return node;
     return null;
+  }
+  // ---------- ADP's own dropdown (State / Territory once the country is the United States) ----------
+  // <wfn-dropdown-list> around <sdf-select-simple>: a box that opens a floating pane with a Filter
+  // box and <sdf-select-item role="option" value="CA">CA - California</sdf-select-item> rows, some of
+  // it inside shadow roots, where nothing else here looks. Read and filled as one question.
+  const SDF_SELECT='wfn-dropdown-list,sdf-select-simple,sdf-select';
+  // Every element matching inside one element, its shadow roots and theirs included.
+  function insideAll(host,selector) {
+    const found=[];
+    for(const root of [host,host.shadowRoot].filter(Boolean)) {
+      found.push(...root.querySelectorAll(selector));
+      for(const el of root.querySelectorAll('*'))if(el.shadowRoot)found.push(...insideAll({querySelectorAll:()=>[],shadowRoot:el.shadowRoot},selector));
+    }
+    return [...new Set(found)];
+  }
+  // The dropdown an element belongs to (the outermost one), across shadow roots, or null.
+  function sdfHostOf(el) {
+    let host=null;
+    for(let node=el;node;node=upDeep(node))if(node.matches?.(SDF_SELECT))host=node;
+    return host;
+  }
+  const sdfHosts=()=>[...new Set(deepAll(SDF_SELECT).map(sdfHostOf))].filter(host=>visible(host) || insideAll(host,'*').some(visible));
+  const sdfName=item=>text(item) || item.getAttribute('aria-label') || '';
+  // myjobs.adp.com writes each row twice: <sdf-select-item> children of the dropdown, never shown,
+  // that it copies from (a click on one does nothing, and it never says it is selected), and the
+  // rows it draws in its pane. The drawn ones count; the hidden ones only until those exist.
+  // workforcenow.adp.com moves an open list out of its dropdown to the end of the page
+  // (<sdf-floating-pane-portal>): read as part of the dropdown being filled, only while it is.
+  let sdfFilling=null;
+  const sdfPortals=()=>deepAll('sdf-floating-pane-portal').filter(portal=>insideAll(portal,'sdf-select-item,[role="listbox"]').some(visible));
+  const sdfParts=(host,selector)=>[...new Set([...insideAll(host,selector),...(sdfFilling===host?sdfPortals().flatMap(portal=>insideAll(portal,selector)):[])])];
+  const sdfItems=host=>{
+    const all=sdfParts(host,'sdf-select-item,[role="option"]').filter(item=>sdfName(item) && item.getAttribute('aria-disabled')!=='true' && !item.hasAttribute('disabled'));
+    const drawn=all.filter(inPane);
+    return drawn.length?drawn:all;
+  };
+  // A list that adds its rows as you scroll starts with about 20: never taken as all there is.
+  const SDF_PAGE=20;
+  // The box that opens the list: never a part of the floating pane itself.
+  const inPane=el=>{for(let node=el;node;node=upDeep(node))if(node.matches?.('sdf-floating-pane,[role="listbox"]'))return true;return false;};
+  const sdfTrigger=host=>{
+    const parts=selector=>insideAll(host,selector).filter(el=>visible(el) && !inPane(el));
+    return parts('.trigger-button,[part~="frame"]')[0] || parts('[role="combobox"],[aria-haspopup]')[0] || parts('button,[role="button"]')[0] || parts('[tabindex="0"]')[0] || parts('sdf-select-simple,sdf-select')[0] || host;
+  };
+  // The choice it shows, or ''.
+  function sdfValue(host) {
+    const items=sdfItems(host),said=value=>/^[\s\-–—]*$/.test(value) || placeholderText.test(value)?'':value;
+    const chosen=items.find(item=>item.getAttribute('aria-selected')==='true');
+    if(chosen)return said(sdfName(chosen));
+    // Its own box says what is chosen, also when that row is not in the part of the list drawn now.
+    const label=insideAll(host,'#selected-label,[part~="selected-label"]')[0];
+    if(label)return said(text(label));
+    if(items.length)return '';
+    const trigger=sdfTrigger(host),shown=trigger===host?'':text(trigger);
+    return placeholderText.test(shown)?'':shown;
+  }
+  // The option an answer means: its whole text, its code ("CA"), or its name without the code
+  // ("California", and "Virginia" is never "WV - West Virginia"); else the usual matching.
+  function sdfExact(items,answer) {
+    const bare=item=>normalized(sdfName(item).replace(/^[A-Z]{2,3}\s*[-–—]\s*/,''));
+    const exactly=value=>{const key=normalized(value);const hits=key?items.filter(item=>[normalized(sdfName(item)),bare(item),normalized(item.getAttribute('value'))].includes(key)):[];return hits.length===1?hits[0]:null;};
+    const whole=exactly(answer);
+    if(whole)return whole;
+    const parts=String(answer || '').split(',').slice(1).map(exactly).filter(Boolean);
+    if(parts.length===1)return parts[0];
+    // A phone type: a mobile is a "Cell" here.
+    if(/^(?:mobile|cell|cellular)(?: phone)?$/i.test(String(answer || '').trim())) {
+      const cell=items.filter(item=>/^(?:mobile|cell|cellular)(?: phone)?$/i.test(sdfName(item)));
+      if(cell.length===1)return cell[0];
+    }
+    return null;
+  }
+  function sdfOption(items,answer,field) {
+    const item=sdfExact(items,answer);
+    if(item)return {item};
+    const found=closestOption(items.map(sdfName),String(answer ?? ''),field);
+    return found.match?{item:items.find(item=>sdfName(item)===found.match)}:{candidates:found.candidates || []};
+  }
+  // The answer's row in a list that is not all drawn: typed into the list's own filter, else
+  // scrolled to the end for more rows until it appears or no more come.
+  async function sdfSeek(host,answer,ensure) {
+    const found=()=>sdfExact(sdfItems(host),answer);
+    if(found())return;
+    const filter=sdfParts(host,'input').find(el=>inPane(el) && visible(el) && !/^(?:checkbox|radio|hidden)$/.test(el.type));
+    if(filter) {
+      for(const query of [...new Set(String(answer ?? '').split(',').map(part=>part.trim()).filter(Boolean).reverse())]) {
+        setValue(filter,query);
+        if(await waitFor(found,1500))return;
+        ensure();
+      }
+      setValue(filter,'');
+      await pause(300);
+    }
+    const until=Date.now()+20_000;
+    for(let quiet=0;quiet<2 && Date.now()<until && !found();) {
+      const rows=sdfItems(host).filter(visible),count=rows.length;
+      // Fewer than one page of rows is the whole list.
+      if(count<SDF_PAGE)return;
+      rows.at(-1).scrollIntoView({block:'end'});
+      for(let node=rows.at(-1);node && node!==host;node=node.assignedSlot || upDeep(node)) {
+        if(node.scrollHeight>node.clientHeight+4)node.scrollTop=node.scrollHeight;
+        if(node.matches?.('.list,[role="listbox"],sdf-floating-pane'))node.dispatchEvent(new Event('scroll',{bubbles:true,composed:true}));
+      }
+      quiet=await waitFor(()=>sdfItems(host).length>count,1000)?0:quiet+1;
+      ensure();
+    }
+  }
+  async function fillSdfSelect(entry,answer,ensure) {
+    // A list another dropdown left open would be taken for this one's.
+    for(const portal of sdfPortals()) {
+      const box=insideAll(portal,'input').find(visible) || insideAll(portal,'[role="option"]')[0];
+      if(box)for(const type of ['keydown','keyup'])box.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,composed:true}));
+    }
+    await waitFor(()=>!sdfPortals().length,2500);
+    sdfFilling=entry.el;
+    try {await chooseSdfOption(entry,answer,ensure);} finally {sdfFilling=null;}
+  }
+  async function chooseSdfOption(entry,answer,ensure) {
+    const {el:host,field}=entry,want=[].concat(answer)[0];
+    ensure();
+    const shown=()=>sdfItems(host).filter(visible);
+    const trigger=sdfTrigger(host);
+    // The box itself says whether its list is open; the rows can still show while it closes.
+    const isOpen=()=>{const said=trigger.getAttribute('aria-expanded');return said==='true' || said!=='false' && shown().length>0;};
+    // Left open, the list would cover the boxes and buttons below it.
+    const close=async chosen=>{
+      // A choice closes it by itself, over about a second.
+      if(await waitFor(()=>!isOpen(),chosen?2500:40))return;
+      const filter=sdfParts(host,'input').find(visible) || trigger;
+      for(const type of ['keydown','keyup'])filter.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,composed:true}));
+      if(!await waitFor(()=>!isOpen(),2500)){clickChoice(trigger);await waitFor(()=>!isOpen(),600);}
+    };
+    if(!shown().length) {
+      trigger.scrollIntoView({block:'center'});focusControl(trigger);
+      for(const open of [()=>clickChoice(trigger),()=>{pressControl(trigger);clickChoice(trigger);},()=>arrowDown(trigger)]) {
+        open();
+        if(await waitFor(()=>shown().length,1200))break;
+      }
+    }
+    ensure();
+    await sdfSeek(host,want,ensure);
+    const items=sdfItems(host);
+    if(!items.length){await close();throw new Error('This dropdown did not open. Choose it manually.');}
+    const {item,candidates}=sdfOption(items,want,field);
+    if(!item) {
+      const offered=candidates.length?candidates:items.map(sdfName);
+      await close();
+      throw choiceError('No option matches this answer. Choose it manually.',offered,String(want ?? ''));
+    }
+    const name=sdfName(item),holds=()=>normalized(sdfValue(host))===normalized(name);
+    if(!holds()) {
+      item.scrollIntoView({block:'nearest'});
+      clickChoice(item);
+      if(!await waitFor(holds,1500) && item.isConnected && visible(item)){pressButton(item);await waitFor(holds,1500);}
+    }
+    await close(true);
+    ensure();
+    if(!holds())throw new Error('The dropdown did not keep this choice. Choose it manually.');
+    blurControl(trigger);
   }
   function scan() {
     scanned = new Map();scanUrl = location.href;scanId = crypto.randomUUID();
@@ -1020,7 +1188,7 @@
     for (const el of scope.querySelectorAll(scanSelector)) {
       const custom=el.getAttribute('role')==='combobox' || el.hasAttribute('aria-autocomplete') || workdayPrompt(el);
       if (el.matches('input') && validationOnly(el) && el.parentElement?.querySelector(listboxButton)) continue;
-      if (selectShadow(el)) continue;
+      if (selectShadow(el) || sdfHostOf(el)) continue;
       if (handled.has(el) || siteFurniture(el) || trapField(el) || el.disabled || el.getAttribute('aria-disabled')==='true' || el.readOnly && !custom || el.closest(popupSelector)) continue;
       const role=el.getAttribute('role') || '',native=el.matches('input,select,textarea');
       // Only the outermost editable box is the field; its paragraphs are editable too.
@@ -1044,12 +1212,12 @@
         let members=box?[...box.querySelectorAll(ariaChoices)].filter(same):[];
         for (let node=el.parentElement,depth=0;members.length<2 && node && depth<3 && node!==scope;node=node.parentElement,depth++)members=[...node.querySelectorAll(ariaChoices)].filter(same);
         if (!members.includes(el)) members=[el];
-        add(el,type,members,members.map(m=>ariaName(m) || text(m)));
+        add(el,type,members,members.map(m=>ariaName(m) || choiceName(m)));
         continue;
       }
       if (el.getAttribute('role') === 'radiogroup') {
         const members = [...el.querySelectorAll('[role="radio"]')];
-        if (members.length) add(el,'radio',members,members.map(text));
+        if (members.length) add(el,'radio',members,members.map(choiceName));
         continue;
       }
       // The hidden checkbox behind button choices (Ashby's Yes / No) is read through its buttons.
@@ -1095,6 +1263,18 @@
     // roots, where the page itself shows none: read there, the same way, only when the page
     // gave no questions at all.
     if (!fields.length) for (const shadow of openShadowRoots()) readScope(shadow);
+    for (const host of sdfHosts()) {
+      const off=host.getAttribute('disabled');
+      if (handled.has(host) || siteFurniture(host) || off!==null && off!=='false') continue;
+      const options=[...new Set(sdfItems(host).map(sdfName))];
+      add(host,'combobox',[host],options);
+      const field=fields.at(-1);
+      Object.assign(field,{controlKind:'sdf-select',allowFreeText:false,answered:!!sdfValue(host),preset:false,answerFormat:'single',optionsStatus:'complete'});
+      if(/^(?:true|required)?$/.test(host.getAttribute('required') ?? 'false'))field.required=true;
+      // A list drawn only once it opens, one that may still add rows, or a very long one: answered
+      // as text, then matched.
+      if(!options.length || options.length>=SDF_PAGE)Object.assign(field,{options:[],answerFormat:'text',fillMode:'local',optionsStatus:'not-applicable'});
+    }
     for (const block of root.querySelectorAll('.ashby-application-form-field-entry, fieldset, [role="group"]')) {
       const members = [...block.querySelectorAll('button[data-option]')].filter(visible);
       if (members.length && !members.some(m => handled.has(m))) {
@@ -1107,7 +1287,7 @@
     // Dropdowns drawn as a plain button that opens a floating menu (Gem's "Please select").
     // A button found once is remembered, so it is still read after a choice replaces its text.
     for (const button of root.querySelectorAll('button,[role="button"][aria-haspopup]')) {
-      if (handled.has(button) || !visible(button) || button.disabled || siteFurniture(button) || button.closest(popupSelector)) continue;
+      if (handled.has(button) || sdfHostOf(button) || !visible(button) || button.disabled || siteFurniture(button) || button.closest(popupSelector)) continue;
       const popup=button.getAttribute('aria-haspopup');
       if (!button.hasAttribute('data-resume-apply-menu') && !placeholderText.test(text(button)) && !['listbox','menu'].includes(popup) && !(popup==='true' && shadowSelectOf(button))) continue;
       const beside=button.parentElement?.querySelector('input:not([type="hidden"]),select,textarea');
@@ -1233,7 +1413,7 @@
     const unread=[];
     const note=(el,reason)=>{if(unread.length<12)unread.push({label:name(el),control:(el.tagName || '').toLowerCase(),type:el.getAttribute?.('role') || el.type || '',reason});};
     for(const el of document.querySelectorAll(questionControls)) {
-      if(read.has(el) || handled.has(el) || inside(el))continue;
+      if(read.has(el) || handled.has(el) || inside(el) || sdfHostOf(el))continue;
       // Not questions: site search and newsletter boxes, honeypots, and the inside of an open
       // menu (which is read as part of the field that opens it).
       if(siteFurniture(el) || trapField(el) || el.closest(popupSelector))continue;
@@ -1247,7 +1427,7 @@
     // form built that way looks empty. Saying so beats filling nothing without a word.
     const shadowRoots=openShadowRoots();
     for(const shadow of shadowRoots)for(const el of shadow.querySelectorAll(questionControls)) {
-      if(read.has(el) || handled.has(el) || el.disabled || el.type==='hidden')continue;
+      if(read.has(el) || handled.has(el) || el.disabled || el.type==='hidden' || sdfHostOf(el))continue;
       note(el,'inside a web component (shadow DOM)');
     }
     if(unread.length)console.warn('[Resume Apply] questions on this page that were not read:',unread);
@@ -1362,6 +1542,7 @@
         field.optionsStatus=field.options.length?'complete':'unavailable';continue;
       }
       if(field.type!=='combobox' || field.answerFormat==='text')continue;
+      if(field.controlKind==='sdf-select'){field.options=[...new Set(sdfItems(el).map(sdfName))];field.optionsStatus=field.options.length?'complete':'unavailable';continue;}
       const input=comboInput(el),trigger=input || el.querySelector('button[aria-haspopup="listbox"],button[aria-expanded]') || el;
       const labels=new Set(),positions=new Map();let complete=true,attemptedSubmit=false;
       const preventSubmit=event=>{if(userSubmit(event))return;attemptedSubmit=true;event.preventDefault();event.stopImmediatePropagation();};
@@ -1858,6 +2039,7 @@
     if(!entry || !entry.el.isConnected)return false;
     const {el,members,field}=entry,answers=[].concat(item.answer);
     if(field.type==='file')return true;
+    if(field.controlKind==='sdf-select')return !!sdfValue(el);
     if(field.type==='combobox') {
       const input=comboInput(el);
       if(menuButton(el))return !!menuButtonValue(el);
@@ -1889,6 +2071,8 @@
     } else if(field.type==='select' || field.type==='multiselect') {
       const chosen=[...el.selectedOptions].filter(option=>option.value && !option.disabled).map(text);
       value=field.type==='multiselect'?chosen:chosen[0];
+    } else if(field.controlKind==='sdf-select') {
+      value=sdfValue(el);
     } else if(field.type==='combobox') {
       const input=comboInput(el);
       if(field.answerFormat==='multiple') {
@@ -1951,7 +2135,9 @@
       // Earlier answers can come from a previous scan that already read this control.
       for(const name of ['answerFormat','fillMode'])if(item[name]!==undefined)field[name]=item[name];
         if (!['radio','checkbox'].includes(field.type) && !sameQuestion(label(el),entry.label)) throw new Error('Question changed. Rescan.');
-        if(field.type==='combobox') {
+        if(field.controlKind==='sdf-select') {
+          await fillSdfSelect(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');});
+        } else if(field.type==='combobox') {
           await fillCombo(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');},item);
         } else if(field.type==='file') {
           // Only the job's own exported resume, as DOCX or PDF.
@@ -1964,6 +2150,8 @@
           if(accept.length && !accept.some(value=>[extension,mime,'application/*','*/*'].includes(value)))throw new Error(`This upload field does not accept ${extension.slice(1).toUpperCase()}. Choose a file manually.`);
           const bytes=Uint8Array.from(atob(item.file.base64),char=>char.charCodeAt(0));
           entry.uploadArea=entry.uploadBox || box.closest('.file-upload,[role="group"],fieldset,.form-group') || box.parentElement;
+          // Bars on the page before the file goes in (a form's step tracker) are not the upload's.
+          entry.barsBefore=new Set([...document.querySelectorAll(PROGRESS_BAR)].filter(visible).map(barKind));
           const transfer=new DataTransfer();transfer.items.add(new File([bytes],fileName,{type:mime}));
           box.files=transfer.files;box.dispatchEvent(new Event('input',{bubbles:true}));box.dispatchEvent(new Event('change',{bubbles:true}));
           // A site may take the file and empty its box at once (Workday does): whether it kept
@@ -2018,6 +2206,12 @@
           // A date box takes the date in the way it shows it (its mm/dd/yyyy placeholder).
           const dated=dateBoxFormat(el)?dateAnswer(String(item.answer),dateBoxFormat(el)):null;
           let typed=monthName>=0 && /^[a-z]/i.test(String(item.answer).trim())?String(monthName+1):dated?dated.text:String(item.answer);
+          // The page prints the currency sign before the box (ADP's desired salary) and takes only
+          // the number: "$140,000" is refused there.
+          if(/^[$€£]$/.test(text(el.previousElementSibling))) {
+            const numbers=typed.match(/\d[\d,]*(?:\.\d+)?/g) || [];
+            if(numbers.length===1 && !/\d\s*[km]\b/i.test(typed))typed=numbers[0].replace(/,|\.0+$/g,'');
+          }
           // Refused although it already reads the same: emptied first, so typing it is a change.
           if(item.reselect && String(el.value)===typed)setValue(el,'');
           focusControl(el);setValue(el,typed);blurControl(el);
@@ -2050,9 +2244,11 @@
   async function fill(items) {
     if (!samePage()) throw new Error('The application page changed. Scan and review again.');
     const errors=new Map(),tries=new Map(),lastShown=new Map();
+    const at=haltCount,going=()=>{if(at!==haltCount)throw new Error(STOPPED);};
     // Each try's outcome is kept for the issue log: a first try that worked and a second that
     // failed reads very differently from two failures.
     const attempt=async item=>{
+      going();
       const log=tries.get(item) || [];tries.set(item,log);
       try{await fillOne(item);errors.delete(item);log.push('filled');}
       catch(error){errors.set(item,error);log.push(String(error.message || error).slice(0,200));if(error.shown)lastShown.set(item,error);}
@@ -2119,16 +2315,20 @@
     return box;
   }
   // Attaching a file only starts the upload. Wait for the site to finish it.
+  const PROGRESS_BAR='[role="progressbar"],progress,[class*="progress" i]';
+  // What kind of bar it is, the same after the page draws it again.
+  const barKind=bar=>`${bar.tagName}|${bar.id}|${bar.getAttribute('class') || ''}`;
   async function uploadFinished(id,ms=45000) {
     const entry=scanned.get(id);
     if(!entry)return {status:'failed',message:'The upload field changed. Check it on the form.'};
     // The file that went in (resume.docx or resume.pdf), as the site will show its name.
     const fileName=entry.uploadName || 'resume.docx', NAMED=new RegExp(`\\b${fileName.replace('.','\\.')}\\b`,'i');
     const area=()=>entry.uploadArea?.isConnected?entry.uploadArea:document.body;
-    const progress='[role="progressbar"],progress,[class*="progress" i]';
     // A page-wide search also finds bars that have nothing to do with the upload, such as
     // Workday's step tracker, so a file the site lists as uploaded settles it.
-    const busy=()=>[...area().querySelectorAll(progress)].some(visible);
+    // So are bars that were there before the file went in: ADP replaces its upload box once it has
+    // the file, and the step tracker left on the page then looked like an upload that never ended.
+    const busy=()=>[...area().querySelectorAll(PROGRESS_BAR)].some(bar=>visible(bar) && !entry.barsBefore?.has(barKind(bar)));
     // Workday lists the uploaded file apart from its drop zone (file-upload-item): first as
     // uploading, then as "Successfully Uploaded!".
     const listed=()=>[...document.querySelectorAll('[data-automation-id*="file-upload" i],[data-automation-id*="fileUpload" i]')]
@@ -2393,6 +2593,9 @@
     const onScreen=el=>{const box=el.getBoundingClientRect();return visible(el) && box.width>30 && box.height>30 && box.bottom>0 && box.right>0;};
     const captcha='iframe[src*="recaptcha/api2/bframe"],iframe[src*="recaptcha/enterprise/bframe"],iframe[src*="recaptcha/api2/anchor"]:not([src*="size=invisible"]),iframe[src*="recaptcha/enterprise/anchor"]:not([src*="size=invisible"]),iframe[src*="hcaptcha.com"],iframe[src*="challenges.cloudflare.com"]';
     if([...document.querySelectorAll(captcha)].some(onScreen))return {kind:'captcha',message:'Solve the CAPTCHA on the page. Auto-fill will continue by itself.'};
+    if(policyDialog())return {kind:'policy-consent',message:'The site shows a consent notice. Accept it on the page. Auto-fill will continue by itself.'};
+    // Before the sign-in checks: ADP keeps its "Tell us about yourself" form behind this choice.
+    if(codeChannel())return {kind:'code-channel',message:'The site asks where to send a code. Choose Email on the page. Auto-fill will continue by itself.'};
     // A sign-in screen: a password box with little else to fill. A long form that also asks for
     // a password (account creation inside the application, iCIMS after you signed in) is not one.
     if([...document.querySelectorAll('input[type="password"]')].some(visible)) {
@@ -2402,31 +2605,82 @@
     // A sign-in that asks for the email first and the password on the next page (iCIMS).
     if(guestOnly())return {kind:'login',message:'This site asks how to apply. Auto-fill takes the way without an account.'};
     if(emailFirst() || revealSignIn())return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
-    if(codeChannel())return {kind:'code-channel',message:'The site asks where to send a code. Choose Email on the page. Auto-fill will continue by itself.'};
     if(codeBoxes().length)return {kind:'verification-code',message:'Enter the code the site sent you. Auto-fill will continue by itself.'};
     return null;
+  }
+  // ADP sometimes opens a consent or privacy notice over the form, with a Consent (Agree, Accept)
+  // button. Consents are agreed to. Only a dialog that talks about one, never the cookie banner.
+  const POLICY_BUTTON=/^(?:(?:yes,? )?i )?(?:consent|agree|accept)(?: (?:to )?(?:the |all )?(?:terms|policy|privacy policy|terms (?:and|&) conditions))?(?: (?:and|&) (?:continue|proceed))?$/i;
+  const overlayOf=el=>{
+    const known=dialogOf(el);
+    if(known)return known;
+    for(let node=el;node && node!==document.body;node=upDeep(node))if(/-/.test(node.tagName) && /pane|modal|dialog|drawer|slide/i.test(node.tagName))return node;
+    return null;
+  };
+  function policyDialog() {
+    if(!/(^|\.)adp\.com$/.test(location.hostname))return null;
+    for(const button of deepAll('sdf-button,button,[role="button"],input[type="button"],input[type="submit"]')) {
+      if(!visible(button) || !POLICY_BUTTON.test(buttonName(button)) || button.closest('[id*="cookie" i],[class*="cookie" i],[id*="onetrust" i],[class*="onetrust" i]'))continue;
+      const area=overlayOf(button);
+      if(!area)continue;
+      const said=[text(area),...insideAll(area,'p,div,span,label,h1,h2,h3').slice(0,60).map(text)].join(' ');
+      if(/consent|privacy|polic(?:y|ies)|terms|notice|agreement|personal (?:data|information)/i.test(said.replace(buttonName(button),' ')))return {button,area};
+    }
+    return null;
+  }
+  // Ticks the notice's own consent box where it has one, then presses its button. {accepted, button}.
+  async function acceptPolicy() {
+    let found=policyDialog();
+    if(!found)return {accepted:false};
+    const name=buttonName(found.button);
+    const isOff=el=>el.disabled || el.hasAttribute('disabled') && el.getAttribute('disabled')!=='false' || el.getAttribute('aria-disabled')==='true';
+    // Some notices turn their button on only once they were read to the end.
+    for(const el of [found.area,...insideAll(found.area,'*')])if(el.scrollHeight>el.clientHeight+20 && /auto|scroll/.test(getComputedStyle(el).overflowY)){el.scrollTop=el.scrollHeight;el.dispatchEvent(new Event('scroll',{bubbles:true}));}
+    for(const box of insideAll(found.area,'input[type="checkbox"]'))if(!box.checked && !box.disabled && /agree|accept|terms|privacy|consent|read/i.test(`${box.name} ${box.id} ${label(box)}`))clickChoice(box);
+    for(let wait=0;wait<10 && isOff(found.button);wait++){await pause(300);found=policyDialog() || found;}
+    if(isOff(found.button))return {accepted:false,button:name,message:'The consent button stayed greyed out.'};
+    clickChoice(found.button);
+    if(!await waitFor(()=>!policyDialog(),4000)){const still=policyDialog();if(still)pressButton(still.button);await waitFor(()=>!policyDialog(),3000);}
+    return {accepted:!policyDialog(),button:name};
   }
   // A page that asks where to send a code (ADP: email or text to the mobile). Email is always the
   // one taken: the code is read from Gmail, never from a phone. Only a page that offers both an
   // email way and a phone way, as radio buttons or as buttons, counts.
   const CHANNEL_PAGE=/get your (?:verification |security |one[- ]time )?code|(?:how|where) (?:would|do|should|can) (?:you|we) (?:like (?:to |us to )?|want (?:to |us to )?)?(?:receive|get|send|deliver|verify)|(?:send|receive|deliver|get|text|email) (?:the |your |a |my |this )?(?:verification |security |one[- ]time |access )?(?:code|passcode|pin)\b[^.]{0,30}\b(?:to|by|via|using)\b|verification (?:method|option)s?|(?:choose|select|pick) (?:a |an |how |where |the |one )?[^.]{0,40}(?:code|verif)/i;
   const EMAIL_WAY=/e-?mail|@/i, PHONE_WAY=/\b(?:text|sms|phone|mobile|call|voice|cell)\b|\*{2,}[\s-]*\d{2,4}\b/i;
-  const contactFree=name=>String(name || '').replace(/\S+@\S+/g,'(email)').replace(/[*xX•]{2,}[\s\d()*xX•-]*\d{2,4}/g,'(phone)').replace(/\s+/g,' ').trim().slice(0,80);
+  // A phone number written out ("(415) 555-0100", "+1 415-555-0100"), or with its digits hidden:
+  // ADP's two choices are the number and the address themselves, with no word beside them.
+  const PHONE_NUMBER=/(?:\+?\d{1,3}[\s.-]?)?\(?[\dxX*•]{3}\)?[\s.-]?[\dxX*•]{3}[\s.-]?[\dxX*•]{2,4}(?!\w)/;
+  // Which way a choice is: 'email', 'phone' or ''. Its words decide; its id (ADP's
+  // emailIdentifierId, phoneIdentifierId) only where they say neither.
+  function channelWay(el,name) {
+    const bare=String(name || '').replace(/\S+@\S+/g,' ');
+    const email=EMAIL_WAY.test(name), phone=PHONE_WAY.test(bare) || PHONE_NUMBER.test(bare);
+    if(email!==phone)return email?'email':'phone';
+    if(email)return '';
+    const own=[el.id,el.getAttribute('name'),el.getAttribute('value')].join(' ');
+    const ownEmail=/e-?mail/i.test(own), ownPhone=/phone|mobile|sms/i.test(own);
+    return ownEmail!==ownPhone?(ownEmail?'email':'phone'):'';
+  }
+  const contactFree=name=>String(name || '').replace(/\S+@\S+/g,'(email)').replace(new RegExp(PHONE_NUMBER.source,'g'),'(phone)').replace(/[*xX•]{2,}[\s\d()*xX•-]*\d{2,4}/g,'(phone)').replace(/\s+/g,' ').trim().slice(0,80);
   function codeChannel() {
     const said=deepText();
     if(!CHANNEL_PAGE.test(said) || !/\b(?:code|passcode|one[- ]time|verif\w*)\b/i.test(said))return null;
-    // A radio drawn inside a web component (sdf-radio) is taken as the component itself, once.
-    const radioHost=el=>{const host=el.getRootNode?.()?.host;return host && /radio/i.test(host.tagName + ' ' + (host.getAttribute('role') || ''))?host:null;};
-    const radioEls=[...new Set(deepAll('input[type="radio"],[role="radio"],sdf-radio').map(el=>radioHost(el) || el))];
+    // A radio drawn inside a web component (ADP's sdf-radio, wfn-radio-button) is taken as the
+    // component itself, once. A component holding the whole group is not a choice.
+    const radioHost=el=>{const host=el.getRootNode?.()?.host;return host && /radio(?!-?group)/i.test(host.tagName + ' ' + (host.getAttribute('role') || ''))?host:null;};
+    const radioEls=[...new Set(deepAll('input[type="radio"],[role="radio"],sdf-radio,sdf-radio-button,wfn-radio,wfn-radio-button').map(el=>radioHost(el) || el))];
     const radios=radioEls.filter(el=>!radioEls.some(other=>other!==el && other.contains(el))).map(el=>{
       const box=el.labels?.[0] || el.closest('label') || (el.matches('input')?el.parentElement:el);
-      return {el,kind:'radio',name:text(box) || el.getAttribute('label') || el.value || el.getAttribute('aria-label') || '',shown:visible(el) || visible(box)};
+      // A component drawn as display:contents has no box of its own: what is inside it shows.
+      const inside=[...el.children,...(el.shadowRoot?el.shadowRoot.querySelectorAll('*'):[])];
+      return {el,kind:'radio',name:text(box) || el.getAttribute('label') || el.value || el.getAttribute('aria-label') || text(el.shadowRoot?.querySelector('label')) || '',shown:visible(el) || visible(box) || inside.some(visible)};
     }).filter(item=>item.shown && !item.el.disabled && item.el.getAttribute('aria-disabled')!=='true');
     const buttons=deepAll('button,[role="button"],a[href],a[role="link"]').filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true')
       .map(el=>({el,kind:'button',name:buttonName(el)})).filter(item=>item.name.length<=80 && !/sign (?:in|up)|log ?in|google|linkedin|facebook|apple|indeed/i.test(item.name));
     for(const set of [radios,buttons]) {
-      const email=set.filter(item=>EMAIL_WAY.test(item.name) && !PHONE_WAY.test(item.name.replace(/\S+@\S+/g,'')));
-      const phone=set.filter(item=>PHONE_WAY.test(item.name) && !EMAIL_WAY.test(item.name));
+      const email=set.filter(item=>channelWay(item.el,item.name)==='email');
+      const phone=set.filter(item=>channelWay(item.el,item.name)==='phone');
       if(email.length===1 && phone.length)return email[0];
     }
     return null;
@@ -2439,21 +2693,40 @@
     const email=codeChannel();
     if(!email)return {picked:false,message:'This page does not ask where to send a code.'};
     const name=contactFree(email.name);
-    clickChoice(email.el);
-    if(email.kind==='button')return {picked:true,sent:true,name};
-    await new Promise(resolve=>setTimeout(resolve,500));
-    const inner=email.el.shadowRoot?.querySelector('input[type="radio"]');
-    const kept=email.el.matches('input')?email.el.checked:email.el.checked===true || inner?.checked===true || email.el.getAttribute('aria-checked')==='true' || (email.el.checked===undefined && !inner && email.el.getAttribute('aria-checked')!=='false');
-    if(!kept)return {picked:false,message:'The page did not keep the email choice.'};
+    if(email.kind==='button'){clickChoice(email.el);return {picked:true,sent:true,name};}
+    // The radio itself, inside a web component where it is drawn in one: its click comes out to
+    // the component too, so whichever of them listens hears it.
+    const innerOf=el=>el.matches('input')?null:el.shadowRoot?.querySelector('input[type="radio"],[role="radio"]') || el.querySelector('input[type="radio"],[role="radio"]');
+    const isOff=el=>el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled')==='true';
+    // true, false, or null where nothing on the page says (the page holds it out of sight).
+    const chosen=()=>{
+      const parts=[email.el,innerOf(email.el)].filter(Boolean);
+      if(parts.some(el=>el.checked===true || el.getAttribute('aria-checked')==='true'))return true;
+      return parts.some(el=>el.checked===false || el.getAttribute('aria-checked')==='false')?false:null;
+    };
+    clickChoice(innerOf(email.el) || email.el);
+    await pause(500);
+    if(chosen()===false){clickChoice(email.el);await pause(400);}
+    if(chosen()===false){pressButton(email.el);await pause(400);}
+    if(chosen()===false)return {picked:false,message:'The page did not keep the email choice.'};
     // The choice's dialog (ADP keeps "Continue" of the form behind it on the page), else its form.
     const dialog=dialogOf(email.el), area=dialog || email.el.closest('form') || document.body;
-    const usable=[...area.querySelectorAll('button,[role="button"],input[type="submit"]'),...(area.shadowRoot?[...area.shadowRoot.querySelectorAll('button,[role="button"]')]:[])]
-      .filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true');
-    const send=usable.find(el=>/^send|^get (?:the |a )?code$/i.test(buttonName(el)) && SEND_CODE_BUTTON.test(buttonName(el)))
-      || (area!==document.body?usable.find(el=>SEND_CODE_BUTTON.test(buttonName(el)) && (dialog || !/^submit$/i.test(buttonName(el)))):null);
+    const findSend=()=>{
+      const usable=[...area.querySelectorAll('button,[role="button"],sdf-button,input[type="submit"]'),...(area.shadowRoot?[...area.shadowRoot.querySelectorAll('button,[role="button"],sdf-button')]:[])]
+        .filter(el=>visible(el) && !isOff(el));
+      return usable.find(el=>/^send|^get (?:the |a )?code$/i.test(buttonName(el)) && SEND_CODE_BUTTON.test(buttonName(el)))
+        || (area!==document.body?usable.find(el=>SEND_CODE_BUTTON.test(buttonName(el)) && (dialog || !/^submit$/i.test(buttonName(el)))):null);
+    };
+    // Send may stay greyed out for a moment after the choice.
+    let send=findSend();
+    for(let wait=0;!send && wait<10;wait++){await pause(300);send=findSend();}
     if(!send)return {picked:true,sent:false,name};
     const button=buttonName(send);
     clickChoice(send);
+    // The choice gives way to the code box. Given time to; a button that only takes a real press
+    // is then pressed once more.
+    const gone=async()=>{for(let wait=0;wait<16;wait++){await pause(500);if(!codeChannel())return true;}return false;};
+    if(!await gone()){const still=findSend();if(still){pressButton(still);await gone();}}
     return {picked:true,sent:true,name,button};
   }
   // The boxes a page is waiting for an emailed code in - empty only, so a code already typed is
@@ -2632,12 +2905,12 @@
       if(option) {other.value=option.value;other.dispatchEvent(new Event('change',{bubbles:true}));}
     }
     let button=null;
-    for(let i=0;i<40 && !(button=acceptButton());i++)await new Promise(resolve=>setTimeout(resolve,150));
+    for(let i=0;i<40 && !(button=acceptButton());i++)await pause(150);
     if(!button)return null;
     const clicked=(text(button) || button.value || 'I Accept').replace(/\s+/g,' ').trim();
     // After returning, because the click replaces this page. A plain click: I Accept submits
     // the consent form, which clickChoice would hold back.
-    setTimeout(()=>button.click(),50);
+    soon(()=>button.click());
     return {clicked,url:''};
   }
   async function openApplication(country='') {
@@ -2649,7 +2922,7 @@
       const parts=location.pathname.split('/').filter(Boolean);
       if(parts.length===2) {
         const target=`${location.origin}/${parts.map(encodeURIComponent).join('/')}/application${location.search}`;
-        setTimeout(()=>location.assign(target),50);
+        soon(()=>location.assign(target));
         return {clicked:'Application',url:target};
       }
     }
@@ -2663,6 +2936,9 @@
     // the generated resume (uploaded on the next step) rather than starting from a blank form.
     const wanted=[/^autofill with (?:my )?resume$/i,/^apply(?: now| online| for this (?:job|position|role)(?: online)?| to (?:this )?(?:job|position|role)(?: online)?)?!?$/i,/^(?:start|begin|continue) (?:your |my |the )?application$/i,/^(?:application|apply here)$/i,/^i'?m interested$/i,/^(?:let'?s )?get started$/i,
       /^apply (?:for|to) (?:this|the) (?:job|position|role|opening|opportunity)$/i,/^(?:quick|easy|1-click|one-click) apply$/i,/^apply (?:manually|without (?:an account|signing in|registering)|as (?:a )?guest|with (?:my )?resume|today)$/i,/^(?:continue|proceed) as (?:a )?guest$/i,/^apply to job$/i];
+    // ADP: an application started earlier ("Pending Submission") is gone on with from its posting.
+    // Only there: elsewhere a button so named may be the one that sends the application.
+    if(adapter[1]==='adp' && document.querySelector('#recruitment_jobDescription_complete'))wanted.push(/^(?:complete|finish|resume|continue) (?:your|my) application$/i);
     for(const pattern of wanted) {
       const control=controls.find(el=>pattern.test(name(el)));
       if(!control)continue;
@@ -2671,7 +2947,7 @@
       if(control.matches('a[href]') && /^(?:javascript:|#$)/i.test(control.getAttribute('href') || '') && !control.onclick && control.getAttribute('role')!=='button' && !/apply/i.test(`${control.id} ${control.className}`))continue;
       const clicked=name(control),url=control.matches('a[href]')?control.href:'';
       // After returning, because the click can replace this page.
-      setTimeout(()=>clickChoice(control),50);
+      soon(()=>clickChoice(control));
       return {clicked,url};
     }
     return null;
@@ -2689,7 +2965,7 @@
     if(!button){const off=disabledNext();return off?{disabled:true,name:buttonName(off) || 'Next'}:null;}
     const name=buttonName(button) || 'Next';
     // After returning, because the click can replace this page.
-    setTimeout(()=>button.click(),50);
+    soon(()=>button.click());
     return {clicked:name};
   }
   // The form's final button, used only when "Auto-click Submit" is on. An exact final-action
@@ -2776,7 +3052,7 @@
     const clicked=(text(button) || button.value || 'Submit').replace(/\s+/g,' ').trim();
     const url=location.href;
     // After returning, because the click can replace this page.
-    setTimeout(()=>button.click(),50);
+    soon(()=>button.click());
     return {clicked,before,url};
   }
   async function settled() {
@@ -3091,6 +3367,15 @@
     for (const said of [...spots, top]) {const found = CLOSED.exec(said);if (found) return found[0].trim();}
     return null;
   }
+  // The site knows you already applied to this job (ADP's Apply button reads "Applied"): its own
+  // words, or null. A button or a notice only, never the body of the description.
+  function alreadyApplied() {
+    const named = el => (text(el) || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const button = deepAll('button,[role="button"],sdf-button').find(el => visible(el) && !el.closest('nav,header,footer,[role="tablist"]') && /^(?:already )?applied$/i.test(named(el)));
+    if (button) return named(button);
+    const found = /\byou(?:'ve|’ve| have) already (?:applied|submitted an application)\b|\balready applied (?:to|for) this (?:job|position|role|posting|requisition)\b/i.exec(String(document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 50000));
+    return found ? found[0] : null;
+  }
   // Scan job site (the panel's debug button): everything this frame shows the extension, read
   // without acting on the page. The page report, what the JD reader finds, any blocker or
   // sign-in screen, the buttons and links on show (where Apply was not found), any dialog, and
@@ -3196,5 +3481,5 @@
     if (page.length < 2000 && area !== document.body) page = safeMarkup(document.body, SNAPSHOT_PAGE);
     return {url:location.origin + location.pathname, title:document.title.slice(0, 200), at:new Date().toISOString(), fields, lists, page, version};
   }
-  globalThis.ResumeApplyPage = {version,alive,pageReport,postingGone,postingClosed,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,fieldProblems,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,alive,halt,pageReport,postingGone,postingClosed,alreadyApplied,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,acceptPolicy,fieldProblems,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
 })();

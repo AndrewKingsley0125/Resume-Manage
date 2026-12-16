@@ -317,7 +317,7 @@
   // Progress until Chrome had brought the window forward, and then back to Waiting on You.
   const VIEWING_STEPS = ['focus', 'details'];
   // A step waiting for the browser that will actually take the application further.
-  const pendingWork = job => (job.commands || []).some(command => !VIEWING_STEPS.includes(command.action));
+  const pendingWork = job => (job.commands || []).some(command => !VIEWING_STEPS.includes(command.action) && command.action !== 'stop');
   // A job that did not go through: ended as Failed, or open with its resume step failed.
   const failed = job => job.status === 'completed' ? job.outcome === 'failed' : !!job.failure;
   function jobState(job) {
@@ -510,34 +510,50 @@
   // Beside the buttons while the job works by itself (no step of yours is open): the same
   // turning circle and what it is doing now, so a working card is never still.
   function workingChip(job) {
-    const chip = el('span', 'job-working inline-flex min-w-0 max-w-[210px] items-center gap-1.5 rounded-md bg-lz-info-bg px-2 py-1 text-[11px] font-semibold text-lz-info');
+    const chip = el('span', 'job-working inline-flex min-w-0 shrink max-w-[210px] items-center gap-1.5 rounded-md bg-lz-info-bg px-2 py-1 text-[11px] font-semibold text-lz-info');
     chip.append(spinner(), el('span', 'min-w-0 truncate', headline(job)));
     chip.title = jobState(job)[0];
     return chip;
   }
   // Runs one step on a job, asking first where the step ends or exports something. Resolves
   // true when it was sent, false when you cancelled or it failed. Buttons and drops share it.
-  async function runCommand(given, action) {
+  // `agreed`: you already said so in another question, so it is not asked twice.
+  async function runCommand(given, action, agreed = false) {
     {
       const job = latest(given);
-      if (action === 'complete' && !(await ask(job.exported && !job.failure
+      if (!agreed && action === 'complete' && !(await ask(job.exported && !job.failure
         ? {title:'Complete this application?', subject:jobName(job), message:'Do this after you submitted the application. It moves to Done, and its job tab, ChatGPT tab and Resume Apply window close.', confirmLabel:'Complete', tone:'success'}
         : {title:'Complete without a resume?', subject:jobName(job), message:'It has no exported resume, so it moves to Failed, not Done. Its job tab, ChatGPT tab and Resume Apply window close.', confirmLabel:'Move to Failed', tone:'danger'}))) return false;
-      if (action === 'fail' && !(await ask({title:'Move this application to Failed?', subject:jobName(job), message:'Use this when the application did not go through. Its job tab, ChatGPT tab and Resume Apply window close.', confirmLabel:'Move to Failed', tone:'danger'}))) return false;
+      if (!agreed && action === 'fail' && !(await ask({title:'Move this application to Failed?', subject:jobName(job), message:'Use this when the application did not go through. Its job tab, ChatGPT tab and Resume Apply window close.', confirmLabel:'Move to Failed', tone:'danger'}))) return false;
       if (action === 'confirmResume' && !(await ask({title:'Export this resume?', subject:jobName(job), message:'Exports the resume ChatGPT wrote as PDF and DOCX. Review it first if you have not.', confirmLabel:'Export'}))) return false;
       const active = token;
       try {
         await window.api.extensionCommand({profileId:currentProfile.id,jobId:job.id,action});
         if (active === token) {$('extension-dispatch-status').textContent = `${COMMAND_LABELS[action]} sent to ${jobName(job)}.`;await refreshConnections();}
+        // It is stopping already; where its card goes is asked while it does.
+        if (action === 'stop') stoppedNext(job);
         return true;
       } catch (error) {if (active === token) $('extension-dispatch-status').textContent = error.message;return false;}
     }
   }
+  // After Stop: where the card goes. Nothing is picked for you: closing the question leaves the
+  // job stopped in Needs you, its windows open.
+  async function stoppedNext(given) {
+    const job = latest(given), active = token, sendable = job.exported && !job.failure;
+    const picked = await ask({title:'Stopped. Where should this application go?', subject:jobName(job), cancelLabel:'Leave it here', choices:[
+      {id:'reset', label:'Back to To do', hint:`Starts from the first stage again: its Chrome tabs close and its progress is cleared${job.exported ? ', and its exported resume and JD folder is deleted' : ''}.`},
+      {id:'fail', label:'Failed', hint:'It did not go through. Its Chrome tabs close.', tone:'danger'},
+      ...(sendable ? [{id:'complete', label:'Done', hint:'You submitted it. Its Chrome tabs close.', tone:'success'}] : []),
+    ]});
+    // Another profile was opened meanwhile: the answer is not for what is on screen now.
+    if (!picked || active !== token) return false;
+    return picked === 'reset' ? startOver(job, true) : runCommand(job, picked, true);
+  }
   // Start over: back to To do at stage 1, its Chrome tabs closed and its progress cleared.
-  async function startOver(given) {
+  async function startOver(given, agreed = false) {
     const job = latest(given);
     const files = job.exported ? ' Its exported resume and JD folder is deleted too.' : '';
-    if (!(await ask({title:'Start this application over?', subject:jobName(job), message:`This stops it, closes its Chrome tabs, clears its progress and history, and puts it back in To do.${files}`, confirmLabel:'Start over', tone:'danger'}))) return false;
+    if (!agreed && !(await ask({title:'Start this application over?', subject:jobName(job), message:`This stops it, closes its Chrome tabs, clears its progress and history, and puts it back in To do.${files}`, confirmLabel:'Start over', tone:'danger'}))) return false;
     const active = token;
     try {
       const result = await window.api.extensionReset({profileId:currentProfile.id, jobId:job.id}) || {};
@@ -949,7 +965,7 @@
     const foot = el('div', 'job-card-foot flex h-8 flex-nowrap items-center justify-between gap-x-2 overflow-hidden');
     const changed = lastChange(job);
     foot.append(el('span', 'job-card-updated min-w-0 shrink truncate whitespace-nowrap text-[11px] text-jr-subtlest', changed ? ago(changed) : ''));
-    const actions = el('div', `job-card-actions ml-auto flex flex-none flex-nowrap justify-end gap-1.5 [&_.btn]:min-w-0 ${BUTTONS}`);
+    const actions = el('div', `job-card-actions ml-auto flex min-w-0 max-w-full flex-nowrap justify-end gap-1.5 [&_.btn]:min-w-0 [&_.btn]:flex-none ${BUTTONS}`);
     let steps = 0;
     if (open && window.api && window.api.extensionCommand) {
       const queued = (job.commands || []).map(command => command.action);

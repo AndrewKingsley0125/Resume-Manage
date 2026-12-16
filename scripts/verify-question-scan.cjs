@@ -365,6 +365,138 @@ const cases=[
     fill:`()=>[]`,
     after:`()=>({blocked:ResumeApplyPage.blocker()?.kind||'',put:ResumeApplyPage.fillCode('483920')})`,
     check:result=>{assert.equal(result.after.blocked,'');assert.equal(result.after.put.filled,false);}},
+  // ADP Workforce Now's drawer over "Tell us about yourself" (markup from a saved page): the number
+  // and the address alone, in wfn-radio-button components, and a Send greyed out until one is chosen.
+  ...['shadow','light'].map(drawn=>({name:`ADP's drawer: email is chosen, the code sent and typed, and Verify pressed (${drawn} radios)`,
+    host:'workforcenow.adp.com',
+    html:`<div aria-hidden="true"><label>First Name<input id="guestFirstName"></label><label>Email<input id="guestEmail" name="Email"></label><sdf-button id="behind" role="button">Continue</sdf-button></div>
+      <sdf-focus-pane id="login_view_identifier_dialog" data-sdf-modal=""><div><label class="otpInstructionText">Where would you like to receive a verification code?</label></div>
+      <div><wfn-radio-button id="phoneIdentifierId">(415) 555-0100</wfn-radio-button><wfn-radio-button id="emailIdentifierId">jane.doe@example.com</wfn-radio-button>
+      <div><sdf-button id="recruitment_login_guestLogin" role="button" aria-label="Send" aria-disabled="true">Send</sdf-button></div></div></sdf-focus-pane>`,
+    setup:`window.log=[];const pane=document.querySelector('sdf-focus-pane'), send=document.getElementById('recruitment_login_guestLogin');
+document.getElementById('behind').onclick=()=>log.push('behind');
+for(const radio of document.querySelectorAll('wfn-radio-button')) {
+  if('${drawn}'==='shadow'){radio.attachShadow({mode:'open'}).innerHTML='<label><input type="radio"><slot></slot></label>';radio.shadowRoot.querySelector('input').addEventListener('change',()=>pick(radio));}
+  else radio.addEventListener('click',()=>pick(radio));
+}
+function pick(radio){log.push(radio.id);setTimeout(()=>send.removeAttribute('aria-disabled'),400);}
+send.onclick=()=>{if(send.hasAttribute('aria-disabled'))return;log.push('send');setTimeout(()=>{
+  pane.innerHTML='<label>Verification Code sent to your email address</label><sdf-alert role="alert">If you don\\'t see the code in your inbox, please check your other folders like Spam, Social, Promotions, etc.</sdf-alert><div><input id="oneTimePassWord" aria-label="Enter the Verification Code" maxlength="6" type="text"></div><div><button id="verify" type="button" disabled>Verify</button></div><div><button type="button">Resend Code</button></div>';
+  const verify=document.getElementById('verify');document.getElementById('oneTimePassWord').oninput=event=>{verify.disabled=event.target.value.length!==6;};verify.onclick=()=>log.push('verify');
+},700);};`,
+    fill:`()=>[]`,
+    after:`async()=>{const first=ResumeApplyPage.blocker()?.kind, chosen=await ResumeApplyPage.chooseCodeEmail(), then=ResumeApplyPage.blocker()?.kind;
+      const put=ResumeApplyPage.fillCode('093644'), state=ResumeApplyPage.codeState(), pressed=ResumeApplyPage.submitCode();return {first,chosen,then,put,state,pressed,log};}`,
+    check:({after})=>{
+      assert.equal(after.first,'code-channel');
+      assert.deepEqual(after.chosen,{picked:true,sent:true,name:'(email)',button:'Send'});
+      assert.equal(after.then,'verification-code');
+      assert.equal(after.put.filled,true);
+      assert.equal(after.state.error,'');
+      assert.equal(after.pressed.name,'Verify');
+      assert.deepEqual(after.log,['emailIdentifierId','send','verify']);
+    }})),
+  // ADP's State / Territory (its pane's markup from the live site): read as a question, and filled
+  // by name, by code, or where one name holds another, whether its rows are drawn before it opens.
+  ...[['shadow','California','CA - California',true],['light','VA','VA - Virginia',true],['shadow','Virginia','VA - Virginia',false],['shadow','Kirkland, Washington, United States','WA - Washington',false]].map(([drawn,answer,expected,early])=>({
+    name:`ADP's State dropdown takes "${answer}" (${drawn}, rows ${early?'always there':'drawn on opening'})`,
+    host:'workforcenow.adp.com',
+    html:`<form><label>City<input name="city"></label><label id="st">State / Territory<span>*</span></label><wfn-dropdown-list id="PersonalAddress_state" disabled="false" required="true" aria-labelledby="st" style="display:block"></wfn-dropdown-list></form>`,
+    setup:`const wfn=document.getElementById('PersonalAddress_state'), root='${drawn}'==='shadow'?wfn.attachShadow({mode:'open'}):wfn;
+root.innerHTML='<sdf-select-simple><div class="box" tabindex="0" role="combobox" aria-expanded="false"><span class="value"></span></div><sdf-floating-pane style="display:none"><input class="filter" role="combobox" placeholder="Filter..."><div role="listbox" id="listbox"></div></sdf-floating-pane></sdf-select-simple>';
+const box=root.querySelector('.box'), pane=root.querySelector('sdf-floating-pane'), list=root.querySelector('#listbox');
+const draw=()=>{if(list.children.length)return;for(const [code,name] of [['',''],['CA','California'],['DC','District of Columbia'],['VA','Virginia'],['WA','Washington'],['WV','West Virginia']]) {
+  const row=document.createElement('sdf-select-item');row.setAttribute('role','option');row.setAttribute('aria-selected','false');row.setAttribute('value',code);row.style.display='block';row.textContent=code?code+' - '+name:'';
+  row.onclick=()=>{for(const other of list.children)other.setAttribute('aria-selected',String(other===row));root.querySelector('.value').textContent=row.textContent;pane.style.display='none';};list.append(row);}};
+if(${early})draw();
+box.onclick=()=>{draw();pane.style.display=pane.style.display==='none'?'block':'none';};`,
+    fill:`fields=>[{...fields.find(field=>field.controlKind==='sdf-select'),answer:${JSON.stringify(answer)}}]`,
+    after:`()=>({value:root.querySelector('.value').textContent,open:pane.style.display!=='none',again:ResumeApplyPage.scan().fields.find(field=>field.controlKind==='sdf-select')})`,
+    check:result=>{
+      const state=result.fields.filter(field=>/state/i.test(field.label));
+      assert.equal(state.length,1);assert.equal(state[0].required,true);assert.equal(state[0].answered,false);
+      assert.equal(state[0].options.length,early?5:0);
+      assert.equal(result.fields.length,2,'the Filter box is not a question');
+      assert.deepEqual(result.filled.map(item=>item.error || item.value),[expected]);
+      assert.equal(result.after.value,expected);assert.equal(result.after.open,false);assert.equal(result.after.again.answered,true);
+    }})),
+  // myjobs.adp.com: every row also stands in the page as a hidden copy that takes no click, and a
+  // long list adds its rows as it is scrolled.
+  ...[['Phone Type',['-','Cell','Home','Work'],'Mobile','Cell'],['Country',['-',...Array.from({length:60},(_,i)=>'Country '+i),'United States Minor Outlying Islands','United States'],'United States','United States'],['Country',['-',...Array.from({length:60},(_,i)=>'Country '+i)],'United States','No option matches this answer. Choose it manually.']].map(([question,names,answer,expected])=>({
+    name:`ADP's ${question} dropdown of ${names.length} rows, with hidden copies, answers "${answer}" with "${expected}"`,
+    host:'myjobs.adp.com',
+    html:`<form><label>City<input name="city"></label><label id="q">${question}</label><sdf-select-simple id="sel" aria-labelledby="q" style="display:block"></sdf-select-simple></form>`,
+    setup:`const all=${JSON.stringify(names)}, sel=document.getElementById('sel'), root=sel.attachShadow({mode:'open'});
+root.innerHTML='<div class="trigger-button" role="button" tabindex="0" aria-expanded="false" style="height:20px"><span id="select-placeholder">Select</span></div><sdf-floating-pane style="display:none"><div class="list" style="height:100px;overflow:auto"><div role="listbox"></div></div></sdf-floating-pane><div style="display:none"><slot></slot></div>';
+const trigger=root.querySelector('.trigger-button'), pane=root.querySelector('sdf-floating-pane'), list=root.querySelector('.list'), rows=root.querySelector('[role="listbox"]');
+// It closes a moment after it says so, as the real one does.
+const open=on=>{trigger.setAttribute('aria-expanded',String(on));setTimeout(()=>{pane.style.display=on?'block':'none';},on?0:200);};
+const more=()=>{for(const name of all.slice(rows.children.length,rows.children.length+21))for(const copy of [true,false]) {
+  const row=document.createElement('sdf-select-item');row.setAttribute('role','option');row.setAttribute('aria-selected','false');row.style.display='block';row.textContent=name;
+  if(copy){sel.append(row);continue;}
+  row.onclick=()=>{for(const other of rows.children)other.setAttribute('aria-selected',String(other===row));trigger.innerHTML='<span id="selected-label">'+name+'</span>';open(false);};rows.append(row);}};
+more();list.onscroll=()=>{if(list.scrollTop+list.clientHeight>=list.scrollHeight-5)setTimeout(more,50);};
+trigger.onclick=()=>open(trigger.getAttribute('aria-expanded')!=='true');`,
+    fill:`fields=>[{...fields.find(field=>field.controlKind==='sdf-select'),answer:${JSON.stringify(answer)}}]`,
+    after:`async()=>{await new Promise(done=>setTimeout(done,300));return {value:trigger.textContent,open:pane.style.display!=='none',again:ResumeApplyPage.scan().fields.find(field=>field.controlKind==='sdf-select').answered};}`,
+    check:result=>{
+      const chosen=names.includes(expected);
+      assert.deepEqual(result.filled.map(item=>item.error || item.value),[expected]);
+      assert.deepEqual(result.after,{value:chosen?expected:'Select',open:false,again:chosen});
+    }})),
+  {name:"ADP's Yes / No buttons keep their words in shadow roots, and its salary box takes digits only",
+    host:'workforcenow.adp.com',
+    html:`<div><label class="qLabel">Do you need sponsorship?<span>*</span></label><sdf-radio-group><div><span id="rl" style="position:absolute;width:1px;height:1px;overflow:hidden">Do you need sponsorship?</span></div><div role="radiogroup" aria-labelledby="rl"><sdf-radio-button id="y" role="radio" aria-checked="false" tabindex="0" style="display:inline-block"></sdf-radio-button><sdf-radio-button id="n" role="radio" aria-checked="false" tabindex="-1" style="display:inline-block"></sdf-radio-button></div></sdf-radio-group></div>
+      <div><span>$</span><input id="pay" aria-label="What is your desired salary?"></div>`,
+    setup:`for(const [id,word] of [['y','Yes'],['n','No']]){const el=document.getElementById(id);el.attachShadow({mode:'open'}).innerHTML='<div class="label-container"><label part="label">'+word+'</label></div>';el.onclick=()=>{for(const other of ['y','n'])document.getElementById(other).setAttribute('aria-checked',String(other===id));};}`,
+    fill:`fields=>[{...fields.find(field=>field.type==='radio'),answer:'No'},{...fields.find(field=>/salary/.test(field.label)),answer:'$140,000'}]`,
+    after:`()=>({y:y.getAttribute('aria-checked'),n:n.getAttribute('aria-checked'),pay:document.getElementById('pay').value})`,
+    check:result=>{
+      assert.deepEqual(result.fields.find(field=>field.type==='radio').options,['Yes','No']);
+      assert.deepEqual(result.filled.map(item=>item.error),[undefined,undefined]);
+      assert.deepEqual(result.after,{y:'false',n:'true',pay:'140000'});
+    }},
+  {name:"ADP's consent notice is accepted, its box ticked first, and the cookie banner left alone",
+    host:'workforcenow.adp.com',
+    html:`<div id="onetrust-banner-sdk" role="dialog"><p>We use cookies. Privacy policy.</p><button id="cookie">Accept</button></div><label>First Name<input></label>
+      <sdf-focus-pane data-sdf-modal=""><h2>Privacy Policy</h2><p>Please read how we use your personal information.</p><label><input type="checkbox" id="read">I have read this</label><sdf-button id="go" role="button" aria-disabled="true">I Consent</sdf-button></sdf-focus-pane>`,
+    setup:`window.log=[];document.getElementById('cookie').onclick=()=>log.push('cookie');const go=document.getElementById('go');
+document.getElementById('read').onchange=()=>go.removeAttribute('aria-disabled');go.onclick=()=>{log.push('consent');setTimeout(()=>document.querySelector('sdf-focus-pane').remove(),200);};`,
+    fill:`()=>[]`,
+    after:`async()=>{const before=ResumeApplyPage.blocker()?.kind, done=await ResumeApplyPage.acceptPolicy();return {before,done,then:ResumeApplyPage.blocker()?.kind||'',log};}`,
+    check:({after})=>assert.deepEqual(after,{before:'policy-consent',done:{accepted:true,button:'I Consent'},then:'',log:['consent']})},
+  {name:'an ADP application started earlier is gone on with from its posting, and Submit never taken for it',
+    host:'workforcenow.adp.com',
+    html:`<h2 class="job-description-title">Engineer</h2><span>Pending Submission</span><button id="recruitment_jobDescription_back" type="button">Back</button><button id="recruitment_jobDescription_complete" type="button"><span>Complete Your Application</span></button>`,
+    setup:`window.log=[];for(const button of document.querySelectorAll('button'))button.onclick=()=>log.push(button.id);`,
+    fill:`()=>[]`,
+    after:`async()=>{const opened=await ResumeApplyPage.openApplication('');await new Promise(r=>setTimeout(r,150));document.getElementById('recruitment_jobDescription_complete').id='other';return {opened,log,elsewhere:await ResumeApplyPage.openApplication('')};}`,
+    check:({after})=>{assert.equal(after.opened.clicked,'Complete Your Application');assert.deepEqual(after.log,['recruitment_jobDescription_complete']);assert.equal(after.elsewhere,null);}},
+  {name:"a resume ADP took is not held up by the form's own step tracker",
+    host:'workforcenow.adp.com',
+    html:`<div class="wizard-progress"><span>Step 2 of 5</span></div><div id="up"><label>Resume<input type="file" id="file"></label></div>`,
+    setup:`document.getElementById('file').onchange=()=>setTimeout(()=>{document.querySelector('.wizard-progress').outerHTML=document.querySelector('.wizard-progress').outerHTML;document.getElementById('up').outerHTML='<div>resume.pdf <button type=button>Remove</button></div>'},100);`,
+    fill:`fields=>[{...fields.find(field=>field.type==='file'),file:{name:'resume.pdf',base64:btoa('fixture pdf')}}]`,
+    after:`async()=>ResumeApplyPage.uploadFinished(fields.find(field=>field.type==='file').id,1500)`,
+    check:result=>assert.equal(result.after.status,'done')},
+  {name:"an upload still running beside the step tracker is still waited for",
+    host:'workforcenow.adp.com',
+    html:`<div class="wizard-progress"><span>Step 2 of 5</span></div><div id="up"><label>Resume<input type="file" id="file"></label></div>`,
+    setup:`document.getElementById('file').onchange=()=>setTimeout(()=>{document.getElementById('up').outerHTML='<div>resume.pdf <div class=upload-progress role=progressbar>40%</div></div>'},100);`,
+    fill:`fields=>[{...fields.find(field=>field.type==='file'),file:{name:'resume.pdf',base64:btoa('fixture pdf')}}]`,
+    after:`async()=>ResumeApplyPage.uploadFinished(fields.find(field=>field.type==='file').id,1500)`,
+    check:result=>assert.equal(result.after.status,'stuck')},
+  {name:"a resume box that vanished without the file's name is not called uploaded",
+    host:'workforcenow.adp.com',
+    html:`<div class="wizard-progress"><span>Step 2 of 5</span></div><div id="up"><label>Resume<input type="file" id="file"></label></div>`,
+    setup:`document.getElementById('file').onchange=()=>setTimeout(()=>{document.getElementById('up').outerHTML='<div>Something went wrong</div>'},100);`,
+    fill:`fields=>[{...fields.find(field=>field.type==='file'),file:{name:'resume.pdf',base64:btoa('fixture pdf')}}]`,
+    after:`async()=>ResumeApplyPage.uploadFinished(fields.find(field=>field.type==='file').id,1500)`,
+    check:result=>assert.equal(result.after.status,'failed')},
+  {name:'an ordinary ADP dialog, and a consent question on the form, are not taken for a consent notice',
+    host:'workforcenow.adp.com',
+    html:`<p>Privacy policy</p><button>I agree</button><sdf-focus-pane data-sdf-modal=""><p>Delete this job from your privacy list?</p><button>Delete</button></sdf-focus-pane>`,
+    fill:`()=>[]`,after:`()=>ResumeApplyPage.blocker()?.kind||''`,check:({after})=>assert.equal(after,'')},
   // Chosen but not selected: a control that decides on the press itself, or only on Enter, was
   // left with its list open and the option merely highlighted. Each way is tried in turn now.
   {name:'a dropdown that decides on mousedown takes the choice',
@@ -556,6 +688,10 @@ input.addEventListener('mousedown',draw);input.addEventListener('click',draw);in
     check:state=>{assert.equal(state.confirmed,true);assert.match(state.confirmation,/thanks for applying/);}},
   // "Apply" on a posting opens the application; it is not the button that sends one. Taking it
   // for the final button moved jobs to Done and closed their windows on the first click.
+  ...[['an Applied button','<main><h1>SOC Analyst</h1><p>Build.</p><button type="button">Applied</button></main>','Applied'],
+    ['a notice','<main><h1>SOC Analyst</h1><div>You have already applied for this position.</div></main>','You have already applied'],
+    ['a description about applied work','<main><h1>Scientist</h1><p>Applied research, applied to this position daily.</p><button type="button">Apply</button></main>',null]].map(([what,html,expected])=>({
+    name:`already applied is read from ${what}: ${expected}`,html,applied:true,check:said=>assert.equal(said,expected)})),
   {name:"a posting Apply button is not the application's final button",
     finalBtn:true,
     html:`<header><form role="search"><input name="q" placeholder="Search jobs"></form></header>
@@ -576,7 +712,7 @@ async function load(win,host) {
   await win.loadURL(`https://${host}/`);
   await win.webContents.executeJavaScript(tools);
 }
-function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false,nextBtn=false,missed=false}) {
+function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false,nextBtn=false,missed=false,applied=false}) {
   return win.webContents.executeJavaScript(`(async()=>{
     document.body.innerHTML=${JSON.stringify(html)};
     const host=document.getElementById('host');
@@ -586,6 +722,7 @@ function scan(win,{html,setup='',discover=false,fill='',after='',state=false,bef
     if(${!!missed})return {fields:scanned.fields,missed:scanned.missed};
     const fields=scanned.fields;
     if(${state})return ResumeApplyPage.submitState(${JSON.stringify(before)});
+    if(${applied})return ResumeApplyPage.alreadyApplied();
     if(${finalBtn})return ResumeApplyPage.finalButton();
     if(${nextBtn})return ResumeApplyPage.clickNext();
     if(${!!fill}){const filled=await ResumeApplyPage.fill((${fill || 'null'})(fields));return {fields,filled,after:await (${after || 'null'})()};}

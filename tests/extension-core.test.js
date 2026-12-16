@@ -748,6 +748,17 @@ test('an emailed security code is read with its own case, only where the email i
   assert.equal(pickCodeMail([rows[1]], 'Acme'), null);
 });
 
+test("ADP's code, alone in its box under \"Verification code\" with no colon, is read", async () => {
+  const {mailCode, pickCodeMail} = await import('../chrome-extension/core.mjs');
+  const text = 'Verification code\n\n093644\n\nThis code expires in 15 minutes.\n\nEnter this code to access ADP services.\n\nThe email is sent from an automated system so please do not reply. cd6f28dd-4d2d-47e3-9651-3d427cc77afc\nADP and the ADP logo are trademarks of ADP, Inc. ©2026 ADP, Inc.';
+  assert.equal(mailCode(text), '093644');
+  // The same where the words run into the digits, and for a four-digit code: the box alone says it.
+  assert.equal(mailCode('Verification code093644This code expires', ['Verification code', '093644']), '093644');
+  assert.equal(mailCode('Verification code 4821 This code expires in 15 minutes.', ['', '4821']), '4821');
+  assert.equal(mailCode('Verification code', ['2026', 'ADP, Inc.', 'Welcome']), '');
+  assert.deepEqual(pickCodeMail([{index: 0, sender: 'SecurityServices_NoReply@adp.com', subject: 'Verification code', preview: '- Verification code 093644 This code expires in 15 minutes.'}], 'Qmulos').code, '093644');
+});
+
 test('the extension reloads itself for a new build only when no job is part-way through a step', async () => {
   const {jobInFlight} = await import('../chrome-extension/core.mjs');
   // Waiting for ChatGPT's answers holds no lock, but a reload then lost them (Basis, Lever).
@@ -768,6 +779,10 @@ test('Workday: the phone goes in without +1, and work history and education come
   assert.equal(nationalPhone('+44 20 7946 0958'), '+44 20 7946 0958');
   // Workday's Phone Number beside its "Country Phone Code": a fact from the profile, never ChatGPT's.
   const phoneFields = [{id: 'p', type: 'text', label: 'Phone Number', site: 'workday'}, {id: 'c', type: 'combobox', label: 'Country Phone Code', site: 'workday', options: ['United States of America (+1)']}];
+  // ADP's lone decline box stays unticked when the profile answers the question itself.
+  const decline = [{id:'d', label:'I decline to identify my race and ethnicity', type:'checkbox', options:['I decline to identify my race and ethnicity']}];
+  assert.deepEqual(profileAnswers(decline, {applicationDetails:{race:'Asian'}}), {answers:[{id:'d', answer:[]}], fixed:['d']});
+  assert.deepEqual(profileAnswers(decline, {applicationDetails:{race:'Prefer not to say'}}).fixed, []);
   assert.deepEqual(profileAnswers(phoneFields, {phone: '+1 (415) 555-0100'}), {answers: [{id: 'p', answer: '4155550100'}], fixed: ['p']});
   assert.deepEqual(profileAnswers([{id: 'p', type: 'tel', label: 'Phone', site: 'greenhouse'}], {phone: '+1 (415) 555-0100'}).answers, [{id: 'p', answer: '+1 (415) 555-0100'}]);
 

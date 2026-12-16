@@ -640,6 +640,27 @@ test('Stop is a step the app can send to a running job', async t => {
   assert.throws(() => s.bridge.command('p1',job.id,'halt'),/Unknown command/);
 });
 
+test('Stop shows at once, drops the steps still waiting, and late "working" news does not undo it', async t => {
+  const s = await service(t);
+  const one = await s.pair('One');
+  const job = s.bridge.assign('p1','https://example.com/job',one.id);
+  const shown = () => s.bridge.dashboard('p1').jobs.find(j => j.id === job.id);
+  const progress = body => s.send('/v1/jobs/'+job.id+'/progress',body,one.token);
+  const busy = {text:'Auto-filling page 2',level:'busy',key:'auto-filling'};
+  await progress(busy);
+  s.bridge.command('p1',job.id,'fullAuto');
+  s.bridge.command('p1',job.id,'stop');
+  assert.deepEqual(shown().commands.map(c => c.action),['stop']);
+  assert.equal(shown().progress.level,'attention');
+  assert.match(shown().progress.text,/^Stopped by you/);
+  await progress(busy);
+  assert.match(shown().progress.text,/^Stopped by you/);
+  // Once the browser has stopped it, starting it again shows as working.
+  await s.send('/v1/jobs/'+job.id+'/command-result',{commandId:shown().commands[0].id,ok:true,message:'Stopped.'},one.token);
+  await progress(busy);
+  assert.equal(shown().progress.level,'busy');
+});
+
 test('the board is sent only the jobs that changed since its last refresh, and only its own profile', async t => {
   const s = await service(t);
   const one = await s.pair('Chrome One');

@@ -381,6 +381,12 @@ export function profileAnswers(fields,profile={}) {
       const answer=contact==='fullName'?[value('firstName'),value('lastName')].filter(Boolean).join(' ') || null:contact==='phoneNational'?nationalPhone(value('phone')):value(contact);
       fixed.push(field.id);answers.push({id:field.id,answer});continue;
     }
+    // A lone "I decline to identify my race and ethnicity" box beside those questions (ADP): left
+    // unticked when the profile answers them, or the form would say both.
+    if(field.type==='checkbox' && (field.options || []).length<=1 && DEMOGRAPHIC.test(field.label || '') && DECLINE_OPTION.test(field.label || '')) {
+      const said=[profile?.applicationDetails?.race,profile?.applicationDetails?.hispanicLatino].filter(Boolean).map(String);
+      if(said.some(text=>!DECLINE_OPTION.test(text))){fixed.push(field.id);answers.push({id:field.id,answer:[]});continue;}
+    }
     const agreed=agreementAnswer(field,profile);
     if(agreed!=null){answers.push({id:field.id,answer:agreed});continue;}
     const kind=educationKind(field);
@@ -427,7 +433,7 @@ const keptProps=['answerFormat','fillMode','allowFreeText'];
 // What a job is doing right now, reported to the app so it can show every job's progress:
 // {text, level}, where level is 'attention' (needs the user), 'busy' (working by itself)
 // or 'idle'. An empty text lets the app describe the job from its status.
-const WAITING_FOR_USER={'captcha':'Needs you: solve the CAPTCHA on the job page','login':'Needs you: sign in on the job site','verification-code':'Needs you: enter the code the job site sent you','code-channel':'Needs you: choose Email for the code on the job page'};
+const WAITING_FOR_USER={'captcha':'Needs you: solve the CAPTCHA on the job page','login':'Needs you: sign in on the job site','verification-code':'Needs you: enter the code the job site sent you','code-channel':'Needs you: choose Email for the code on the job page','policy-consent':'Needs you: accept the consent notice on the job page'};
 export function runProgress(run={}) {
   const auto=run.autopilot,monitor=run.responseMonitor;
   if(auto?.waiting)return {text:auto.waitingText && auto.waiting==='login'?`Needs you: ${auto.waitingText}`:WAITING_FOR_USER[auto.waiting] || 'Needs you on the job page',level:'attention',key:'waiting-on-page'};
@@ -1225,7 +1231,9 @@ function codeLike(token) {
 // The code an email carries, with its own upper and lower case (Greenhouse's are case-sensitive),
 // or ''. Only a code the email introduces counts: "code is 482913", "code: 4821", "...the security
 // code field on your application: X7kQ2mPa", or else a run of 6-8 digits standing alone.
-export function mailCode(text) {
+// `alone` holds the pieces the email sets by themselves, as ADP does with its code in a box under
+// "Verification code" and no colon: one of those with a digit in it, and not a year, is the code.
+export function mailCode(text, alone = []) {
   const said = String(text || '').replace(/\s+/g, ' ');
   const introduced = [
     /\b(?:code|pin|passcode|otp)\s*(?:is|:|-|=)\s*([A-Za-z0-9]{4,10})\b/gi,
@@ -1234,6 +1242,9 @@ export function mailCode(text) {
   for (const pattern of introduced) {
     for (const match of said.matchAll(pattern)) if (codeLike(match[1])) return match[1];
   }
+  const boxed = (alone || []).map(piece => String(piece || '').replace(/[\s\u200b-\u200d\ufeff]+/g, ''))
+    .find(piece => codeLike(piece) && /\d/.test(piece) && !/^(?:19|20)\d{2}$/.test(piece));
+  if (boxed) return boxed;
   const digits = said.match(/(?<![\w$.,/-])(\d{6,8})(?![\w%.,/-])/);
   return digits ? digits[1] : '';
 }
@@ -1493,6 +1504,8 @@ export function decideNext(s = {}) {
   if (s.answersWaiting) return {wait:'chatgpt-answers', why:'ChatGPT is answering the questions'};
   if (s.waitingOnYou) return s.blocker ? {wait:'you', why:s.blocker.message || 'the page needs you'} : step('resumeAfterYou', 'what the page needed from you is done');
   const kind = s.blocker?.kind || '';
+  // A consent or privacy notice over the form (ADP, now and then): agreed to, three tries at most.
+  if (kind === 'policy-consent' && (s.consentTries || 0) < 3) return step('acceptConsent', 'a consent notice is open over the page');
   // Where to send a code (ADP: email or text): email, once per page; the code is then read from Gmail.
   if (kind === 'code-channel' && !s.channelTried) return step('chooseEmail', 'the page asks where to send a code: email is chosen');
   if (kind === 'verification-code' && s.codeRoundsLeft) return step('enterCode', 'the page asks for a code the site emailed');
@@ -1520,8 +1533,17 @@ export function decideNext(s = {}) {
   if (s.page >= s.maxPages) return step('finish', 'the last page Auto-fill goes to');
   return step('advance', 'this page is done');
 }
+// Whether a message on the page is about the question it names, or only mentions it: ADP's standing
+// notice ("...will override the first name, last name...") names boxes there is nothing wrong with.
+export function complaintAbout(message, label) {
+  const plain = value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const said = plain(message), name = plain(label);
+  if (name.length < 6 || !said.includes(name)) return false;
+  if (said.length <= name.length + 40) return true;
+  return said.length <= 220 && /\b(?:required|invalid|not valid|missing|incorrect|error|blank|empty|format|please (?:enter|select|choose|provide|complete|fill))\b/.test(said);
+}
 // Which steps share Chrome's processes or the app, and so take a limited slot.
-export const FLOW_STEP_KIND = {askMethod:'page', checkErrors:'page', scan:'page', upload:'page', correct:'page', fillKnown:'page', advance:'page', prefetchForm:'page', exportResume:'export'};
+export const FLOW_STEP_KIND = {acceptConsent:'page', askMethod:'page', checkErrors:'page', scan:'page', upload:'page', correct:'page', fillKnown:'page', advance:'page', prefetchForm:'page', exportResume:'export'};
 export const FLOW_LIMITS = {page:3, export:2};
 
 // How often a job may repeat one step on one page before it counts as a loop: the same step about

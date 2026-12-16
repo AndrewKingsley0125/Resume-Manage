@@ -196,3 +196,19 @@ test('a box the usual fill could not do is handed to ChatGPT for a plan, from a 
   assert.deepEqual(parseMethodPlans(JSON.stringify(long), ['m1']), {});
   assert.equal(parseMethodPlans('{"plans":[{"id":"m1","steps":[{"do":"wait","ms":99999}]}]}', ['m1']).m1[0].ms, 2000);
 });
+
+test('ADP: a consent notice is accepted first, a page that stays put stops, and a standing notice is no complaint', async () => {
+  const {decideNext, complaintAbout} = await import('../chrome-extension/core.mjs');
+  const base = {mode:'fill', scanned:true, fieldsCount:5, corrected:true, page:1, maxPages:15, round:0, maxRounds:12};
+  const consent = {kind:'policy-consent', message:'Accept it'};
+  assert.equal(decideNext({...base, blocker:consent}).step, 'acceptConsent');
+  assert.equal(decideNext({...base, blocker:consent, consentTries:3}).step, 'waitForYou');
+  assert.equal(decideNext({...base, samePage:true, moveTries:2}).step, 'checkErrors');
+  // Fixed as often as allowed and still there: it stops, rather than clicking Next again.
+  assert.equal(decideNext({...base, samePage:true, moveTries:6, errorsChecked:true}).step, 'stepDidNotMove');
+  const notice = 'Any subsequent use of the same mobile number or email by another user will become associated with the new user and override the first name, last name, work history, education, or skills associated with your profile.';
+  assert.ok(!complaintAbout(notice, 'First Name'));
+  assert.ok(complaintAbout('State / Territory is required', 'State / Territory'));
+  assert.ok(complaintAbout('Please enter a valid value in Postal Code before you continue to the next step of this form.', 'Postal Code'));
+  assert.ok(complaintAbout('Will you now or in the future require sponsorship?', 'Will you now or in the future require sponsorship?'));
+});

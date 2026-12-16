@@ -197,7 +197,13 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     const entry = {id:crypto.randomUUID(), action, at:now()};
     if (action === 'confirmResume' && typeof options.response === 'string' && options.response.trim()) entry.response = text(options.response.trim(), 200000);
     if (COMMAND_NAMES[action]) logEvent(job, `You started: ${COMMAND_NAMES[action]}`);
-    job.commands = [...pendingCommands(job), entry];persist();
+    // Stop takes effect here at once: steps still waiting their turn are dropped, and the job
+    // shows as stopped without waiting for the browser to say so.
+    if (action === 'stop') {
+      job.commands = [entry];
+      job.progress = {text:'Stopped by you. Carry on with the steps yourself, or start it again.', level:'attention', key:'auto-finished', at:now()};
+    } else job.commands = [...pendingCommands(job), entry];
+    persist();
     for (const finish of [...(eventWaiters.get(client.id) || [])]) finish();
     return summary(job);
   }
@@ -392,6 +398,8 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     // What the job is doing right now, for the app's status view. Allowed during other work.
     if (kind === 'progress') {
       const level = ['attention','busy','idle'].includes(body.level) ? body.level : 'idle';
+      // Sent before the browser got your Stop: the job does not go back to working.
+      if (level === 'busy' && pendingCommands(job).some(command => command.action === 'stop')) return {ok:true};
       const key = /^[a-z-]{1,40}$/.test(body.key || '') ? body.key : '';
       const changed = !job.progress || job.progress.text !== text(body.text, 400).trim();
       job.progress = {text:text(body.text, 400).trim(), level, key, at:now()};

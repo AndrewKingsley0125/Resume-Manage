@@ -1,5 +1,5 @@
 (() => {
-  const version = 34;
+  const version = 35;
   // A copy left in this tab by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive = () => {try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -134,7 +134,24 @@
     const user=userMessages().at(-1);
     return {signature:`${nodes.length}:${text.length}:${hash>>>0}`,present:!!last && !!text.trim(),afterUser:!!user && !!last && follows(user,last)};
   }
-  const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
+  // Stop raises haltCount: whatever was waiting here ends instead of going on (a prompt that was
+  // about to be sent is not sent).
+  let haltCount = 0;
+  const pause = ms => {const at = haltCount;return new Promise((resolve,reject) => setTimeout(() => at === haltCount ? resolve() : reject(new Error('Stopped by you.')),ms));};
+  // `stopReply`: a reply is being written (or its prompt just left), so ChatGPT's own Stop is
+  // pressed, looked for over a few seconds as it appears a moment after the prompt goes.
+  function halt(stopReply = false) {
+    haltCount++;
+    stopResponseWatch();
+    if (!stopReply) return;
+    const until = Date.now() + 2500;
+    const press = () => {
+      const button = pageRoots().flatMap(root => [...root.querySelectorAll(STOP_CONTROLS)]).find(el => visible(el) && !el.disabled);
+      if (button) button.click();
+      else if (Date.now() < until) setTimeout(press,250);
+    };
+    press();
+  }
   const normalizeText = value => String(value || '').replace(/\s+/g,' ').trim();
   const composerValues = el => el.tagName === 'TEXTAREA' ? [el.value] : [el.innerText,el.textContent];
   const composerText = el => composerValues(el).find(value => editorCharacters(value)) || '';
@@ -660,5 +677,5 @@
     return {generating:generating(), busy:busy.join(', '), visibility:document.visibilityState, text:text.slice(0, 20000), length:text.length, users:users.length,
       found:node ? (node.matches('[data-message-author-role="assistant"]') ? 'author' : node.matches('[data-turn="assistant"]') ? 'turn' : node.matches('[data-message-role="assistant"]') ? 'role' : node.matches('[data-dil-response]') ? 'response' : 'markdown') : '', url:location.pathname};
   }
-  globalThis.ResumeApplyChat = {version,alive,send,confirmSend,prepareInsert,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply,conversationReply};
+  globalThis.ResumeApplyChat = {version,alive,halt,send,confirmSend,prepareInsert,read,readForReview,readCandidate,collectCodeBlocks,watchResponse,stopResponseWatch,checkResponse,responseState,deleteConversation,lastReply,conversationReply};
 })();

@@ -339,7 +339,14 @@ app.whenReady().then(async () => {
     await manager.webContents.executeJavaScript(`${jobCard}.querySelector('.job-card-actions [data-action="stop"]').click()`);
     for(let i=0;i<50 && commands.length===beforeStop;i++)await new Promise(resolve=>setTimeout(resolve,100));
     assert.deepEqual({jobId:commands.at(-1).jobId,action:commands.at(-1).action},{jobId:'j1',action:'stop'});
-    // The checks below count steps of their own: this one is already accounted for.
+    // It is stopped already; the card's next place is asked after, and nothing is picked for you.
+    await wait(manager,'!!document.querySelector(".app-confirm-choice")');
+    assert.deepEqual(await manager.webContents.executeJavaScript('[...document.querySelectorAll(".app-confirm-choice")].map(b=>b.dataset.choice)').then(list=>list.slice(0,2)),['reset','fail']);
+    await manager.webContents.executeJavaScript('[...document.querySelectorAll(".app-confirm-choice")].find(b=>b.dataset.choice==="fail").click()');
+    for(let i=0;i<50 && commands.at(-1).action==='stop';i++)await new Promise(resolve=>setTimeout(resolve,100));
+    assert.equal(commands.at(-1).action,'fail','the place picked is where it goes, without asking twice');
+    assert.equal(await manager.webContents.executeJavaScript('document.querySelector(".app-confirm")'),null);
+    // The checks below count steps of their own: these are already accounted for.
     commands.length=0;
     // Stopped by you: the badge says so, and the card is still the same size.
     bridgeState.jobs[0]={...savedJob,progress:{text:'Stopped by you: Full auto, the wait for ChatGPT. Carry on with the steps yourself, or start it again.',level:'attention',key:'auto-finished',at:Date.now()}};
