@@ -74,7 +74,7 @@ function getJdPath(profileId) {
 // and Workday then rejected the phone number as an invalid format. Removed from the contact
 // fields whenever profiles are read; the next save stores them clean.
 const INVISIBLE_MARKS = /[​-‏‪-‮⁠-⁤﻿]/g;
-const CONTACT_FIELDS = ['name', 'firstName', 'lastName', 'email', 'phone', 'location', 'linkedin', 'github', 'website'];
+const CONTACT_FIELDS = ['name', 'firstName', 'lastName', 'email', 'phone', 'location', 'linkedin', 'github', 'website', 'portfolio'];
 function withoutInvisibleMarks(profile) {
   if (!profile || typeof profile !== 'object') return profile;
   const clean = {...profile};

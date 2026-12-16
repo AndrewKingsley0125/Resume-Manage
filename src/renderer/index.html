@@ -517,6 +517,16 @@
                       <option value="pdf">PDF</option>
                     </select>
                   </label>
+                  <label class="m-0 flex w-full items-start justify-between gap-3 rounded-lg px-2 py-1.5 hover:bg-hover" title="Always: your LinkedIn, GitHub, website and portfolio go into every box that asks for them. Only if required: they are filled where the form marks the box as required, and optional ones are left empty. A link missing from your profile is left empty either way.">
+                    <span class="flex min-w-0 flex-col">
+                      <span class="text-[13px] font-semibold text-ink">Profile links</span>
+                      <span class="text-[12px] leading-snug text-muted">LinkedIn, GitHub, website and portfolio boxes.</span>
+                    </span>
+                    <select id="extension-profile-links" class="select w-auto shrink-0 px-2 py-1 text-[13px]">
+                      <option value="always">Always</option>
+                      <option value="required">Only if required</option>
+                    </select>
+                  </label>
                   <p class="m-0 px-2 pb-1 pt-1.5 text-[12px] leading-snug text-muted">Automatic mode reviews no resume and clicks Submit for you; your choices return when it is off.</p>
                 </div>
               </details>
@@ -707,6 +717,28 @@
                 autocomplete="off"
               />
             </div>
+
+            <label class="field full col-span-full block">
+              <span class="field-label mb-1.5 block">Website</span>
+              <input
+                id="website"
+                class="field-input"
+                type="url"
+                placeholder="https://..."
+                autocomplete="off"
+              />
+            </label>
+
+            <label class="field full col-span-full block">
+              <span class="field-label mb-1.5 block">Portfolio</span>
+              <input
+                id="portfolio"
+                class="field-input"
+                type="url"
+                placeholder="https://..."
+                autocomplete="off"
+              />
+            </label>
 
             <div class="field full col-span-full block">
               <span class="field-label mb-1.5 block">Questions you answer yourself</span>

@@ -26,6 +26,8 @@
     dlExpireDate: 'dl-expire',
     linkedin: 'linkedin',
     github: 'github',
+    website: 'website',
+    portfolio: 'portfolio',
     title: 'profile-title',
     saveFolder: 'save-folder',
   };
@@ -239,6 +241,8 @@
       github: p.github || '',
       githubVisible:
         typeof p.githubVisible === 'boolean' ? p.githubVisible : true,
+      website: p.website || '',
+      portfolio: p.portfolio || '',
       useJsonEmployerNames: p.useJsonEmployerNames === true,
       // Migrated from the older `seniorityLevel` field.
       title: p.title || p.seniorityLevel || '',
@@ -257,6 +261,9 @@
       emailCodes: p.emailCodes === true,
       // The resume file put into job sites' resume uploads (DOCX unless PDF was chosen).
       uploadFormat: p.uploadFormat === 'pdf' ? 'pdf' : 'docx',
+      // LinkedIn, GitHub, website and portfolio boxes on applications: filled only where the form
+      // requires them (off: filled wherever the form has them).
+      linksOnlyRequired: p.linksOnlyRequired === true,
       // Questions you answered yourself, for the ones application forms ask that nothing else
       // here fills. Each is used wherever that question comes up again.
       customAnswers: (Array.isArray(p.customAnswers) ? p.customAnswers : [])

@@ -992,3 +992,35 @@ test('verification emails: the message asking for a link, and which link of the 
   ];
   assert.deepEqual(pickLinkMails(rows, 'Acme Corp').map(row => row.index), [2, 1]);
 });
+
+test('a posting whose pay or legal notice is all that was read is no job description', async () => {
+  const {onlyNotices} = await core;
+  assert.equal(onlyNotices('Block takes a market-based approach to pay, and pay may vary depending on your location. U.S. locations are categorized into one of four zones based on a cost of labor index for that geographic area. The successful candidate\u2019s starting pay will be determined based on job-related skills, experience, qualifications, work location, and market conditions. These ranges may be modified in the future.\n\nTo find a location\u2019s zone designation, please refer to this resource. If a location of interest is not listed, please speak with a recruiter for additional information.'), true);
+  assert.equal(onlyNotices('We are an equal opportunity employer. Reasonable accommodation is available on request.'), true);
+  assert.equal(onlyNotices('Responsibilities: build payment services. Requirements: 5 years of Java. Base salary $150,000. Equal opportunity employer.'), false);
+  assert.equal(onlyNotices('You will run our warehouse. The pay range is $20-25 an hour.'), false);
+});
+
+test('profile links: filled from the profile, or only where required, and never "N/A"', async () => {
+  const {linkKind, linkAnswer, profileAnswers, mergeGeneratedAnswers} = await import('../chrome-extension/core.mjs');
+  const kind = (label, type = 'text') => linkKind({label, type});
+  for (const [label, want] of [['Website','website'],['Personal website (optional)','website'],['Website URL','website'],['Portfolio','portfolio'],['Portfolio / Website','portfolio'],
+    ['Please provide a link to your portfolio','portfolio'],['LinkedIn Profile','linkedin'],['GitHub URL','github'],
+    ['Company website',null],['Portfolio password',null],['Profile',null],['Link',null],['How did you hear about us?',null],['Email address',null]]) assert.equal(kind(label), want, label);
+  assert.equal(linkKind({label:'Do you have a portfolio?', type:'radio', options:['Yes','No']}), null);
+  const profile = {linkedin:'https://linkedin.com/in/x', github:'', website:'example.com', portfolio:''};
+  const fields = [{id:'a',label:'LinkedIn',type:'text'},{id:'b',label:'Website',type:'text',required:true},{id:'c',label:'Portfolio',type:'text'},{id:'d',label:'GitHub',type:'text'}];
+  const of = p => Object.fromEntries(profileAnswers(fields,p).answers.map(item => [item.id,item.answer]));
+  assert.deepEqual(of(profile), {a:'https://linkedin.com/in/x', b:'https://example.com', c:'https://example.com', d:null});
+  assert.deepEqual(of({...profile, linksOnlyRequired:true}), {a:null, b:'https://example.com', c:null, d:null});
+  // All of them are the profile's to give: none goes to ChatGPT.
+  assert.deepEqual(profileAnswers(fields,profile).fixed, ['a','b','c','d']);
+  // Your own written answer still yields to "only if required".
+  assert.equal(of({...profile, linksOnlyRequired:true, customAnswers:[{question:'LinkedIn',answer:'https://other'}]}).a, null);
+  // A required box with no website takes another real link; an optional one stays empty.
+  assert.equal(linkAnswer(fields[1],{linkedin:'https://linkedin.com/in/x'}), 'https://linkedin.com/in/x');
+  assert.equal(linkAnswer(fields[2],{linkedin:'https://linkedin.com/in/x'}), null);
+  const merged = mergeGeneratedAnswers([{id:'x',label:'X (fka Twitter) URL',type:'text'},{id:'y',label:'If yes, explain',type:'text'},{id:'z',label:'Other link',type:'url',required:true}],
+    [{id:'x',answer:'N/A'},{id:'y',answer:'N/A'},{id:'z',answer:'N/A'}]);
+  assert.deepEqual(merged.map(item => item.answer), [null,'N/A','N/A']);
+});

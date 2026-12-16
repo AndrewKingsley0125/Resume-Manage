@@ -1,6 +1,6 @@
 import {captureCodeCopy} from './code-copy.mjs';
 import {arrangeWorkspace, panelBounds} from './layout.mjs';
-import {decideNext, complaintAbout, liveFailures, blockingFailures, fallbackChoice, CHOICE_FAILURE, methodPrompt, parseMethodPlans, planFor, flowTryKeys, FLOW_SAME_STEP_LIMIT, FLOW_STEP_LIMIT, FLOW_STEP_KIND, FLOW_LIMITS, FLOW_DRAW_TRIES, APP_URL, mailCode, pickCodeMail, pickLinkMails, asksForEmailLink, pickVerifyLink, jobInFlight, experienceAnswers, resumeEmployerAnswers, phoneCorrections, expectedPay, fillOnlyRequired, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, trimApplicationForm, postingFallbacks} from './core.mjs';
+import {decideNext, complaintAbout, liveFailures, blockingFailures, fallbackChoice, CHOICE_FAILURE, methodPrompt, parseMethodPlans, planFor, flowTryKeys, FLOW_SAME_STEP_LIMIT, FLOW_STEP_LIMIT, FLOW_STEP_KIND, FLOW_LIMITS, FLOW_DRAW_TRIES, APP_URL, mailCode, pickCodeMail, pickLinkMails, asksForEmailLink, pickVerifyLink, jobInFlight, experienceAnswers, resumeEmployerAnswers, phoneCorrections, expectedPay, fillOnlyRequired, linkKind, answersPrompt, parseAnswers, eligibilityError, refusedJob, decodeReply, rememberAnswers, recallAnswers, currentAnswers, carryPageState, optionAnswer, answerableQuestions, mergeGeneratedAnswers, resumeResponse, notPromptExample, profileAnswers, profileBasis, learnSiteAnswers, recallSiteAnswers, learnAlias, aliasFor, siteAnswerCount, missingQuestionText, runProgress, jdSources, parseJdSource, plainJd, looksLikeApplicationForm, onlyNotices, trimApplicationForm, postingFallbacks} from './core.mjs';
 import {createHalts, isStopped, stoppedError, withoutRunState} from './halt.mjs';
 // Which jobs have a step running. A stopped job's halt ends when its step lets go of its lock.
 const locks = new class extends Set {delete(id) {const held = super.delete(id);halts.released(id);return held;}}();
@@ -2230,15 +2230,15 @@ async function lastPage(id,run,frameId) {
   const job=await request(jobPath(id)).catch(()=>null);
   if(!job?.autoSubmit)return finishAutoFill(id);
   const clicked=await page(run.jobTabId,'clickSubmit',[],frameId).catch(()=>null);
-  if(!clicked)return finishAutoFill(id,{closing:'Auto-click Submit is on, but no Submit or Apply button was found on this page. Check the form, then submit it yourself.'});
+  if(!clicked)return finishAutoFill(id,{noButton:true,closing:'Auto-click Submit is on, but no Submit or Apply button was found on this page. Check the form, then submit it yourself.'});
   const before=Array.isArray(clicked.before)?clicked.before.map(String):[];
   await submitAttempt(id,run,clicked.clicked,before,{auto:true,url:clicked.url || ''});
   return finishAutoFill(id,{submitted:clicked.clicked,closing:`Clicked "${clicked.clicked}". Confirming the application went through; the job moves to Done once it is confirmed, otherwise it is left for you to finish.`});
 }
-async function finishAutoFill(id,{submitted=null,closing='This is the last page Auto-fill can reach. Check the form, then click Submit yourself.'}={}) {
+async function finishAutoFill(id,{submitted=null,noButton=false,closing='This is the last page Auto-fill can reach. Check the form, then click Submit yourself.'}={}) {
   const run=await getRun(id),autopilot=run.autopilot || {filled:0,failed:[],note:''};
   const recalled=currentAnswers(run);
-  const blankFields=answerableQuestions(run.fields || []).filter(field=>!field.manualOnly && !fillOnlyRequired(field) && !answeredByYou(field) && (recalled.answers.find(item=>item.id===field.id)?.answer ?? '')==='');
+  const blankFields=answerableQuestions(run.fields || []).filter(field=>!field.manualOnly && !fillOnlyRequired(field) && !(linkKind(field) && !field.required) && !answeredByYou(field) && (recalled.answers.find(item=>item.id===field.id)?.answer ?? '')==='');
   const manualFields=(run.fields || []).filter(field=>field.manualOnly);
   const blank=blankFields.map(field=>field.label);
   const manual=manualFields.map(field=>field.noQuestionText?`${field.label} (its question text could not be read)`:field.label);
@@ -2260,7 +2260,14 @@ async function finishAutoFill(id,{submitted=null,closing='This is the last page 
   // A reason already given says more than this one.
   if(noForm && (gone || !autopilot.note))parts.splice(parts.length-1,0,gone?`This job posting no longer exists (the site says "${gone}"). Mark it failed.`:'No application questions were found on this page. Open the application form (its Apply button), then click Auto-fill again.');
   if(noForm && !/already applied/.test(autopilot.note || ''))reportIssue(id,{kind:'page',stage:'form',category:gone?'posting-gone':'no-form',text:gone?`This job posting no longer exists (the site says "${gone}").`:'No application questions were found on this page.'},run.jobTabId,{frameId:0});
-  const needsYou=noForm || !!autopilot.note || blockingFailures(autopilot.failed).length>0 || (blank.length>0 || manual.length>0) && !optionalOnly;
+  // Questions were read, but none was answered, by this or already: the form is not filled, so it
+  // is never called that (SmartRecruiters, 12-16: only its photo box had been seen).
+  const untouched=!submitted && !noForm && !autopilot.filled && !(run.resumeUploadedFields || []).length && !(run.fields || []).some(field=>field.answered);
+  if(untouched) {
+    parts.splice(parts.length-1,0,'Nothing on this form was filled: its questions could not be read. Fill it yourself.');
+    reportIssue(id,{kind:'page',stage:'form',category:'no-form',text:'The page was read, but nothing on it was filled.'},run.jobTabId,{frameId:0,whole:true});
+  } else if(noButton && !noForm)parts.splice(parts.length-1,0,'No Submit or Apply button was found on this page. Check the form, then submit it yourself.');
+  const needsYou=noForm || untouched || noButton || !!autopilot.note || blockingFailures(autopilot.failed).length>0 || (blank.length>0 || manual.length>0) && !optionalOnly;
   // Questions left with no answer, or for you, are logged with their own blocks of the page, so a
   // question read wrong (a section title taken for one) can be seen later.
   const gaps=[...blankFields.map(field=>[field,'No answer available']),...manualFields.map(field=>[field,'Left for you to complete'])];
@@ -2447,7 +2454,9 @@ async function observeFlow(id) {
   if (s.blocker && s.blocker.kind !== 'captcha') return {s, run, flow, job};
   s.scanned = flow.scanned === flow.entry;
   // Workday's Review step: a page of the form with no questions, moved on from by its Submit.
-  s.reviewStep = /\.myworkday(?:jobs|site)\.com\//i.test((await chrome.tabs.get(run.jobTabId).catch(() => null))?.url || '');
+  // A SmartRecruiters page with no questions but its own Next or Submit is moved on from too.
+  s.reviewStep = /\.myworkday(?:jobs|site)\.com\//i.test((await chrome.tabs.get(run.jobTabId).catch(() => null))?.url || '')
+    || !(run.fields || []).length && await page(run.jobTabId,'smartFooter').catch(() => false) === true;
   if (!s.scanned) return {s, run, flow, job};
   const fields = run.fields || [];
   Object.assign(s, {fieldsCount:fields.length, drawTries:flow.drawTries || 0, moveTries:flow.moveTries || 0,
@@ -2508,6 +2517,7 @@ const FLOW_STEPS = {
       // The page is the application form and its posting was not found: reading it again will
       // not turn it into a JD.
       if (job?.applicationForm && !best) throw Object.assign(new Error(message), {final:true});
+      if (!String(job?.description || '').trim()) note = message || '';
       if (String(job?.description || '').trim().length > String(best?.description || '').trim().length) best = {title:String(job.title || ''), description:String(job.description || '')};
     } catch (error) {
       // Site access is a real blocker; a page still loading is worth another try.
@@ -2731,7 +2741,7 @@ const FLOW_STEPS = {
     const invalid = new Set(reports.flatMap(report => report?.invalidFields || []).map(plain));
     // Each question the page marks as wrong, empty or in the wrong form, with its own words.
     const problems = new Map();
-    for (const frameId of new Set([0, formFrame(run)])) for (const item of (await page(run.jobTabId,'fieldProblems',[],frameId).catch(() => null)) || []) problems.set(item.id, item);
+    for (const frameId of new Set([0, formFrame(run)])) for (const item of (await page(run.jobTabId,'fieldProblems',[],frameId).catch(() => null)) || []) problems.set(`${frameId}:${item.id}`, item);
     // A box an error message names, or one marked invalid, that the scan of boxes missed.
     for (const field of fields) {
       const label = plain(field.label);
@@ -2739,6 +2749,12 @@ const FLOW_STEPS = {
       const said = errors.find(text => complaintAbout(text, field.label));
       if (invalid.has(label) || said) problems.set(field.id, {id:field.id, label:field.label, error:said || 'The page marks this answer as invalid.', empty:!field.answered});
     }
+    // An optional link box the page refuses, with no link of yours for it ("N/A" put there earlier):
+    // emptied, so it no longer holds the page back.
+    const cleared = [];
+    for (const field of fields) if (problems.has(field.id) && !field.required && linkKind(field)
+      && (currentAnswers(run).answers.find(item => item.id === field.id)?.answer ?? null) === null
+      && await page(run.jobTabId,'clearLink',[field.localId],field.frameId).catch(() => false)) {cleared.push(field.label);problems.delete(field.id);}
     const recalled = currentAnswers(run), known = field => (value => value != null && value !== '' && !(Array.isArray(value) && !value.length))(recalled.answers.find(item => item.id === field.id)?.answer);
     const fixed = new Set(run.fixedIds || []);
     const targets = fields.filter(field => problems.has(field.id) && field.type !== 'file' && !field.manualOnly);
@@ -2761,7 +2777,7 @@ const FLOW_STEPS = {
     const said = errors.length ? `the page says: ${errors.slice(0, 3).map(text => `"${text}"`).join('; ')}` : 'no error message on the page';
     const named = targets.slice(0, 5).map(field => `${field.label} (${problems.get(field.id).error})`).join('; ');
     if (targets.length) chrome.runtime.sendMessage({event:'fill-progress', id, message:`Next did not go through. Fixing: ${named}.`}).catch(() => {});
-    return {note:`${said}${targets.length ? `; to fix: ${named}` : ''}${refill.length ? `; filling ${refill.length} again` : ''}${asked ? `; asked ChatGPT again for ${asked}` : ''}${askError ? `; not asked: ${askError}` : ''}`};
+    return {note:`${said}${cleared.length ? `; emptied: ${cleared.join(', ')}` : ''}${targets.length ? `; to fix: ${named}` : ''}${refill.length ? `; filling ${refill.length} again` : ''}${asked ? `; asked ChatGPT again for ${asked}` : ''}${askError ? `; not asked: ${askError}` : ''}`};
   },
   // Submit was clicked (by Auto-fill, or by you): one look at whether the site took it. Called
   // again every few seconds until it is confirmed, the site asks for a code, or the wait runs out.
@@ -2842,7 +2858,8 @@ const FLOW_STEPS = {
     // showing what is missing. So its steps are always moved on from: a gap shows up as the step
     // not moving. Elsewhere a page with a gap stops here, since another site could take it on
     // half-finished.
-    const workday = fields.some(field => field.site === 'workday') || /\.myworkday(?:jobs|site)\.com\//i.test((await chrome.tabs.get(run.jobTabId).catch(() => null))?.url || '');
+    // SmartRecruiters checks each page the same way and shows what is missing.
+    const workday = fields.some(field => ['workday','smartrecruiters'].includes(field.site)) || /\.myworkday(?:jobs|site)\.com\//i.test((await chrome.tabs.get(run.jobTabId).catch(() => null))?.url || '');
     // A required box still empty after ChatGPT was asked for it: Next is clicked anyway, so the
     // page itself says what it is missing (and that is fixed), instead of stopping here unasked.
     const tryAnyway = requiredGap && !resumeMissing && autopilot.requiredRetry === pageKeyOf(run) && fixRoundsOf(run) < FIX_ROUNDS;
@@ -3759,22 +3776,27 @@ async function command(message) {
     let pageText = plainJd(found.description || '');
     if (found.found === 'page') pageText = trimApplicationForm(pageText);
     const formText = looksLikeApplicationForm(pageText);
-    const usable = !formText && pageText.trim().length >= 200;
+    // Only its pay or legal notice was found: no JD either.
+    const noticeText = !formText && found.found === 'page' && onlyNotices(pageText);
+    const usable = !formText && !noticeText && pageText.trim().length >= 200;
     // The page is the application form: the posting is read from elsewhere, without leaving
     // the form. First the posting behind this link and behind the link Resume Manager opened
     // (the site may have moved on from it), then posting links on the page itself.
     const onForm = formText || !usable || found.found === 'page' && (found.fields || 0) >= 3;
     const opened = await request(jobPath(id)).then(job => job.url || '').catch(() => '');
     const sources = onForm ? postingFallbacks({tabUrl, openedUrl:opened, links:found.postingLinks || []}) : jdSources(tabUrl);
+    if (found.greenhouseJob) sources.unshift({kind:'greenhouse', url:`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(found.greenhouseJob.board)}/jobs/${found.greenhouseJob.id}`});
     const posting = sources.length ? await postingDescription(tabUrl, {sources, renderIn:usable ? null : jobTab.windowId}).catch(() => null) : null;
     // The JD is sent as plain text: no HTML tags. The hiring company is not read from the job
     // site: it comes only from ChatGPT's resume JSON, and stays blank when ChatGPT names none.
-    const base = {...found, fields:undefined, postingLinks:undefined, company:''};
+    const base = {...found, fields:undefined, postingLinks:undefined, greenhouseJob:undefined, company:''};
     if (posting) return {job:{...base, title:posting.title || found.title, description:plainJd(posting.description), descriptionSource:posting.url},
-      message:'This page is the application form, so the job description was read from the job posting. Check it before sending.'};
+      message:onForm ? 'This page is the application form, so the job description was read from the job posting. Check it before sending.' : 'The job description was read from the job posting. Check it before sending.'};
     // Application questions are never handed on as the JD.
     if (formText) return {job:{...base, description:'', applicationForm:true},
       message:'This page is the application form, not the job description, and the job posting could not be found from its link. Open the job posting page and click Detect JD again, or paste the description here.'};
+    if (noticeText) return {job:{...base, description:''},
+      message:'Only the pay or legal notice of this posting could be read, not the job description. Open the posting itself and click Detect JD again, or paste the description here.'};
     return {job:{...base, description:pageText}};
   }
   if (action === 'sendResume') {

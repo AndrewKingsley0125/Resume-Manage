@@ -1906,6 +1906,8 @@
     // Yours in automatic mode too: it only says which of the two exported files goes in.
     const format = $('extension-upload-format');
     if (format) {format.value = profile.uploadFormat === 'pdf' ? 'pdf' : 'docx';format.disabled = !saveSetting;}
+    const links = $('extension-profile-links');
+    if (links) {links.value = profile.linksOnlyRequired === true ? 'required' : 'always';links.disabled = !saveSetting;}
     syncSiteChoices();
   }
   // Whether a password is saved for this profile's job-site accounts. The password itself is
@@ -2374,6 +2376,16 @@
         if (currentProfile) currentProfile.uploadFormat = format;
         $('extension-dispatch-status').textContent = `Resume uploads now use resume.${format}${format === 'pdf' ? '' : ' (the default)'}. A site that only takes the other type gets that one.`;
       } catch (error) {event.target.value = before;$('extension-dispatch-status').textContent = error.message;}
+    });
+    $('extension-profile-links')?.addEventListener('change', async event => {
+      const only = event.target.value === 'required';
+      try {
+        await saveSetting({linksOnlyRequired:only});
+        if (currentProfile) currentProfile.linksOnlyRequired = only;
+        $('extension-dispatch-status').textContent = only
+          ? 'LinkedIn, GitHub, website and portfolio boxes are now filled only where the form requires them.'
+          : 'LinkedIn, GitHub, website and portfolio boxes are now filled wherever a form has them.';
+      } catch (error) {event.target.value = only ? 'always' : 'required';$('extension-dispatch-status').textContent = error.message;}
     });
     $('extension-delete-chat')?.addEventListener('change', async event => {
       const on = event.target.checked;

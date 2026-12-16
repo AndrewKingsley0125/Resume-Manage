@@ -237,6 +237,35 @@ const CONTACT=[
   ['linkedin',/\blinkedin\b/],
   ['github',/\bgithub\b/],
 ];
+// ---- Profile links: LinkedIn, GitHub, website, portfolio ------------------------
+// Facts like the contact details: never asked of ChatGPT, which put "N/A" in an optional Website
+// box, and the site refused the page for it (SmartRecruiters, 12-16). A box is one of these only
+// when its label says nothing else: "Company website" and "Portfolio password" are not.
+const LINK_LABEL_WORDS=/^(?:your|my|a|an|the|personal|professional|own|online|design|work|other|additional|link|links|to|url|urls|address|optional|required|if|any|applicable|or|and|please|provide|share|include|enter|add|page|web|site|sites|website|websites|webpage|homepage|blog|portfolio|portfolios|profile)$/;
+const SITE_WORDS=/\b(?:websites?|web (?:site|page)s?|webpage|homepage|personal (?:site|page)|blog)\b/;
+export function linkKind(field={}) {
+  if(answerFormat(field)!=='text' || field.fillMode || ['email','tel','number','date','month','file','password'].includes(field.type))return null;
+  const label=norm(field.label);
+  if(/\blinkedin\b/.test(label))return 'linkedin';
+  if(/\bgithub\b/.test(label))return 'github';
+  if(!label || !label.split(' ').every(word=>LINK_LABEL_WORDS.test(word)))return null;
+  return /\bportfolios?\b/.test(label)?'portfolio':SITE_WORDS.test(label)?'website':null;
+}
+// The profile's link for a box. A website box takes the portfolio when there is no website, and
+// the other way round. A required one with neither takes another real link of yours rather than
+// holding up the application.
+const LINK_ORDER={linkedin:['linkedin'],github:['github'],website:['website','portfolio'],portfolio:['portfolio','website']};
+export function linkAnswer(field,profile={}) {
+  const kind=linkKind(field);
+  if(!kind || profile.linksOnlyRequired===true && !field.required)return null;
+  const order=[...LINK_ORDER[kind],...(field.required && ['website','portfolio'].includes(kind)?['github','linkedin']:[])];
+  const link=order.map(key=>typeof profile[key]==='string'?profile[key].replace(INVISIBLE_MARKS,'').trim():'').find(Boolean);
+  if(!link)return null;
+  return /^[a-z][a-z0-9+.-]*:/i.test(link) || !/^[^\s@]+\.[^\s@]+$/.test(link)?link:`https://${link}`;
+}
+// "N/A" and the like in an optional box that wants a link (X, Facebook, "Other link"): left empty.
+const NO_LINK=/^(?:n\s*\/?\s*a|none|nil|not applicable|not available|-+)\.?$/i;
+const wantsLink=field=>field.type==='url' || !!linkKind(field) || /\b(?:urls?|links?|web ?sites?|twitter|facebook|instagram)\b/.test(norm(field.label));
 // A separate box for the phone's country code: "Country Code", "Dial Code", or Workday's
 // "Country Phone Code".
 const PHONE_CODE=/country\s*(?:phone\s*)?code|calling\s*code|dial(?:ing)?\s*code|phone\s*(?:country\s*)?code/i;
@@ -364,18 +393,22 @@ export function ownAnswerFor(field,own) {
 export function profileAnswers(fields,profile={}) {
   const asked=answerableQuestions(fields),answers=[],fixed=[],seen=new Map();
   const own=ownAnswers(profile);
+  // "Profile links: only when required" (Options) leaves every optional link box empty.
   const value=key=>{const text=typeof profile[key]==='string'?profile[key].replace(INVISIBLE_MARKS,'').trim():'';return text || null;};
   const education=(Array.isArray(profile.education)?profile.education:[]).filter(entry=>entry && (entry.institution || entry.period));
   for(const field of asked) {
     // The date a form is signed on: today.
     const signed=signedDatePart(field);
     if(signed){fixed.push(field.id);answers.push({id:field.id,answer:signed});continue;}
+    const link=linkKind(field);
+    if(link && profile.linksOnlyRequired===true && !field.required){fixed.push(field.id);answers.push({id:field.id,answer:null});continue;}
     // Your own answer to this question, written in the profile: used as it stands.
     const mine=ownAnswerFor(field,own);
     if(mine!=null) {
       const value=optionAnswer(field,mine);
       if(value!=null){fixed.push(field.id);answers.push({id:field.id,answer:value});continue;}
     }
+    if(link){fixed.push(field.id);answers.push({id:field.id,answer:linkAnswer(field,profile)});continue;}
     const contact=contactKind(field,fields);
     if(contact) {
       const answer=contact==='fullName'?[value('firstName'),value('lastName')].filter(Boolean).join(' ') || null:contact==='phoneNational'?nationalPhone(value('phone')):value(contact);
@@ -573,7 +606,8 @@ export const aliasCount=book=>Object.values(book?.aliases || {}).reduce((sum,que
 export function mergeGeneratedAnswers(fields,generated,{pay=null}={}) {
   const answerable=new Set(answerableQuestions(fields).map(field=>field.id));
   const proposed=new Map(generated.map(item=>[item.id,item.answer]));
-  return fields.map(field=>({id:field.id,answer:!answerable.has(field.id) ? null
+  const emptyLink=field=>!field.required && answerFormat(field)==='text' && typeof proposed.get(field.id)==='string' && NO_LINK.test(proposed.get(field.id).trim()) && wantsLink(field);
+  return fields.map(field=>({id:field.id,answer:!answerable.has(field.id) || emptyLink(field) ? null
     : proposed.has(field.id) ? withoutTrapWords(field,briefAnswer(field,optionAnswer(field,proposed.get(field.id)),pay)) : null}));
 }
 // A word or phrase an AI trap in the question asked for (see aiTraps), taken out of a text answer
@@ -603,7 +637,7 @@ const ageOn=(dob,now=new Date())=>{
 };
 export function personalContext(profile = {}, questions = []) {
   const details={...profile.applicationDetails};delete details.answerPrompt;
-  const personalInfo=Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github'].filter(key=>typeof profile[key]==='string' && profile[key].trim()).map(key=>[key,profile[key].replace(INVISIBLE_MARKS,'').trim()]));
+  const personalInfo=Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','website','portfolio'].filter(key=>typeof profile[key]==='string' && profile[key].trim()).map(key=>[key,profile[key].replace(INVISIBLE_MARKS,'').trim()]));
   personalInfo.applicationDetails=Object.fromEntries(Object.entries(details).filter(([,value])=>typeof value==='string' && value.trim()));
   // Only for education questions: in profile order, so the nth block gets the nth entry.
   const education=(Array.isArray(profile.education)?profile.education:[]).filter(entry=>entry && (entry.institution || entry.degree)).map(entry=>({school:entry.institution || '',degree:entry.degree || '',years:entry.period || ''}));
@@ -1023,6 +1057,15 @@ export function jdSources(link) {
     return [{kind:'page', url:posting.href}];
   }
   return [];
+}
+// Short text that is only a posting's pay or legal notice ("U.S. locations are categorized into
+// zones...", an equal-opportunity statement): nothing in it says what the job is, and ChatGPT asked
+// to write from it answers with a blank resume.
+const NOTICE = /\b(?:pay (?:transparency|range|may vary)|approach to pay|salary range|base (?:pay|salary)|starting pay|compensation (?:range|will be)|cost of labor|equal (?:employment )?opportunity|reasonable accommodation|protected veteran|privacy (?:notice|policy)|background check)\b/i;
+const DUTIES = /\b(?:responsibilit(?:y|ies)|requirements?|what you(?:'|\u2019)?(?:ll| will)|you(?:'|\u2019)ll|you will|you have|you bring|about the (?:role|job|position|team)|we(?:'|\u2019)re looking|we are looking|is (?:seeking|looking for|hiring)|years? of|minimum qualifications|preferred qualifications|duties|design|develop|build|manage|maintain|support)\b/i;
+export function onlyNotices(text) {
+  const value = String(text || '').trim();
+  return value.length < 1500 && NOTICE.test(value) && !DUTIES.test(value);
 }
 // ---------- Telling a job description from an application form ----------
 // A short line that is an application-form field, button or answer choice, not JD prose.

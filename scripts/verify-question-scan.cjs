@@ -692,6 +692,54 @@ input.addEventListener('mousedown',draw);input.addEventListener('click',draw);in
     ['a notice','<main><h1>SOC Analyst</h1><div>You have already applied for this position.</div></main>','You have already applied'],
     ['a description about applied work','<main><h1>Scientist</h1><p>Applied research, applied to this position daily.</p><button type="button">Apply</button></main>',null]].map(([what,html,expected])=>({
     name:`already applied is read from ${what}: ${expected}`,html,applied:true,check:said=>assert.equal(said,expected)})),
+  // SmartRecruiters (12-16, Bluebeam): the photo box is in the page, every question inside web
+  // components. Only the photo box was read, and the card said "Form filled".
+  ...(()=>{
+    const shadow=(tag,attrs,inside,light='')=>`<${tag} ${attrs}><template shadowrootmode="open">${inside}</template>${light}</${tag}>`;
+    const form=`<main><oc-avatar><input type="file" aria-label="Upload profile image" accept=".bmp,.gif,.jfif,.jpeg,.jpg,.png,.tif,.tiff,.webp"></oc-avatar>
+      <oc-apply-with-resume>${shadow('spl-dropzone','','<input type="file" accept=".pdf,.docx,.png">')}</oc-apply-with-resume>
+      ${shadow('spl-input','label="First name" required','<input id="first-name-input" required>')}
+      ${shadow('spl-radio-group','label="Are you authorized to work in the US?" required','<fieldset role="radiogroup"><slot></slot></fieldset>',['Yes','No'].map(name=>shadow('spl-radio',`role="radio" aria-checked="false" label="${name}" tabindex="0"`,`<label>${name}</label>`)).join(''))}
+      ${shadow('spl-select','label="Years of experience" required','<button type="button" role="combobox" aria-expanded="false" aria-label="Years of experience">Select</button><slot></slot>',['1-3 years','9+ years'].map(name=>shadow('spl-select-option','','<div role="option" aria-selected="false"><slot></slot></div>',name)).join(''))}
+      <oc-resume-upload><span data-test="section-required-mark">*</span>${shadow('spl-dropzone','data-test="resume-upload"','<input type="file" accept=".pdf,.docx,.png">')}</oc-resume-upload>
+      <footer data-test="footer">FOOT</footer></main>`;
+    const open=foot=>`document.body.setHTMLUnsafe(${JSON.stringify(form.replace('FOOT',foot))});
+      for(const radio of document.querySelectorAll('spl-radio'))radio.onclick=()=>{for(const other of document.querySelectorAll('spl-radio'))other.setAttribute('aria-checked',String(other===radio));};
+      for(const row of document.querySelectorAll('spl-select-option'))row.onclick=()=>{for(const other of document.querySelectorAll('spl-select-option'))other.shadowRoot.firstElementChild.setAttribute('aria-selected',String(other===row));};`;
+    const button=action=>shadow('oc-button',`data-test="footer-${action}"`,shadow('spl-button','','<button type="button"><slot></slot></button>',action==='next'?'Next':'Submit')).replace('</template></oc-button>','</template>'+(action==='next'?'Next':'Submit')+'</oc-button>');
+    const host='jobs.smartrecruiters.com';
+    return [
+      {name:"SmartRecruiters' questions are read past its photo box, and only its Resume box takes the resume",host,html:'',setup:open(button('next')),
+        check:fields=>{
+          assert.deepEqual(fields.map(f=>[f.label,f.type,f.required]).sort(),[['Are you authorized to work in the US?','radio',true],['First name','text',true],['Resume','file',true],['Years of experience','combobox',true]]);
+          assert.ok(fields.find(f=>f.type==='file').resumeUpload);
+          assert.deepEqual(fields.find(f=>f.type==='combobox').options,['1-3 years','9+ years']);
+        }},
+      {name:"SmartRecruiters' Yes / No and dropdown keep the answer",host,html:'',setup:open(button('next')),
+        fill:`fields=>fields.filter(f=>['radio','combobox'].includes(f.type)).map(f=>({id:f.id,scanId:f.scanId,answer:f.type==='radio'?'Yes':'9+ years'}))`,
+        after:`()=>[document.querySelector('spl-radio[aria-checked="true"]')?.getAttribute('label'),[...document.querySelectorAll('spl-select-option')].find(row=>row.shadowRoot.firstElementChild.getAttribute('aria-selected')==='true')?.textContent]`,
+        check:({filled,after})=>{assert.ok(filled.every(item=>item.filled),JSON.stringify(filled));assert.deepEqual(after,['Yes','9+ years']);}},
+      {name:"SmartRecruiters' Next is found inside its components",host,html:'',setup:open(button('next')),nextBtn:true,check:moved=>assert.equal(moved?.clicked,'Next')},
+      {name:"SmartRecruiters' Submit is its final button, never taken for Next",host,html:'',setup:open(button('submit')),nextBtn:true,check:moved=>assert.equal(moved,null)},
+      {name:"SmartRecruiters' form still up after Submit is not a sent application",host,html:'',setup:open(button('submit')),state:true,check:state=>assert.deepEqual([state.confirmed,state.pending,state.formGone],[false,true,false])},
+      // Bluebeam (12-16): "N/A" in the optional Website box held page 1 back, with no error seen.
+      {name:"a SmartRecruiters box the site refuses is named, and an optional link box with no link is emptied",host,html:'',
+        setup:`document.body.setHTMLUnsafe(${JSON.stringify('<main><div class="ng-invalid ng-touched">'+shadow('spl-input','label="First name" required class="ng-valid ng-touched"','<input id="first-name-input" required value="Ann">')
+          +shadow('spl-input','label="Website" class="ng-touched ng-invalid"','<input id="website-input" value="N/A">')+'</div><footer data-test="footer">'+button('next')+'</footer></main>')});`,
+        fill:`fields=>(globalThis.was=fields,[])`,
+        after:`()=>{const P=ResumeApplyPage,id=was.find(f=>f.label==="Website").id,first=was.find(f=>f.label==="First name").id;
+          return {problems:P.fieldProblems().map(item=>item.label),logged:P.pageReport().invalidFields,footer:P.smartFooter(),first:P.clearLink(first),site:P.clearLink(id),again:P.clearLink(id),
+            value:[...document.querySelectorAll("spl-input")].map(box=>box.shadowRoot.querySelector("input").value)};}`,
+        check:({after})=>assert.deepEqual(after,{problems:['Website'],logged:['Website'],footer:true,first:false,site:true,again:false,value:['Ann','']})},
+      {name:"SmartRecruiters' success page confirms the application",host,state:true,html:'<main><div data-test="success-page"><p data-test="success-page-confirmation">Your application was sent</p></div></main>',
+        check:state=>{assert.equal(state.confirmed,true);assert.equal(state.confirmation,'your application was sent');}},
+    ];
+  })(),
+  // block.xyz (12-16): the only box named "description" held the pay notice.
+  {name:'a pay notice named "description" inside the posting is read as the whole posting',jd:true,
+    html:`<nav><a href="/jobs">Jobs</a></nav><div id="content"><div class="about"><p>${'You will design and build payment services with a small team. '.repeat(40)}</p>
+      <div class="pay"><div class="description"><p>Block takes a market-based approach to pay, and pay may vary depending on your location.</p></div></div></div></div><footer>Links</footer>`,
+    check:job=>{assert.ok(job.description.length>2000,String(job.description.length));assert.match(job.description,/market-based approach/);}},
   {name:"a posting Apply button is not the application's final button",
     finalBtn:true,
     html:`<header><form role="search"><input name="q" placeholder="Search jobs"></form></header>
@@ -712,12 +760,13 @@ async function load(win,host) {
   await win.loadURL(`https://${host}/`);
   await win.webContents.executeJavaScript(tools);
 }
-function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false,nextBtn=false,missed=false,applied=false}) {
+function scan(win,{html,setup='',discover=false,fill='',after='',state=false,before=[],finalBtn=false,nextBtn=false,missed=false,applied=false,jd=false}) {
   return win.webContents.executeJavaScript(`(async()=>{
     document.body.innerHTML=${JSON.stringify(html)};
     const host=document.getElementById('host');
     if(host)host.attachShadow({mode:'open'}).innerHTML='<label>Inside shadow<input name="s"></label>';
     ${setup}
+    if(${jd})return ResumeApplyPage.job();
     const scanned=ResumeApplyPage.scan();
     if(${!!missed})return {fields:scanned.fields,missed:scanned.missed};
     const fields=scanned.fields;

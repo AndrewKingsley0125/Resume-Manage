@@ -307,7 +307,9 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
     return companies.map(item => item.company).filter(name => name && !own.some(mine => plain(name).includes(mine) || mine.includes(plain(name))));
   }
   function questionProfile(profile) {
-    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','dob','education','certifications','customAnswers'].map(key => [key,profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)]]));
+    return Object.fromEntries(['firstName','lastName','location','email','phone','linkedin','github','website','portfolio','dob','education','certifications','customAnswers'].map(key => [key,profile[key] || '']).concat([['applicationDetails',applicationDetails(profile.applicationDetails)],
+      // Options, "Profile links": optional link boxes are left empty when on.
+      ['linksOnlyRequired',profile.linksOnlyRequired === true]]));
   }
   function detail(job) {
     const profile = profileFor(job);

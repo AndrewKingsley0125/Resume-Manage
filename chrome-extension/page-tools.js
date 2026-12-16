@@ -1,5 +1,5 @@
 (() => {
-  const version = 96;
+  const version = 98;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -201,14 +201,37 @@
     let description = '', found = 'page';
     if (fromSite && fromSite.length >= fromPosting.length * 0.9) {description = fromSite;found = 'site';}
     else if (fromPosting) {description = fromPosting;found = 'posting';}
-    else description = candidates[0] || '';
+    else {
+      description = candidates[0] || '';
+      // A short block named "description" can be one small part of the posting (block.xyz: only
+      // its pay box is named so). The first box around it that holds a whole posting is read
+      // instead, short of one that takes in the site's menus, footer or the application form.
+      if (description && description.length < 1500) {
+        const part = [...document.querySelectorAll('[class*="description" i], [id*="description" i], [class*="job-details" i], [class*="posting" i], article, main, [role="main"]')].find(el => visible(el) && readable(el) === description);
+        for (let box = part?.parentElement; box && box !== document.body; box = box.parentElement) {
+          if (box.querySelector('nav,footer,[role="navigation"],[role="contentinfo"]') || box.querySelectorAll('input:not([type="hidden"]),textarea,select').length > 2) break;
+          const whole = readable(box);
+          if (whole.length >= 1500 && whole.length >= description.length * 2) {description = whole;break;}
+        }
+      }
+    }
     // Tags shown as text on the page itself (a site that escaped its own HTML).
     if (htmlTag.test(description)) description = htmlText(description);
     const company = posting && posting.hiringOrganization && posting.hiringOrganization.name || (/ at (.+)$/.exec(document.title) || [])[1] || '';
     // Form fields on the page and links back to the posting: the background uses them to
     // tell an application form from a posting and to find the posting.
     // A posting's reference number drawn inside its title (JobDiva: "Data Engineer #26-08585") is not part of it.
-    return {title:posting && posting.title || (adapter[1]==='adp'?adapter[3].split(',').map(sel=>text(document.querySelector(sel.trim()))).find(Boolean) || '':text(document.querySelector(adapter[3]))).replace(/\s*#\s*[\w-]*\d[\w-]*$/, '') || document.title, company, description:description.slice(0,200000), source:adapter[1], found, url:location.href, fields:fieldCount(document), postingLinks:postingLinks()};
+    // A Greenhouse job shown on the company's own site (?gh_jid=...): its board is named by the
+    // script or frame that shows it, and the full posting is in Greenhouse's public API.
+    const greenhouseJob = (() => {
+      let id = '';try {id = new URL(location.href).searchParams.get('gh_jid') || '';} catch (_) {return null;}
+      if (!/^\d+$/.test(id)) return null;
+      for (const el of document.querySelectorAll('script[src*="greenhouse.io/embed"],iframe[src*="greenhouse.io/embed"]')) {
+        try {const name = new URL(el.src).searchParams.get('for');if (/^[\w-]+$/.test(name || '')) return {board:name, id};} catch (_) { /* not a link */ }
+      }
+      return null;
+    })();
+    return {greenhouseJob, title:posting && posting.title || (adapter[1]==='adp'?adapter[3].split(',').map(sel=>text(document.querySelector(sel.trim()))).find(Boolean) || '':text(document.querySelector(adapter[3]))).replace(/\s*#\s*[\w-]*\d[\w-]*$/, '') || document.title, company, description:description.slice(0,200000), source:adapter[1], found, url:location.href, fields:fieldCount(document), postingLinks:postingLinks()};
   }
   // Text fields nobody can see or reach are bot traps, even when they have a
   // layout box. Choice and file inputs are often visually hidden on purpose.
@@ -916,6 +939,10 @@
   }
   // The page's words, those drawn inside web components included: ADP's dialogs keep their titles
   // ("Get your verification code", "Enter the Verification Code") in a shadow root.
+  const onSmart=()=>adapter[1]==='smartrecruiters';
+  // The nearest element matching a selector around a control, out through the web components it
+  // is drawn in.
+  const insideOf=(el,selector)=>{for(let node=el;node;){const found=node.closest(selector);if(found)return found;node=node.getRootNode?.().host || null;}return null;};
   function deepText() {
     let said=document.body?.innerText || '';
     for(const shadow of openShadowRoots())for(const el of shadow.children)if(!/^(?:STYLE|SCRIPT|TEMPLATE)$/.test(el.tagName) && visible(el))said+='\n'+(el.innerText || '');
@@ -1038,6 +1065,70 @@
       ensure();
     }
   }
+  // ---------- SmartRecruiters' lists ----------
+  // <spl-select> (a button that opens its rows) and <spl-autocomplete> (a box that searches: City,
+  // school). The rows are components of their own, beside the box or in its shadow root, so the
+  // ARIA links the general way follows lead nowhere.
+  const smartListOf=el=>onSmart()?insideOf(el,'spl-autocomplete,spl-multiselect-autocomplete,spl-select'):null;
+  const smartRows=host=>[...new Set([host,host.shadowRoot].filter(Boolean).flatMap(root=>{
+    const inner=[root,...[...root.querySelectorAll('*')].map(node=>node.shadowRoot).filter(Boolean)];
+    return inner.flatMap(scope=>[...scope.querySelectorAll('spl-select-option')]);
+  }))].filter(row=>!row.hasAttribute('disabled'));
+  const smartRowName=row=>(row.getAttribute('label') || text(row) || text(row.shadowRoot?.querySelector('[role="option"]'))).replace(/\s+/g,' ').trim();
+  // A file its Resume section lists by name.
+  const smartFile=(section,name)=>!!section && deepInside(section,'*').some(node=>!/^(?:STYLE|SCRIPT|INPUT)$/.test(node.tagName) && !node.children.length && name.test(node.textContent || ''));
+  const smartInput=host=>deepInside(host,'input').find(visible) || null;
+  const deepInside=(root,selector)=>{const out=[];const walk=scope=>{out.push(...scope.querySelectorAll(selector));for(const node of scope.querySelectorAll('*'))if(node.shadowRoot)walk(node.shadowRoot);};if(root.shadowRoot)walk(root.shadowRoot);walk(root);return [...new Set(out)];};
+  // What the list shows as chosen, '' while nothing is. Read from the page alone: the component's
+  // own properties belong to the page's scripts, and are not there for an extension to read.
+  function smartValue(host) {
+    const picked=smartRows(host).filter(row=>deepInside(row,'[role="option"][aria-selected="true"]').length).map(smartRowName).filter(Boolean);
+    if(picked.length)return picked.join(', ');
+    return host.matches('spl-select')?'':String(smartInput(host)?.value || '').trim();
+  }
+  async function fillSmartList(entry,answer,ensure) {
+    const host=smartListOf(entry.el),field=entry.field;
+    const search=!host.matches('spl-select'),trigger=search?smartInput(host):deepInside(host,'button[role="combobox"]')[0];
+    if(!trigger)throw new Error('This dropdown could not be opened. Choose it manually.');
+    const waitRows=async ms=>{let rows=[];for(const until=Date.now()+ms;Date.now()<until;){rows=smartRows(host).filter(row=>smartRowName(row) && visible(row));if(rows.length)return rows;await pause(100);}return rows;};
+    for(const wanted of [].concat(answer).map(String)) {
+      let rows=[],found={match:'',candidates:[]};
+      if(search) {
+        // The whole answer first, then its first part ("Austin" of "Austin, Texas, United States").
+        for(const query of [...new Set([wanted,wanted.split(',')[0].trim()])].filter(Boolean)) {
+          ensure();focusControl(trigger);trigger.focus();setValue(trigger,'');setValue(trigger,query);
+          // The list of the search before stays up until the new one arrives.
+          await pause(500);rows=await waitRows(5000);ensure();
+          found=closestOption(rows.map(smartRowName),wanted,field);
+          if(!found.match && rows.length)found=closestOption(rows.map(smartRowName),query,field);
+          if(found.match)break;
+        }
+      } else {
+        ensure();trigger.scrollIntoView({block:'center'});focusControl(trigger);
+        if(trigger.getAttribute('aria-expanded')!=='true')trigger.click();
+        rows=await waitRows(3000);
+        found=closestOption(rows.map(smartRowName),wanted,field);
+      }
+      const row=found.match && rows.find(item=>smartRowName(item)===found.match);
+      if(!row) {
+        for(const type of ['keydown','keyup'])trigger.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,composed:true}));
+        if(rows.length)throw choiceError('No option on this list matches the answer. Choose it manually.',found.candidates?.length?found.candidates:rows.map(smartRowName),wanted);
+        throw new Error('No matching dropdown option appeared. Check this field manually.');
+      }
+      row.scrollIntoView({block:'nearest'});
+      const target=deepInside(row,'[role="option"]')[0] || row;
+      const chosen=()=>normalized(smartValue(host)).includes(normalized(found.match));
+      clickChoice(target);
+      for(let tries=0;tries<15 && !chosen();tries++)await pause(100);
+      if(!chosen() && row.isConnected && visible(row)){row.click();for(let tries=0;tries<15 && !chosen();tries++)await pause(100);}
+      if(!chosen())throw new Error('The dropdown did not keep this choice. Choose it manually.');
+    }
+    if(trigger.isConnected) {
+      if(trigger.getAttribute('aria-expanded')==='true')for(const type of ['keydown','keyup'])trigger.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,composed:true}));
+      blurControl(trigger);
+    }
+    if(!smartValue(host))throw new Error('The dropdown did not keep this choice. Choose it manually.');
+  }
   async function fillSdfSelect(entry,answer,ensure) {
     // A list another dropdown left open would be taken for this one's.
     for(const portal of sdfPortals()) {
@@ -1123,6 +1214,12 @@
       const input=el.matches('input,textarea')?el:comboInput(el);
       if(input)field.inputHints=Object.fromEntries(Object.entries({placeholder:input.getAttribute('placeholder'),autocomplete:input.getAttribute('autocomplete'),inputMode:input.getAttribute('inputmode'),pattern:input.getAttribute('pattern'),maxLength:input.maxLength>0?input.maxLength:null}).filter(([,value])=>value!=null && value!==''));
       if ((type === 'radio' || type === 'checkbox') && members.length > 1) {field.label = groupLabel(members) || el.name || field.label;if(labelStarred)field.required=true;}
+      // SmartRecruiters keeps a choice's question on the group around it, not on the choices.
+      const choices=onSmart() && type==='radio' && insideOf(el,'spl-radio-group');
+      if(choices) {
+        const asked=choices.getAttribute('label') || text(choices.querySelector('[slot^="label"]')) || text(choices.shadowRoot?.querySelector('label'));
+        if(asked){field.label=cleanLabel(asked);field.required=labelStarred || choices.hasAttribute('required');}
+      }
       field.answered=['radio','checkbox'].includes(type)?members.some(member=>member.checked===true || member.getAttribute('aria-checked')==='true' || member.getAttribute('aria-pressed')==='true'):type==='file'?el.files?.length>0:type==='combobox'?!!(comboInput(el)?.value || singleValue(el) || multiValues(el).length):!!String(fieldText(el) || '').trim() && !dialCodeOnly(el,field);
       field.preset=field.answered && preset(el,members,type);
       // Workday's work-experience and education entries: which job or school, and which part.
@@ -1152,6 +1249,10 @@
           if(above){field.label=cleanLabel(above);if(labelStarred)field.required=true;}
         }
       }
+      if(type==='file' && onSmart()) {
+        const box=insideOf(el,'oc-resume-upload');
+        if(box){field.label='Resume';field.required=!!box.querySelector('[data-test="section-required-mark"]') || field.required;}
+      }
       // Test ids name the upload when its text does not ("input-resume", "cover_letter").
       const testIds=type==='file'?[el,el.closest('label')].map(node=>node?.getAttribute('data-testid') || '').concat([...(el.parentElement?.parentElement?.querySelectorAll('input[type="hidden"]') || [])].map(node=>node.name)).join(' '):'';
       if(type==='file'){field.accept=el.accept || '';field.resumeUpload=/resume|r[e\u00e9]sum[e\u00e9]|\bcv\b|curriculum vitae/i.test(field.label+' '+field.name+' '+el.id+' '+testIds) && !/cover.?letter|portfolio/i.test(field.label+' '+field.name+' '+testIds);}
@@ -1160,7 +1261,7 @@
       if(field.resumeUpload && !field.answered) {
         const area=el.closest('.file-upload,[role="group"],fieldset,.form-group') || el.parentElement;
         const fileName=/(?:^|[\s"'(])\w[\w\-()]*\.(?:pdf|docx?|rtf|odt)\b/i;
-        field.answered=fileName.test(area?.innerText || '');
+        field.answered=fileName.test(area?.innerText || '') || onSmart() && smartFile(insideOf(el,'oc-resume-upload'),fileName);
         // Workday lists an uploaded file outside the upload box, under its own automation id.
         if(!field.answered && onWorkday())field.answered=[...document.querySelectorAll('[data-automation-id*="file-upload" i],[data-automation-id*="fileUpload" i]')]
           .some(node=>!node.contains(el) && visible(node) && fileName.test(node.innerText || '') && !/\buploading\b/i.test(node.innerText || ''));
@@ -1184,12 +1285,20 @@
       }
       return [el];
     }
+    // An optional photo box (SmartRecruiters' "Upload profile image") takes pictures only: it is
+    // no question, and no resume goes in it.
+    const photoBox = el => el.type==='file' && !el.required && el.getAttribute('aria-required')!=='true' && !!el.accept && el.accept.split(',').filter(kind=>kind.trim()).every(kind=>/^\s*(?:image\/|\.(?:png|jpe?g|jfif|gif|webp|heic|bmp|tiff?)\b)/i.test(kind.trim()));
     const readScope = scope => {
     for (const el of scope.querySelectorAll(scanSelector)) {
+      // SmartRecruiters' "autocomplete your application" box reads a resume to fill the form in;
+      // the resume itself goes in the form's own Resume box, and the answers come from here.
+      if (onSmart() && el.type==='file' && insideOf(el,'oc-apply-with-resume')) continue;
+      // The phone's country picker follows the number typed beside it.
+      if (onSmart() && el.type!=='tel' && insideOf(el,'spl-phone-field')) continue;
       const custom=el.getAttribute('role')==='combobox' || el.hasAttribute('aria-autocomplete') || workdayPrompt(el);
       if (el.matches('input') && validationOnly(el) && el.parentElement?.querySelector(listboxButton)) continue;
       if (selectShadow(el) || sdfHostOf(el)) continue;
-      if (handled.has(el) || siteFurniture(el) || trapField(el) || el.disabled || el.getAttribute('aria-disabled')==='true' || el.readOnly && !custom || el.closest(popupSelector)) continue;
+      if (handled.has(el) || photoBox(el) || siteFurniture(el) || trapField(el) || el.disabled || el.getAttribute('aria-disabled')==='true' || el.readOnly && !custom || el.closest(popupSelector)) continue;
       const role=el.getAttribute('role') || '',native=el.matches('input,select,textarea');
       // Only the outermost editable box is the field; its paragraphs are editable too.
       if (!native && el.matches(editableSelector) && (!el.isContentEditable || el.parentElement?.isContentEditable)) continue;
@@ -1261,8 +1370,18 @@
     readScope(root);
     // A form built of web components (SmartRecruiters) has its controls inside their shadow
     // roots, where the page itself shows none: read there, the same way, only when the page
-    // gave no questions at all.
-    if (!fields.length) for (const shadow of openShadowRoots()) readScope(shadow);
+    // gave no questions at all, or nothing but upload boxes beside such components.
+    // On SmartRecruiters always: its Yes / No choices are in the page, the boxes and lists beside
+    // them are not.
+    if (onSmart() || !fields.length || fields.every(field => field.type==='file') && !sdfHosts().length) for (const shadow of openShadowRoots()) readScope(shadow);
+    if (onSmart()) for (const field of fields.filter(item => item.type==='combobox')) {
+      const host=smartListOf(scanned.get(field.id).el);
+      if (!host) continue;
+      const search=!host.matches('spl-select'),multiple=host.matches('spl-multiselect-autocomplete') || host.hasAttribute('multiple'),options=search?[]:[...new Set(smartRows(host).map(smartRowName).filter(Boolean))];
+      const required=field.required || host.hasAttribute('required');
+      Object.assign(field,{controlKind:'smart-list',allowFreeText:false,answered:!!smartValue(host),preset:false,value:smartValue(host),required,options,
+        answerFormat:options.length?multiple?'multiple':'single':'text',optionsStatus:options.length?'complete':'not-applicable',...(options.length?{}:{fillMode:search?'search':'local'})});
+    }
     for (const host of sdfHosts()) {
       const off=host.getAttribute('disabled');
       if (handled.has(host) || siteFurniture(host) || off!==null && off!=='false') continue;
@@ -1538,10 +1657,11 @@
         field.optionsStatus=field.options.length?'complete':'unavailable';continue;
       }
       if(field.type==='radio' || field.type==='checkbox') {
-        field.options=members.map(member=>member.matches('input')?[...(member.labels || [])].map(text).join(' ') || member.getAttribute('aria-label') || member.value:text(member));
+        field.options=members.map(member=>member.matches('input')?[...(member.labels || [])].map(text).join(' ') || member.getAttribute('aria-label') || member.value:choiceName(member));
         field.optionsStatus=field.options.length?'complete':'unavailable';continue;
       }
       if(field.type!=='combobox' || field.answerFormat==='text')continue;
+      if(field.controlKind==='smart-list')continue;
       if(field.controlKind==='sdf-select'){field.options=[...new Set(sdfItems(el).map(sdfName))];field.optionsStatus=field.options.length?'complete':'unavailable';continue;}
       const input=comboInput(el),trigger=input || el.querySelector('button[aria-haspopup="listbox"],button[aria-expanded]') || el;
       const labels=new Set(),positions=new Map();let complete=true,attemptedSubmit=false;
@@ -2040,6 +2160,7 @@
     const {el,members,field}=entry,answers=[].concat(item.answer);
     if(field.type==='file')return true;
     if(field.controlKind==='sdf-select')return !!sdfValue(el);
+    if(field.controlKind==='smart-list')return !!smartValue(smartListOf(el));
     if(field.type==='combobox') {
       const input=comboInput(el);
       if(menuButton(el))return !!menuButtonValue(el);
@@ -2071,6 +2192,8 @@
     } else if(field.type==='select' || field.type==='multiselect') {
       const chosen=[...el.selectedOptions].filter(option=>option.value && !option.disabled).map(text);
       value=field.type==='multiselect'?chosen:chosen[0];
+    } else if(field.controlKind==='smart-list') {
+      value=smartValue(smartListOf(el));
     } else if(field.controlKind==='sdf-select') {
       value=sdfValue(el);
     } else if(field.type==='combobox') {
@@ -2137,6 +2260,8 @@
         if (!['radio','checkbox'].includes(field.type) && !sameQuestion(label(el),entry.label)) throw new Error('Question changed. Rescan.');
         if(field.controlKind==='sdf-select') {
           await fillSdfSelect(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');});
+        } else if(field.controlKind==='smart-list') {
+          await fillSmartList(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');});
         } else if(field.type==='combobox') {
           await fillCombo(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');},item);
         } else if(field.type==='file') {
@@ -2156,7 +2281,7 @@
           box.files=transfer.files;box.dispatchEvent(new Event('input',{bubbles:true}));box.dispatchEvent(new Event('change',{bubbles:true}));
           // A site may take the file and empty its box at once (Workday does): whether it kept
           // the file is judged by uploadFinished, from the file name the page shows.
-          if(box.files[0]?.name!==fileName && !onWorkday())throw new Error('The site did not keep the selected file. Upload it manually.');
+          if(box.files[0]?.name!==fileName && !onWorkday() && !onSmart())throw new Error('The site did not keep the selected file. Upload it manually.');
           entry.uploadInput=box;entry.uploadName=fileName;
         } else if (field.type === 'select' || field.type === 'multiselect') {
           if(field.fillMode==='local') {
@@ -2347,6 +2472,14 @@
       .some(node=>visible(node) && READING.test((node.innerText || '').slice(0,600)));
     await pause(300);
     const until=Date.now()+ms;
+    // SmartRecruiters takes the file and empties its box at once, then lists the file by name in
+    // its Resume section, inside web components.
+    if(onSmart()) {
+      const section=insideOf(entry.uploadInput || entry.el,'oc-resume-upload') || document.querySelector('oc-resume-upload') || deepAll('oc-resume-upload')[0];
+      const shown=()=>smartFile(section,NAMED);
+      while(!shown() && Date.now()<until)await pause(200);
+      return shown()?{status:'done'}:{status:'failed',message:`The site did not show ${fileName} as uploaded.`};
+    }
     while((busy() && !listedDone() || reading()) && Date.now()<until)await pause(200);
     if(reading())return {status:'stuck',message:`The site is still reading ${fileName}.`};
     if(busy() && !listedDone())return {status:'stuck',message:`The site started uploading ${fileName} but did not finish.`};
@@ -2591,7 +2724,7 @@
   }
   function blocker() {
     const onScreen=el=>{const box=el.getBoundingClientRect();return visible(el) && box.width>30 && box.height>30 && box.bottom>0 && box.right>0;};
-    const captcha='iframe[src*="recaptcha/api2/bframe"],iframe[src*="recaptcha/enterprise/bframe"],iframe[src*="recaptcha/api2/anchor"]:not([src*="size=invisible"]),iframe[src*="recaptcha/enterprise/anchor"]:not([src*="size=invisible"]),iframe[src*="hcaptcha.com"],iframe[src*="challenges.cloudflare.com"]';
+    const captcha='iframe[src*="captcha-delivery.com/captcha"],iframe[src*="recaptcha/api2/bframe"],iframe[src*="recaptcha/enterprise/bframe"],iframe[src*="recaptcha/api2/anchor"]:not([src*="size=invisible"]),iframe[src*="recaptcha/enterprise/anchor"]:not([src*="size=invisible"]),iframe[src*="hcaptcha.com"],iframe[src*="challenges.cloudflare.com"]';
     if([...document.querySelectorAll(captcha)].some(onScreen))return {kind:'captcha',message:'Solve the CAPTCHA on the page. Auto-fill will continue by itself.'};
     if(policyDialog())return {kind:'policy-consent',message:'The site shows a consent notice. Accept it on the page. Auto-fill will continue by itself.'};
     // Before the sign-in checks: ADP keeps its "Tell us about yourself" form behind this choice.
@@ -2827,7 +2960,7 @@
   // What a button is called, without the arrows, chevrons and punctuation sites decorate it
   // with ("Continue →", "Next »", "Save and continue..."), and with its tooltip as a last resort
   // for a button drawn as an icon alone.
-  const buttonName = button => (text(button) || button.value || button.getAttribute('aria-label') || button.getAttribute('title') || '')
+  const buttonName = button => (text(button) || text(button.getRootNode?.().host) || button.value || button.getAttribute('aria-label') || button.getAttribute('title') || '')
     .replace(/\s+/g, ' ').replace(/^[\s<«‹←⟵]+/, '').replace(/[\s>»›→⟶.…:·|]+$/, '').trim();
   // The last action of an application: the button that sends it. Nothing else may be clicked
   // for it, and nothing that says this is ever taken for a step.
@@ -2839,12 +2972,24 @@
   // "Submit" on the last step. Found by its automation id, since it sits in the page's footer,
   // which the general search below leaves out.
   const WORKDAY_STEP='button[data-automation-id="pageFooterNextButton"],button[data-automation-id="bottom-navigation-next-button"]';
+  // SmartRecruiters draws its step buttons as web components at the foot of each page, named for
+  // what they do: "footer-next", "footer-submit". The button that takes the click is inside.
+  const smartStep=action=>{
+    if(!onSmart())return null;
+    for(const host of deepAll(`[data-test="footer-${action}"]`)) {
+      let button=host;
+      for(let depth=0;depth<4 && button && !button.matches('button');depth++)button=button.querySelector('button') || button.shadowRoot?.querySelector('button') || button.querySelector('spl-button') || button.shadowRoot?.querySelector('spl-button') || null;
+      if(button?.matches('button') && visible(button))return {button,name:text(host) || (action==='submit'?'Submit':'Next'),off:button.disabled || button.getAttribute('aria-disabled')==='true' || host.hasAttribute('disabled')};
+    }
+    return null;
+  };
   const workdayStep=()=>onWorkday() && [...document.querySelectorAll(WORKDAY_STEP)].find(button=>visible(button) && !button.disabled && button.getAttribute('aria-disabled')!=='true') || null;
   const finalNamed=button=>FINAL_NAME.test(buttonName(button)) || /\bsubmit\b/i.test(buttonName(button));
   // The button that moves this page on, and never the one that sends the application.
   function nextButton() {
     const step=workdayStep();
     if(step)return finalNamed(step)?null:step;
+    if(onSmart()){const next=smartStep('next');return !smartStep('submit') && next && !next.off?next.button:null;}
     const buttons=[...document.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]')].filter(button=>visible(button) && !button.disabled && button.getAttribute('aria-disabled')!=='true' && !button.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]'));
     // "Submit", "Send application", "Finish": a page that offers one is the last page.
     const finals=buttons.filter(button=>FINAL_NAME.test(buttonName(button)) || /\bsubmit\b/i.test(buttonName(button)));
@@ -2973,6 +3118,7 @@
   function submitButton() {
     const step=workdayStep();
     if(step && finalNamed(step))return step;
+    if(onSmart()){const send=smartStep('submit');return send && !send.off?send.button:null;}
     const label=button=>(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
     const final=FINAL_NAME;
     // Navigation links are not submit buttons; a link acting as a button (role=button or #/js
@@ -3030,7 +3176,9 @@
   function submitState(before) {
     const now=confirmations();
     const fresh=now.filter(item=>!(before || []).includes(item));
-    const fields=fieldCount(document);
+    // SmartRecruiters' fields and buttons are inside web components: counted there, or its form
+    // would look gone while it is still up.
+    const fields=onSmart()?deepAll('input:not([type="hidden"]),textarea,select').filter(visible).length:fieldCount(document);
     // A page still being drawn has no fields yet, which is not the form going away.
     const loading=document.readyState!=='complete';
     // A step button still on the page means the application is still open, even where few
@@ -3038,8 +3186,9 @@
     const name=el=>(text(el) || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
     const stepName=/^(?:next|next step|next page|continue|save (?:and|&) (?:continue|next)|back|go back|previous(?: step)?|review|review (?:your |my )?(?:application|answers)|submit|submit (?:my |your |the )?application|send(?: (?:my |the ))?application|complete(?: (?:my |the ))?application|complete|finish(?: (?:my |the )?application)?|upload|upload (?:a |your )?(?:file|resume|r[e\u00e9]sum[e\u00e9]|cv)|attach|attach (?:a |your )?(?:file|resume)|choose file|add file)$/i;
     const pending=[...document.querySelectorAll('button,input[type="submit"],input[type="button"],[role="button"],a[role="button"]')]
-      .some(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]') && stepName.test(name(el))) || !!workdayStep();
-    return {confirmed:fresh.length>0, confirmation:fresh[0] || '', fields, loading, pending, url:location.href, formGone:!loading && !pending && fields<2};
+      .some(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]') && stepName.test(name(el))) || !!workdayStep() || !!smartStep('next') || !!smartStep('submit');
+    return {confirmed:fresh.length>0, confirmation:fresh[0] || '', fields, loading, pending, url:location.href, // SmartRecruiters has a page of its own for an application it took: only that one counts.
+      formGone:!onSmart() && !loading && !pending && fields<2};
   }
   // Returns the confirmations already shown, so only a new one counts as the site accepting it,
   // and the page clicked from, so a submission that never left it is not taken as finished.
@@ -3086,7 +3235,8 @@
   // The confirmation messages this page shows now, each once, in lower case.
   function confirmations() {
     const shown=String(document.body?.innerText || '').replace(/\s+/g,' ').slice(0,50000);
-    return [...new Set([...shown.matchAll(confirmationPattern)].map(match=>match[0].toLowerCase().replace(/\s+/g,' ').trim()))];
+    const done=onSmart() && deepAll('[data-test="success-page"]').find(visible);
+    return [...new Set([...(done?[[(text(deepAll('[data-test="success-page-confirmation"]').find(visible)) || 'application submitted').toLowerCase().slice(0,200)]]:[]),...shown.matchAll(confirmationPattern)].map(match=>match[0].toLowerCase().replace(/\s+/g,' ').trim()))];
   }
   // The largest box around a scanned question that holds no other question.
   function questionBoxOf(entry) {
@@ -3195,7 +3345,7 @@
     const byUrl=/\.myworkday(?:jobs|site)\.com\/.*\/jobTasks\/completed\//i.test(url) || /applytojob\.com\/apply\/confirm\//i.test(url)
       || /jobs\.(?:eu\.)?lever\.co\/[^/]+\/[^/]+\/thanks/i.test(url) || /greenhouse\.io\/.*\/confirmation/i.test(url);
     const said=confirmations()[0] || '';
-    const formUp=[...document.querySelectorAll('input:not([type="hidden"]):not([type="search"]),textarea,select')].filter(el=>visible(el) && !el.closest('header,nav,footer')).length>=3;
+    const formUp=(onSmart()?deepAll:selector=>[...document.querySelectorAll(selector)])('input:not([type="hidden"]):not([type="search"]),textarea,select').filter(el=>visible(el) && !el.closest('header,nav,footer')).length>=3;
     return {submitted:(byUrl || !!said) && !formUp,said,byUrl};
   }
   // You clicked a final Submit yourself: the background then watches this tab for a
@@ -3242,6 +3392,15 @@
   // as wrong. Marked by the page (aria-invalid), by the message tied to the box or written inside
   // the question's own box, by the browser's own check of the box (a pattern, a type, a length),
   // or simply required and still empty. {id, label, error, empty, hints}: never the value typed.
+  const smartInvalid=el=>onSmart() && !!insideOf(el,'.ng-valid,.ng-invalid')?.matches('.ng-invalid.ng-touched');
+  const smartFooter=()=>!!(smartStep('next') || smartStep('submit'));
+  // Empties an optional link box that holds no link ("N/A"). A link you typed is never touched.
+  function clearLink(id) {
+    const entry=scanned.get(id);
+    if(!entry || entry.field.required || !entry.el.isConnected || !/^(?:INPUT|TEXTAREA)$/.test(entry.el.tagName) || /\S\.\S/.test(entry.el.value || '') || !entry.el.value)return false;
+    setValue(entry.el,'');entry.el.dispatchEvent(new FocusEvent('blur'));entry.el.dispatchEvent(new FocusEvent('focusout',{bubbles:true,composed:true}));
+    return !entry.el.value;
+  }
   function fieldProblems() {
     const all=[...scanned.values()].filter(entry=>entry.el?.isConnected);
     const controls=entry=>[entry.el,...(entry.members || [])].filter(Boolean);
@@ -3265,7 +3424,7 @@
       if(!own.some(control=>visible(control)) && !['radio','checkbox'].includes(field.type))continue;
       let error='';
       for(const control of own)for(const attr of ['aria-errormessage','aria-describedby'])for(const ref of (control.getAttribute?.(attr) || '').split(/\s+/).filter(Boolean)) {
-        const node=document.getElementById(ref);
+        const node=(control.getRootNode?.().getElementById?.(ref)) || document.getElementById(ref);
         const said=node && visible(node)?clip(text(node)):'';
         if(said && !error && (attr==='aria-errormessage' || /error|invalid|alert/i.test(`${node.className} ${node.id} ${node.getAttribute('role') || ''}`)))error=said;
       }
@@ -3275,7 +3434,8 @@
           .find(candidate=>visible(candidate) && !candidate.matches('input,select,textarea') && !candidate.querySelector('input,select,textarea') && clip(text(candidate)));
         if(node)error=clip(text(node));
       }
-      const flagged=own.some(control=>control.getAttribute?.('aria-invalid')==='true');
+      // SmartRecruiters marks the box's own component, never the box itself.
+      const flagged=own.some(control=>control.getAttribute?.('aria-invalid')==='true' || smartInvalid(control));
       const validity=el.willValidate && el.validity && !el.validity.valid?el.validity:null;
       // The browser's own check: a value in the wrong form (valueMissing is the empty case below).
       const badForm=validity && (validity.patternMismatch || validity.typeMismatch || validity.tooShort || validity.tooLong || validity.rangeUnderflow || validity.rangeOverflow || validity.stepMismatch || validity.badInput);
@@ -3295,7 +3455,7 @@
     const clip = value => String(value || '').replace(/\s+/g, ' ').trim().slice(0, 300);
     const errors = [...document.querySelectorAll('[role="alert"],[aria-live="assertive"],[data-automation-id="errorMessage"],[data-automation-id*="error" i],[class*="error" i]:not(input):not(select):not(textarea),[id*="error" i]:not(input)')]
       .filter(el => shown(el) && clip(text(el)) && !el.querySelector('input,select,textarea')).map(el => clip(text(el)));
-    const invalid = [...document.querySelectorAll('[aria-invalid="true"]')].filter(visible).map(el => clip(label(el) || el.name || el.id)).filter(Boolean);
+    const invalid = [...[...document.querySelectorAll('[aria-invalid="true"]')].filter(visible).map(el => clip(label(el) || el.name || el.id)), ...[...scanned.values()].filter(entry => entry.el?.isConnected && smartInvalid(entry.el)).map(entry => clip(entry.field.label))].filter(Boolean);
     const jdBox = adapter[2] ? document.querySelector(adapter[2]) : null;
     return {
       url: location.href, title: clip(document.title), site: adapter[1] || '', frame: window !== window.top,
@@ -3481,5 +3641,5 @@
     if (page.length < 2000 && area !== document.body) page = safeMarkup(document.body, SNAPSHOT_PAGE);
     return {url:location.origin + location.pathname, title:document.title.slice(0, 200), at:new Date().toISOString(), fields, lists, page, version};
   }
-  globalThis.ResumeApplyPage = {version,alive,halt,pageReport,postingGone,postingClosed,alreadyApplied,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,acceptPolicy,fieldProblems,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,alive,halt,pageReport,postingGone,postingClosed,alreadyApplied,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,acceptPolicy,fieldProblems,clearLink,smartFooter,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
 })();

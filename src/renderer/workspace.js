@@ -257,6 +257,9 @@
         `<a href="${escAttr(p.github)}" target="_blank" rel="noopener noreferrer">${escHtml(p.github)}</a>${tag}`,
       ]);
     }
+    for (const [name, link] of [['Website', p.website], ['Portfolio', p.portfolio]]) {
+      if (link) online.push([name, `<a href="${escAttr(link)}" target="_blank" rel="noopener noreferrer">${escHtml(link)}</a>`]);
+    }
     if (online.length) {
       out.push(detailGridSection('Online', online, { rawHtml: true }));
     }
