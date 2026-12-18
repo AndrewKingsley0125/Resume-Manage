@@ -616,6 +616,10 @@ async function submitCheck(id) {
   // page it was on must have been left, over several checks in a row: a next step that was still
   // loading, or one asking a single question, keeps the application open instead.
   if(state.confirmed){await onSubmitSucceeded(id,watch,state);return {done:true,message:'The site confirmed the application.'};}
+  // A page the site shows only for an application it took (Workday's .../jobTasks/completed/
+  // application, its Candidate Home, with no confirmation words on it).
+  const landed=await page(run.jobTabId,'submittedPage').catch(()=>null);
+  if(landed?.sure){await onSubmitSucceeded(id,watch,{...state,confirmation:landed.said || 'the page the site shows for a sent application'});return {done:true,message:'The site confirmed the application.'};}
   // The site emptied the form it was sent (Dover), over two looks in a row: taken.
   if(state.emptied) {
     if((watch.emptied || 0)>=1){await onSubmitSucceeded(id,watch,{...state,confirmation:'the form was sent and emptied'});return {done:true,message:'The site took the application and emptied its form.'};}
@@ -2253,16 +2257,20 @@ async function signInToSite(id, run) {
     await waitComplete(run.jobTabId).catch(() => {});
     await page(run.jobTabId, 'settled').catch(() => {});
   };
-  let page_now = await page_(run, 'authPage');
-  // The boxes come only once email is chosen (Workday: "Sign in with email").
-  if (page_now?.kind === 'reveal') {
-    const shown = await page_(run, 'fillAuth', [{}]);
-    if (!shown?.done) return {done:false};
-    await settle();
-    page_now = await page_(run, 'authPage');
-    if (page_now?.kind === 'reveal') return {done:false};
-  }
-  if (!page_now) return {done:false};
+  // The boxes come only once email is chosen (Workday: "Sign in with email"), and the choice can
+  // come back after moving between Sign In and Create Account: it is made wherever it shows.
+  const revealed = async () => {
+    let now = await page_(run, 'authPage');
+    for (let i = 0; i < 2 && now?.kind === 'reveal'; i++) {
+      const shown = await page_(run, 'fillAuth', [{}]);
+      if (!shown?.done) break;
+      await settle();
+      now = await page_(run, 'authPage');
+    }
+    return now;
+  };
+  let page_now = await revealed();
+  if (!page_now || page_now.kind === 'reveal') return {done:false};
   // 1. Apply as a guest, wherever the site offers it.
   if (page_now.kind === 'guest') {
     const went = await page_(run, 'fillAuth', [{}]);
@@ -2287,14 +2295,16 @@ async function signInToSite(id, run) {
   //    site seldom has an account for you yet (each Workday employer keeps its own).
   if (page_now.kind === 'signin' && page_now.canSignUp) {
     const moved = await page_(run, 'switchAuth', ['signup']);
-    if (moved?.done) {await settle();page_now = await page_(run, 'authPage') || page_now;}
+    if (moved?.done) {await settle();page_now = await revealed() || page_now;}
   }
   // The country the profile lives in, for a sign-up form that asks it.
   const country = (await request(jobPath(id)).catch(() => null))?.profile?.applicationDetails?.country || '';
   const submit = async () => {
     // Making the account is what sends the link; signing in right after does not.
     if (Date.now() - ((await getRun(id)).linkAskedAt || 0) > 90000) await saveRun(id, {linkAskedAt: Date.now()});
+    if (page_now.kind === 'reveal' || (await page_(run, 'authPage'))?.kind === 'reveal') page_now = await revealed() || page_now;
     const done = await page_(run, 'fillAuth', [{...credentials, country}]);
+    if (done?.kind === 'reveal') return {done:false, kind:'reveal', message:'the page kept offering "Sign in with email" without showing its boxes'};
     if (!done?.done) return {done:false, kind:page_now.kind, message:done?.message || 'the page changed'};
     // A slow site is given time: up to about ten seconds to move on, or to say what is wrong.
     let refused = '';
@@ -2322,7 +2332,7 @@ async function signInToSite(id, run) {
   if (!result.done && result.kind === 'signup' && (page_now.canSignIn || /exist|already|registered|taken|in use|sign in/i.test(result.refused || ''))) {
     const back = await page_(run, 'switchAuth', ['signin']);
     if (back?.done) await settle();
-    page_now = await page_(run, 'authPage') || page_now;
+    page_now = await revealed() || page_now;
     if (page_now.kind === 'signin') result = await submit();
   }
   if (result.done) {
@@ -2857,6 +2867,12 @@ const FLOW_STEPS = {
       // not turn it into a JD.
       if (job?.applicationForm && !best) throw Object.assign(new Error(message), {final:true});
       if (job?.botCheck) note = "the site's bot check is still on the page: reading it again shortly";
+      // The site's server did not answer (504 Gateway Timeout): the page is loaded again for the next read.
+      else if (job?.serverDown) {
+        note = 'The job site is not answering right now (it shows "' + job.serverDown + '"). Try this job again later.';
+        const tabId = (await getRun(id)).jobTabId;
+        if (Number.isInteger(tabId)) {await new Promise(resolve => setTimeout(resolve, 4000));await chrome.tabs.reload(tabId).catch(() => {});await waitComplete(tabId).catch(() => {});}
+      }
       else if (!String(job?.description || '').trim()) note = message || '';
       if (String(job?.description || '').trim().length > String(best?.description || '').trim().length) best = {title:String(job.title || ''), description:String(job.description || '')};
     } catch (error) {
@@ -3168,6 +3184,14 @@ const FLOW_STEPS = {
     return {note:note || `to "${target.label}"`};
   },
   correct: async id => {
+    const tabId = (await getRun(id)).jobTabId;
+    // A date the site calls invalid while its boxes read right (Workday kept an earlier entry).
+    const dated = await inFrames(tabId,'redoInvalidDates').catch(() => []);
+    const redone = dated.reduce((sum, one) => sum + (one.result.redone || 0), 0);
+    if (redone) chrome.runtime.sendMessage({event:'fill-progress',id,message:`Entered ${redone === 1 ? 'a date' : `${redone} dates`} again that the site called invalid.`}).catch(()=>{});
+    // A "you must read and accept" notice linked from the form: opened and accepted.
+    const consent = (await inFrames(tabId,'openRequiredConsent').catch(() => [])).find(one => one.result.opened);
+    if (consent) chrome.runtime.sendMessage({event:'fill-progress',id,message:consent.result.accepted ? `Opened "${consent.result.link}" and accepted it ("${consent.result.button}").` : `Opened "${consent.result.link}", but its notice could not be accepted: accept it on the page.`}).catch(()=>{});
     await correctExperience(id);
     await correctPhone(id);
     await fillFormPasswords(id);

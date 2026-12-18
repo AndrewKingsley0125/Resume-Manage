@@ -1,5 +1,5 @@
 (() => {
-  const version = 127;
+  const version = 138;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -29,6 +29,12 @@
     return false;
   }
   const text = el => (el ? el.innerText || el.textContent || '' : '').replace(/\s+/g, ' ').trim();
+  // A key pressed on a control as a person would: keydown and keyup, with keypress for Enter.
+  const KEY_CODES = {Enter:13, Escape:27, ArrowUp:38, ArrowDown:40};
+  const pressKey = (el, key, {press = false} = {}) => {
+    const code = KEY_CODES[key], init = code ? {key, code:key, keyCode:code, which:code} : {key};
+    for (const type of press ? ['keydown', 'keypress', 'keyup'] : ['keydown', 'keyup']) el.dispatchEvent(new KeyboardEvent(type, {...init, bubbles:true, cancelable:true, composed:true}));
+  };
   // A list's first row that only says to choose ("Please select", "--None--"), though it has a
   // value of its own (Taleo): no answer, and none to offer.
   const placeholderOption = option => option.index === 0 && /^(?:[-\u2013\s]*(?:please )?(?:select|choose)(?: (?:one|an? (?:option|answer)|from (?:the )?list))?[-\u2013.\u2026\s]*|[-\u2013]+[-\u2013\s]*(?:none[-\u2013\s]*)?)$/i.test(text(option));
@@ -179,7 +185,15 @@
   // "Just a moment...", "Verify you are human"): nothing of the posting or the form is there yet.
   const BOT_CHECK=/performing security verification|checking (?:if the site connection is secure|your browser)|verify(?:ing)? (?:that )?you are (?:a )?(?:human|not a (?:bot|robot))|just a moment\.\.\.|attention required!? ?\| ?cloudflare|enable javascript and cookies to continue|security service to protect against malicious bots/i;
   const botCheck=()=>{const said=String(document.body?.innerText || '');return said.length<2500 && BOT_CHECK.test(`${document.title} ${said}`);};
+  // The site's server failing to answer (CloudFront "504 Gateway Timeout ... The request could not
+  // be satisfied", 502 Bad Gateway, 503 Service Unavailable): a short page with that and nothing else.
+  // Boxes a person types or chooses in: not hidden fields and not buttons drawn as inputs.
+  const TYPED_INPUT='input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"])';
+  const SERVER_DOWN=/\b(?:50[0234]|429)\b[^\n]{0,40}\b(?:gateway time-?out|bad gateway|service (?:temporarily )?unavailable|internal server error|too many requests)\b|the request could not be satisfied|\b(?:gateway time-?out|bad gateway|service (?:temporarily )?unavailable)\b/i;
+  const serverDown=()=>{const said=String(document.body?.innerText || '');if(said.length>2500)return '';const found=(document.title+'\n'+said).match(SERVER_DOWN);return found?(said.match(/\b(?:50[0234]|429)\b[^\n]{0,40}/) || [found[0]])[0].trim().slice(0,60):'';};
   async function job() {
+    const down=serverDown();
+    if(down)return {title:'',company:'',description:'',source:adapter[1],found:'server-down',serverDown:down,url:location.href,fields:0,postingLinks:[]};
     if(botCheck())return {title:'',company:'',description:'',source:adapter[1],found:'bot-check',botCheck:true,url:location.href,fields:0,postingLinks:[]};
     const walk = value => {
       if (!value || typeof value !== 'object') return null;
@@ -555,6 +569,8 @@
     return date && !Number.isNaN(date.getTime()) ? {date, text: formatDate(date, shape)} : null;
   }
   const dateHint = box => `${box.getAttribute('data-automation-id') || ''} ${box.getAttribute('aria-label') || ''} ${box.id || ''}`;
+  // Which part of a date a Workday box holds: 'month', 'day', 'year' or ''.
+  const datePartKind = box => /month/i.test(dateHint(box)) ? 'month' : /\bday\b|dateSectionDay/i.test(dateHint(box)) ? 'day' : /year/i.test(dateHint(box)) ? 'year' : '';
   // The date each Workday box was asked to hold: {month, day, year}, by its wrapper.
   const datesAsked = new WeakMap();
   // Puts right what the calendar left (the day beside the one wanted, a digit lost while typing):
@@ -571,9 +587,9 @@
           const held = now(box);
           if (held === want[name]) break;
           if (!Number.isFinite(held) || Math.abs(held - want[name]) > 31) {focusControl(box);setValue(box, String(want[name]));await pause(80);if (now(find() || box) !== want[name]) break;continue;}
-          const key = held < want[name] ? 'ArrowUp' : 'ArrowDown', code = held < want[name] ? 38 : 40;
+          const key = held < want[name] ? 'ArrowUp' : 'ArrowDown';
           focusControl(box);
-          for (const type of ['keydown', 'keyup']) box.dispatchEvent(new KeyboardEvent(type, {key, code:key, keyCode:code, which:code, bubbles:true, cancelable:true}));
+          pressKey(box, key);
           await pause(40);
           if (now(find() || box) === held) break;
         }
@@ -584,12 +600,39 @@
     const wrong = parts().find(box => now(box) !== want[kind(box)]);
     if (wrong) throw new Error(`The date shows ${now(wrong) || 'nothing'} for its ${kind(wrong)} instead of ${want[kind(wrong)]}. Set it on the page.`);
   }
+  // A Workday date the page calls invalid ("Invalid Date: 12//2012") although each of its boxes
+  // shows its part: Workday kept an earlier, broken entry. The date is entered again through
+  // Workday's own keys (the day stepped away and back), so the site takes it from the boxes.
+  async function redoInvalidDates() {
+    if (!onWorkday()) return {redone:0};
+    const kind = datePartKind;
+    const now = box => parseInt(box.getAttribute('aria-valuenow') || box.getAttribute('aria-valuetext') || box.value || '', 10);
+    let redone = 0;
+    for (const wrap of [...document.querySelectorAll('[data-automation-id="dateInputWrapper"]')].filter(visible)) {
+      const field = wrap.closest('fieldset,[data-automation-id^="formField-"],[data-fkit-id]');
+      const alert = field && [...field.querySelectorAll('[data-automation-id="inputAlert"],[role="alert"]')].map(text).find(said => /invalid date/i.test(said));
+      if (!alert) continue;
+      const boxes = [...wrap.querySelectorAll('[role="spinbutton"]')].filter(kind);
+      const want = {};
+      for (const box of boxes) want[kind(box)] = now(box);
+      // A part left empty is the fill's to put in; only a whole date is entered again.
+      if (!boxes.length || boxes.some(box => !Number.isFinite(want[kind(box)]))) continue;
+      const step = boxes.find(box => kind(box) === 'day') || boxes.find(box => kind(box) === 'month') || boxes[0];
+      focusControl(step);
+      pressKey(step, 'ArrowDown');await pause(60);
+      pressKey(step, 'ArrowUp');await pause(60);
+      blurControl(step);await pause(120);
+      await correctWorkdayDate(wrap, kind, want);
+      redone++;
+    }
+    return {redone};
+  }
   async function commitWorkdayDate(el) {
     if (!onWorkday()) return;
     const wrap = el.closest('[data-automation-id="dateInputWrapper"]') || el.closest('[data-automation-id^="formField-"]');
     if (!wrap) return;
     const boxes = [...wrap.querySelectorAll('[role="spinbutton"]')];
-    const kind = box => /month/i.test(dateHint(box)) ? 'month' : /\bday\b|dateSectionDay/i.test(dateHint(box)) ? 'day' : /year/i.test(dateHint(box)) ? 'year' : '';
+    const kind = datePartKind;
     const want = {};
     const asked = datesAsked.get(wrap) || {};
     if (kind(el)) {const typed = parseInt(el.dataset.resumeApplyPart || '', 10);if (Number.isFinite(typed)) asked[kind(el)] = typed;datesAsked.set(wrap, asked);}
@@ -754,7 +797,9 @@
   // A listbox whose rows carry no role (Workday's "Select One" menus) lists its <li> rows.
   const listOptions=lists=>[...new Set(lists.flatMap(list=>{
     const found=[...list.querySelectorAll(optionSelector)];
-    return found.length || !list.matches('[role="listbox"]')?found:[...list.querySelectorAll('li')];
+    const all=found.length || !list.matches('[role="listbox"]')?found:[...list.querySelectorAll('li')];
+    // An option drawn inside another (SuccessFactors: li[role=option] > a[role=menuitem]) is that option.
+    return all.filter(option=>!all.some(other=>other!==option && other.contains(option)));
   }))].filter(option=>option.getAttribute('aria-disabled')!=='true' && !option.disabled);
   // Libraries such as react-select open on mouse-down or an arrow key, never on
   // click() alone. Unfocused pages ignore the mouse path, so the key is the fallback.
@@ -826,7 +871,7 @@
       arrowDown(target);
       await pause(40);
     }
-    for(const type of ['keydown','keypress','keyup'])target.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true,composed:true}));
+    pressKey(target,'Enter',{press:true});
   }
   // Oracle's boxes that only suggest (ZIP Code, City, Address Line 1) and keep whatever is typed,
   // unlike its dropdowns (Country, Veteran Status), which look the same but take only a choice.
@@ -1236,7 +1281,7 @@
       }
       const row=found.match && rows.find(item=>smartRowName(item)===found.match);
       if(!row) {
-        for(const type of ['keydown','keyup'])trigger.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,composed:true}));
+        pressKey(trigger,'Escape');
         if(rows.length)throw choiceError('No option on this list matches the answer. Choose it manually.',found.candidates?.length?found.candidates:rows.map(smartRowName),wanted);
         throw new Error('No matching dropdown option appeared. Check this field manually.');
       }
@@ -1249,7 +1294,7 @@
       if(!chosen())throw new Error('The dropdown did not keep this choice. Choose it manually.');
     }
     if(trigger.isConnected) {
-      if(trigger.getAttribute('aria-expanded')==='true')for(const type of ['keydown','keyup'])trigger.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,composed:true}));
+      if(trigger.getAttribute('aria-expanded')==='true')pressKey(trigger,'Escape');
       blurControl(trigger);
     }
     if(!smartValue(host))throw new Error('The dropdown did not keep this choice. Choose it manually.');
@@ -1317,7 +1362,7 @@
     if(shows(wanted))return;
     const press=()=>{for(const type of ['mousedown','mouseup'])input.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,composed:true,button:0,view:window}));};
     const close=async()=>{
-      if(pctyMenu(box))for(const type of ['keydown','keyup'])input.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true}));
+      if(pctyMenu(box))pressKey(input,'Escape');
       blurControl(input);await pause(100);
     };
     try {
@@ -1381,7 +1426,7 @@
       const input=box.querySelector('input');if(!input)break;
       const before=tagsIn(box).length;
       focusControl(input);setValue(input,tag);
-      for(const type of ['keydown','keypress','keyup'])input.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));
+      pressKey(input,'Enter',{press:true});
       for(let tries=0;tries<10 && tagsIn(box).length===before;tries++)await pause(50);
     }
     const input=box.querySelector('input');
@@ -1392,7 +1437,7 @@
     // A list another dropdown left open would be taken for this one's.
     for(const portal of sdfPortals()) {
       const box=insideAll(portal,'input').find(visible) || insideAll(portal,'[role="option"]')[0];
-      if(box)for(const type of ['keydown','keyup'])box.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,composed:true}));
+      if(box)pressKey(box,'Escape');
     }
     await waitFor(()=>!sdfPortals().length,2500);
     sdfFilling=entry.el;
@@ -1410,7 +1455,7 @@
       // A choice closes it by itself, over about a second.
       if(await waitFor(()=>!isOpen(),chosen?2500:40))return;
       const filter=sdfParts(host,'input').find(visible) || trigger;
-      for(const type of ['keydown','keyup'])filter.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,composed:true}));
+      pressKey(filter,'Escape');
       if(!await waitFor(()=>!isOpen(),2500)){clickChoice(trigger);await waitFor(()=>!isOpen(),600);}
     };
     if(!shown().length) {
@@ -1472,6 +1517,19 @@
     for(const el of all)el.click();
     return {clicked:all.length};
   }
+  // A posting's own small forms: send this job to a friend, share it, job alerts, a talent
+  // community or newsletter, and its Save job toggle (Phenom: "Email this job to", "Save job").
+  // Never the application, and their Submit is never the application's.
+  const SHARE_WIDGET=/\b(?:e-?mail|send|share|forward) (?:this )?(?:job|position|posting|opening)\b|\b(?:email|send) (?:it )?to (?:a )?(?:friend|colleague)\b|\brefer (?:a )?friend\b|\bjob alerts?\b|\bget (?:notified|job alerts?)\b|\btalent (?:community|network)\b|\bnewsletter\b|\bsubscribe\b|\bsimilar jobs\b/i;
+  function shareWidget(el) {
+    for(let node=el.parentElement,depth=0;node && depth<7 && node!==document.body;node=node.parentElement,depth++) {
+      if(node.querySelectorAll('input:not([type="hidden"]),textarea,select').length>6)return false;
+      const head=[text(node.querySelector('h1,h2,h3,h4,h5,h6,legend,[role="heading"]')),node.getAttribute('aria-label') || '',node.id || '',typeof node.className==='string'?node.className:'',text(node).slice(0,160)].join(' ');
+      if(SHARE_WIDGET.test(head))return true;
+    }
+    return false;
+  }
+  const saveJobToggle=el=>/^(?:save|saved|unsave|remove saved) (?:this )?job\b/i.test(`${el.getAttribute?.('aria-label') || ''} ${text(el)}`.trim()) || /^(?:save|saved|unsave|remove saved) (?:this )?job\b/i.test(el.closest?.('label,button,[role="button"]') ? text(el.closest('label,button,[role="button"]')) : '');
   function scan() {
     scanned = new Map();scanUrl = location.href;scanId = crypto.randomUUID();
     // A CAPTCHA's own frame ("I'm not a robot", hCaptcha's language menu) holds no application
@@ -1491,7 +1549,7 @@
     // A dropdown's own search box (Ant Design, Dayforce) is a question; only a plain one counts.
     const jobSearch = el => !el.matches('[role="combobox"],[aria-autocomplete]') && !el.closest('[role="combobox"],.ant-select,.Select') && (!!el.closest('[role="search"]') || el.type === 'search')
       || /^(?:q|query|keywords?|search\w*|location)$/i.test(el.name || '') && /\bsearch\b|\bkeywords?\b/i.test(`${el.getAttribute('aria-label') || ''} ${el.placeholder || ''} ${el.getAttribute('data-testid') || ''} ${el.id || ''}`);
-    const siteFurniture = el => !!el.closest('header,footer,nav,[role="banner"],[role="contentinfo"],[role="navigation"]') || utilityForms.has(el.closest('form')) || jobSearch(el);
+    const siteFurniture = el => !!el.closest('header,footer,nav,[role="banner"],[role="contentinfo"],[role="navigation"]') || utilityForms.has(el.closest('form')) || jobSearch(el) || saveJobToggle(el) || shareWidget(el);
     const questionCount = node => [...node.querySelectorAll(scanSelector)].filter(el => countable(el) && !siteFurniture(el)).length;
     const roots = [...document.querySelectorAll(adapter[4])];
     // A form is the application only if it holds most of the page's questions;
@@ -2138,7 +2196,7 @@
     for(const query of [...new Set([answer,answer.split(',').slice(0,2).join(',').trim(),city])]) {
       ensure();focusControl(el);setValue(el,query);
       // Lever looks a place up when a key is pressed, not when the box changes.
-      for(const type of ['keydown','keyup'])el.dispatchEvent(new KeyboardEvent(type,{key:query.slice(-1),bubbles:true}));
+      pressKey(el,query.slice(-1) || ' ');
       await pause(400);
       // Results come from the site: wait until they stop loading and stop changing.
       let last='',since=Date.now();
@@ -2384,7 +2442,7 @@
           ...(path?[{value:path.parent,target:path.parent},{value:path.child,target:path.child}]:[]),
           ...narrowingQueries(typed).map(value=>({value,target:typed}))];
         const queries=searches.filter((search,index)=>searches.findIndex(other=>other.value===search.value)===index);
-        const enter=()=>{for(const type of ['keydown','keypress','keyup'])input.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true,composed:true}));};
+        const enter=()=>pressKey(input,'Enter',{press:true});
         // Workday picks the answer itself when the search finds exactly one result: the choice
         // appears as a selected item and no list opens. That is the answer taken, not "no results".
         const takenByWorkday=()=>field.controlKind==='workday-prompt' && workdayChosen(el).some(chosen=>normalized(chosen)===normalized(typed) || normalized(chosen)===normalized(wanted) || closestOption([chosen],typed,field).match);
@@ -2460,9 +2518,18 @@
         let option=matching(value);
         if(!option && input && !input.readOnly && !multiple) {
           setValue(input,String(value));
+          // Lists that search on key presses only (SuccessFactors' paginated picklist filters on keyup).
+          pressKey(input,String(value).slice(-1) || ' ');
           option=await waitFor(()=>{check();return matching(value);});
         }
         if(!option && !field.allowFreeText)option=await seek(value);
+        // A phone's kind given in other words than the list's (Landline where it offers Home,
+        // Cell where it offers Mobile): the same kind of phone is taken.
+        if(!option && !multiple && /\bphone\b[^?]{0,20}\btype\b|\btype of (?:tele)?phone\b/i.test(field.label || '')) {
+          await open();
+          const kinds=/land|home|house|fixed/i.test(String(value))?[/\bhome\b|land|fixed|residen/i,/\bmobile\b|\bcell/i]:/work|office|business/i.test(String(value))?[/work|office|business/i]:[/\bmobile\b|\bcell/i,/\bhome\b|land/i];
+          for(const kind of kinds){option=options().find(node=>visible(node) && kind.test(text(node)));if(option)break;}
+        }
         if(!option && !multiple && isDegreeField(field)) {
           degreeLevels=true;
           if(input && !input.readOnly && input.value)setValue(input,'');
@@ -2618,7 +2685,7 @@
   async function closePlaceList(el,typed) {
     await pause(350);
     const open=()=>[...document.querySelectorAll('.pac-container')].filter(visible);
-    for(const type of ['keydown','keyup'])el.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true}));
+    pressKey(el,'Escape');
     if(document.activeElement===el)el.blur();
     await pause(150);
     for(const list of open())list.style.display='none';
@@ -2959,7 +3026,7 @@
   function revealSignIn() {
     const own = document.querySelector('[data-automation-id="SignInWithEmailButton"]');
     if (own && visible(own)) return own;
-    return [...document.querySelectorAll('button,[role="button"]')].find(el => visible(el) && /^(?:sign|log) ?in with (?:your )?e-?mail(?: address)?$/i.test(text(el))) || null;
+    return [...document.querySelectorAll('button,[role="button"]')].find(el => visible(el) && /^(?:(?:sign|log) ?(?:in|up)|create (?:an )?account|continue|register) with (?:your )?e-?mail(?: address)?$/i.test(text(el))) || null;
   }
   // A choice of how to apply that offers a way without an account (JobDiva: Sign Into My
   // Account / Create an Account + Apply / Quick Apply (No Account)), with nothing yet to fill in.
@@ -3225,8 +3292,8 @@
     for(let node=el;node && node!==document.body;node=upDeep(node))if(/-/.test(node.tagName) && /pane|modal|dialog|drawer|slide/i.test(node.tagName))return node;
     return null;
   };
-  function policyDialog() {
-    if(!/(^|\.)adp\.com$/.test(location.hostname))return null;
+  function policyDialog(anywhere=false) {
+    if(!anywhere && !/(^|\.)adp\.com$/.test(location.hostname))return null;
     for(const button of deepAll('sdf-button,button,[role="button"],input[type="button"],input[type="submit"]')) {
       if(!visible(button) || !POLICY_BUTTON.test(buttonName(button)) || button.closest('[id*="cookie" i],[class*="cookie" i],[id*="onetrust" i],[class*="onetrust" i]'))continue;
       const area=overlayOf(button);
@@ -3236,20 +3303,40 @@
     }
     return null;
   }
+  // A link in the form that must be opened and its notice accepted before the form is taken
+  // (SuccessFactors: "YOU MUST CLICK HERE TO READ and ACCEPT the data privacy statement BEFORE you
+  // click ... APPLY", which opens its data privacy dialog with Accept). Opened once per page.
+  const READ_AND_ACCEPT=/\b(?:click|tap|open|read)\b[^.]{0,60}\b(?:accept|agree|acknowledge)\b[^.]{0,80}\b(?:privacy|data protection|terms|statement|policy|notice|consent|agreement)\b|\bmust (?:read|open|review) and (?:accept|agree)/i;
+  let readAcceptDone='';
+  async function openRequiredConsent() {
+    const named=el=>(text(el) || el.getAttribute('aria-label') || el.title || '').replace(/\s+/g,' ').trim();
+    const link=document.querySelector('a#dpcsHyperlink,#dpcsHyperlink a,[id*="dpcsHyperlink" i] a')
+      || [...document.querySelectorAll('a,button,[role="button"],[role="link"]')].find(el=>visible(el) && named(el).length<=220 && READ_AND_ACCEPT.test(named(el)));
+    if(!link || !visible(link))return {opened:false};
+    const key=location.pathname+'|'+named(link);
+    if(readAcceptDone===key)return {opened:false,already:true};
+    clickChoice(link);
+    const dialog=await waitFor(()=>policyDialog(true),5000);
+    if(!dialog)return {opened:true,accepted:false,link:named(link).slice(0,80),message:'Its notice did not open.'};
+    const done=await acceptPolicy(true);
+    if(done.accepted)readAcceptDone=key;
+    return {opened:true,accepted:!!done.accepted,button:done.button,link:named(link).slice(0,80)};
+  }
   // Ticks the notice's own consent box where it has one, then presses its button. {accepted, button}.
-  async function acceptPolicy() {
-    let found=policyDialog();
+  async function acceptPolicy(anywhere=false) {
+    const policyDialog_=()=>policyDialog(anywhere);
+    let found=policyDialog_();
     if(!found)return {accepted:false};
     const name=buttonName(found.button);
     const isOff=el=>el.disabled || el.hasAttribute('disabled') && el.getAttribute('disabled')!=='false' || el.getAttribute('aria-disabled')==='true';
     // Some notices turn their button on only once they were read to the end.
     for(const el of [found.area,...insideAll(found.area,'*')])if(el.scrollHeight>el.clientHeight+20 && /auto|scroll/.test(getComputedStyle(el).overflowY)){el.scrollTop=el.scrollHeight;el.dispatchEvent(new Event('scroll',{bubbles:true}));}
     for(const box of insideAll(found.area,'input[type="checkbox"]'))if(!box.checked && !box.disabled && /agree|accept|terms|privacy|consent|read/i.test(`${box.name} ${box.id} ${label(box)}`))clickChoice(box);
-    for(let wait=0;wait<10 && isOff(found.button);wait++){await pause(300);found=policyDialog() || found;}
+    for(let wait=0;wait<10 && isOff(found.button);wait++){await pause(300);found=policyDialog_() || found;}
     if(isOff(found.button))return {accepted:false,button:name,message:'The consent button stayed greyed out.'};
     clickChoice(found.button);
-    if(!await waitFor(()=>!policyDialog(),4000)){const still=policyDialog();if(still)pressButton(still.button);await waitFor(()=>!policyDialog(),3000);}
-    return {accepted:!policyDialog(),button:name};
+    if(!await waitFor(()=>!policyDialog_(),4000)){const still=policyDialog_();if(still)pressButton(still.button);await waitFor(()=>!policyDialog_(),3000);}
+    return {accepted:!policyDialog_(),button:name};
   }
   // A page that asks where to send a code (ADP: email or text to the mobile). Email is always the
   // one taken: the code is read from Gmail, never from a phone. Only a page that offers both an
@@ -3272,7 +3359,12 @@
   }
   const contactFree=name=>String(name || '').replace(/\S+@\S+/g,'(email)').replace(new RegExp(PHONE_NUMBER.source,'g'),'(phone)').replace(/[*xX•]{2,}[\s\d()*xX•-]*\d{2,4}/g,'(phone)').replace(/\s+/g,' ').trim().slice(0,80);
   function codeChannel() {
-    const said=deepText();
+    // A code that is not one sent to you (Postal Code, country code, code of conduct) says nothing.
+    const said=deepText().replace(/\b(?:postal|zip|post|country|area|dial(?:ing)?|phone|region|promo(?:tion)?|discount|referral|job|requisition|source|tax)[ -]?codes?\b|\bcodes? of (?:conduct|ethics)\b/gi,' ');
+    // An application form with boxes to fill (Workday's My Information: name, address, a preferred
+    // way to be contacted) is not a choice of where to send a code: that screen holds the choice only.
+    const boxes=deepAll(`${TYPED_INPUT}:not([type="radio"]):not([type="checkbox"]),select,textarea,[role="combobox"]`).filter(el=>visible(el) && !el.disabled);
+    if(boxes.length>3)return null;
     if(!CHANNEL_PAGE.test(said) || !/\b(?:code|passcode|one[- ]time|verif\w*)\b/i.test(said))return null;
     // A radio drawn inside a web component (ADP's sdf-radio, wfn-radio-button) is taken as the
     // component itself, once. A component holding the whole group is not a choice.
@@ -3564,7 +3656,8 @@
     const buttons=[...dialog.querySelectorAll('button,a[href],[role="button"],input[type="submit"],input[type="button"]')].filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true');
     // "I AGREE TO THESE TERMS" (CareFirst), "I accept", "Agree and continue": any short button that agrees, never one that declines.
     const agrees=el=>{const said=named(el);return said.length<=60 && /\b(?:agree|accept|consent)\b/i.test(said) && !/\b(?:not|don't|do not|disagree|decline|reject|cookies?)\b/i.test(said);};
-    const go=buttons.find(agrees) || buttons.find(el=>/^(?:continue|proceed|next|apply(?: now)?|start(?: application)?|begin(?: application)?|submit|ok|i understand)$/i.test(named(el)));
+    const choosesWay=buttons.some(el=>/autofill with (?:my )?resume|apply manually|use my last application/i.test(named(el)));
+    const go=buttons.find(agrees) || !choosesWay && buttons.find(el=>/^(?:continue|proceed|next|apply(?: now)?|start(?: application)?|begin(?: application)?|submit|ok|i understand)$/i.test(named(el)));
     if(!go)return {clicked:'',dialog:true};
     const clicked=named(go);
     soon(()=>clickChoice(go));
@@ -3573,8 +3666,10 @@
   // A window Apply just opened, answered at once (see answerApplyDialog). Null when none is open.
   async function answerOpenDialog() {const open=applyDialog();return open?answerApplyDialog(open):null;}
   async function openApplication(country='') {
+    // A window Apply opened is answered when it asks for agreement; one offering how to apply
+    // (Workday's "Start Your Application": Autofill with Resume, Apply Manually) is chosen from below.
     const open=applyDialog();
-    if(open)return answerApplyDialog(open);
+    if(open){const answered=await answerApplyDialog(open);if(answered.clicked)return answered;}
     if(/(^|\.)jobvite\.com$/.test(location.hostname) || document.querySelector('form[name="consentForm"]')) {
       const accepted=await dataConsent(country);
       if(accepted)return accepted;
@@ -3590,7 +3685,7 @@
     // Named without arrows and chevrons ("Apply Now →"), web components' buttons included.
     const name=el=>buttonName(el);
     const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && el.getAttribute('data-disabled')!=='true' && !el.closest('footer,[id*="cookie" i],[class*="cookie" i]')
-      && !(el.closest('form')?.querySelector('input:not([type="hidden"]),textarea,select'));
+      && !(el.closest('form')?.querySelector(`${TYPED_INPUT},textarea,select`));
     const controls=[...new Set(deepAll('a[href],button,[role="button"],[role="tab"],input[type="button"]'))].filter(usable)
       .filter(el=>!/linked ?in|indeed|google|facebook|seek|glassdoor|ziprecruiter/i.test(name(el)));
     // Workday asks how to start after Apply: Autofill with Resume is chosen, so Workday reads
@@ -3640,7 +3735,7 @@
     const final=FINAL_NAME;
     // Navigation links are not submit buttons; a link acting as a button (role=button or #/js
     // href) is. Header, nav, footer and cookie banners never hold the form's final button.
-    const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true'
+    const usable=el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && !shareWidget(el)
       && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i],[class*="comment" i],[class*="feedback" i],[class*="chat" i],[id*="comment" i],[id*="feedback" i]')
       && !(el.matches('a[href]') && el.getAttribute('role')!=='button' && !/^(?:#|javascript:)/i.test(el.getAttribute('href') || ''));
     const inForm=button=>button.type==='submit' && button.form?.querySelector('input:not([type="hidden"]),textarea,select');
@@ -4088,6 +4183,22 @@
       .filter(visible).slice(0, 80).map(el => text(el)).filter(said => said && said.length < 300);
     const top = String(document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 1200);
     for (const said of [...spots, top]) {const found = CLOSED.exec(said);if (found) return found[0].trim();}
+    // A closing date already past ("Closed : December 16, 2026", "Application deadline: 12/01/2026").
+    const ended = pastDeadline(top);
+    if (ended) return ended;
+    return null;
+  }
+  function pastDeadline(said) {
+    const DEADLINE = /\b(closed|closing date|close date|closes(?: on)?|application deadline|deadline to apply|apply by|deadline|expires(?: on)?|expiration date|posting end date|end date of posting|posting closes(?: on)?)\s*[:\-]?\s*((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+\d{4}|\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2})/gi;
+    const today = startOfDay(new Date());
+    for (const found of String(said || '').matchAll(DEADLINE)) {
+      const raw = found[2].replace(/(\d)(?:st|nd|rd|th)/i, '$1');
+      let when = null, parts;
+      if ((parts = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/))) when = new Date(+parts[3], +parts[1] - 1, +parts[2]);
+      else if ((parts = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/))) when = new Date(+parts[1], +parts[2] - 1, +parts[3]);
+      else if (!Number.isNaN(Date.parse(raw))) when = startOfDay(new Date(Date.parse(raw)));
+      if (when && !Number.isNaN(when.getTime()) && when < today) return found[0].replace(/\s+/g, ' ').trim();
+    }
     return null;
   }
   // The site knows you already applied to this job (ADP's Apply button reads "Applied"): its own
@@ -4204,5 +4315,5 @@
     if (page.length < 2000 && area !== document.body) page = safeMarkup(document.body, SNAPSHOT_PAGE);
     return {url:location.origin + location.pathname, title:document.title.slice(0, 200), at:new Date().toISOString(), fields, lists, page, version};
   }
-  globalThis.ResumeApplyPage = {version,showSubmit,hasNextStep:()=>!!nextButton(),nextButtonGone,expandSections,answerOpenDialog,alive,halt,pageReport,postingGone,postingClosed,alreadyApplied,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,acceptPolicy,fieldProblems,clearLink,smartFooter,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {redoInvalidDates,openRequiredConsent,version,showSubmit,hasNextStep:()=>!!nextButton(),nextButtonGone,expandSections,answerOpenDialog,alive,halt,pageReport,postingGone,postingClosed,alreadyApplied,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,acceptPolicy,fieldProblems,clearLink,smartFooter,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
 })();

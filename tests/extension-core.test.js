@@ -1059,3 +1059,54 @@ test('profile links: filled from the profile, or only where required, and never 
     [{id:'x',answer:'N/A'},{id:'y',answer:'N/A'},{id:'z',answer:'N/A'}]);
   assert.deepEqual(merged.map(item => item.answer), [null,'N/A','N/A']);
 });
+
+test('race is the profile race on every site: East Asian where offered, else plain Asian, never declined', async () => {
+  const {raceAnswer,profileAnswers}=await import('../chrome-extension/core.mjs');
+  const race='Asian / East Asian';
+  // Workday
+  assert.equal(raceAnswer({label:'Please select the ethnicity which most clearly describes how you identify yourself',type:'combobox',options:['Hispanic or Latino','White (Not Hispanic or Latino)','Asian (Not Hispanic or Latino)','Native Hawaiian or Other Pacific Islander (Not Hispanic or Latino)','Two or More Races (Not Hispanic or Latino)','I do not wish to answer']},race),'Asian (Not Hispanic or Latino)');
+  // Greenhouse
+  assert.equal(raceAnswer({label:'Race',type:'select',options:['American Indian or Alaskan Native','Asian','Black or African American','Hispanic or Latino','White','Decline To Self Identify']},race),'Asian');
+  // A list that names East Asian
+  assert.equal(raceAnswer({label:'Race/Ethnicity',type:'select',options:['East Asian','South Asian','Southeast Asian','White','Prefer not to say']},race),'East Asian');
+  // Check all that apply
+  assert.deepEqual(raceAnswer({label:'Race (select all that apply)',type:'checkbox',answerFormat:'multiple',options:['Asian','White','I prefer not to answer']},race),['Asian']);
+  // Not a race question, a Hispanic yes/no, or no race in the profile: left to the other rules
+  assert.equal(raceAnswer({label:'Are you Hispanic or Latino?',type:'radio',options:['Yes','No']},race),null);
+  assert.equal(raceAnswer({label:'Gender',type:'select',options:['Male','Female']},race),null);
+  assert.equal(raceAnswer({label:'Race',type:'select',options:['Asian','White']},''),null);
+  const {fallbackChoice}=await import('../chrome-extension/core.mjs');
+  assert.equal(fallbackChoice({label:'Ethnicity'},['Hispanic or Latino','Asian (Not Hispanic or Latino)','I do not wish to answer'],race),'Asian (Not Hispanic or Latino)');
+  const {answers}=profileAnswers([{id:'r',label:'Ethnicity',type:'select',options:['Asian','White','Decline to state']}],{applicationDetails:{race}});
+  assert.deepEqual(answers.find(item=>item.id==='r')?.answer,'Asian');
+});
+
+test('race: an option containing East Asian first, else one containing Asian that is not South Asian', async () => {
+  const {raceAnswer}=await import('../chrome-extension/core.mjs');
+  const pick=options=>raceAnswer({label:'Race / Ethnicity',type:'select',options},'Asian / East Asian');
+  assert.equal(pick(['South Asian','East Asian (Chinese, Japanese, Korean)','Southeast Asian','White']),'East Asian (Chinese, Japanese, Korean)');
+  assert.equal(pick(['Asian - South Asian origin','Asian - East Asian origin','Black','Decline to say']),'Asian - East Asian origin');
+  assert.equal(pick(['South Asian','Asian American','White','Decline to say']),'Asian American');
+  assert.equal(pick(['South Asian','Southeast Asian','Asian (Not Hispanic or Latino)','I do not wish to answer']),'Asian (Not Hispanic or Latino)');
+  assert.equal(pick(['South Asian','Asian Indian','Asian','Prefer not to say']),'Asian');
+  assert.equal(pick(['South Asian','White','Decline to say']),null);
+});
+
+test('a free-text answer is mapped to the list the site really offers (SuccessFactors)', async () => {
+  const {fallbackChoice}=await import('../chrome-extension/core.mjs');
+  assert.equal(fallbackChoice({label:'Highest Education Level Completed:'},['Bachelors Degree','High School Degree','Masters Degree','Associates Degree'],"Master's degree in Computer Science and Engineering."),'Masters Degree');
+  assert.equal(fallbackChoice({label:'Legal Authorization to Work:'},['No Selection','No','Yes','Walk-in'],'I am a U.S. citizen and legally authorized to work in the United States without sponsorship.'),'Yes');
+  assert.equal(fallbackChoice({label:'Will you require sponsorship?'},['No Selection','Yes','No'],'I will require visa sponsorship to work here.'),'Yes'.replace('Yes','No'));
+  assert.equal(fallbackChoice({label:'Applicant Acknowledgement:'},['I Accept','I CHOOSE NOT TO SELF-IDENTIFY'],'I acknowledge and certify that the information provided in my application is accurate and agree to the applicant terms.'),'I Accept');
+});
+
+test('a profile race with brackets or dots is matched as written, not as a pattern', async () => {
+  const {raceAnswer}=await import('../chrome-extension/core.mjs');
+  assert.equal(raceAnswer({label:'Race',type:'select',options:['Asian (Chinese)','South Asian','White']},'Asian (Chinese)'),'Asian (Chinese)');
+  assert.equal(raceAnswer({label:'Race',type:'select',options:['Asian (Not Hispanic or Latino)','White']},'Asian / East Asian (e.g. Chinese)'),'Asian (Not Hispanic or Latino)');
+});
+
+test('a declined answer is never turned into No on a Yes/No list', async () => {
+  const {fallbackChoice}=await import('../chrome-extension/core.mjs');
+  assert.equal(fallbackChoice({label:'Do you have a disability?'},['Yes','No','I do not wish to answer'],"I don't wish to answer this question"),'I do not wish to answer');
+});
