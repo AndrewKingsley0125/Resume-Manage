@@ -731,6 +731,12 @@ input.addEventListener('mousedown',draw);input.addEventListener('click',draw);in
           return {problems:P.fieldProblems().map(item=>item.label),logged:P.pageReport().invalidFields,footer:P.smartFooter(),first:P.clearLink(first),site:P.clearLink(id),again:P.clearLink(id),
             value:[...document.querySelectorAll("spl-input")].map(box=>box.shadowRoot.querySelector("input").value)};}`,
         check:({after})=>assert.deepEqual(after,{problems:['Website'],logged:['Website'],footer:true,first:false,site:true,again:false,value:['Ann','']})},
+      {name:"SmartRecruiters' consent boxes are read by the sentence they ask you to agree to, and ticked",host,html:'',
+        setup:`document.body.setHTMLUnsafe(${JSON.stringify('<main>'+shadow('spl-checkbox','required id="spl-form-element_16"','<input type="checkbox" id="spl-form-element_16">','<span>You declare that you have read the job applications privacy notice.</span>')
+          +shadow('spl-checkbox','id="spl-form-element_17"','<input type="checkbox" id="spl-form-element_17">','<span>You agree to be part of communities.</span>')+'</main>')});`,
+        fill:`fields=>fields.map(f=>({id:f.id,scanId:f.scanId,answer:f.options}))`,after:`()=>[...document.querySelectorAll("spl-checkbox")].map(box=>box.shadowRoot.querySelector("input").checked)`,
+        check:({fields,filled,after})=>{assert.deepEqual(fields.map(f=>[f.label,f.required]),[['You declare that you have read the job applications privacy notice.',true],['You agree to be part of communities.',false]]);
+          assert.ok(filled.every(item=>item.filled),JSON.stringify(filled));assert.deepEqual(after,[true,true]);}},
       {name:"SmartRecruiters' success page confirms the application",host,state:true,html:'<main><div data-test="success-page"><p data-test="success-page-confirmation">Your application was sent</p></div></main>',
         check:state=>{assert.equal(state.confirmed,true);assert.equal(state.confirmation,'your application was sent');}},
     ];
@@ -754,6 +760,169 @@ input.addEventListener('mousedown',draw);input.addEventListener('click',draw);in
     finalBtn:true,
     html:`<form><label>Email<input name="e"></label><button type="submit">Submit application</button></form>`,
     check:button=>assert.deepEqual(button,{clicked:'Submit application'})},
+  {name:"Paylocity's dropdown is named without its choice, opens on the press, and a choice is made once",
+    host:'recruiting.paylocity.com',
+    html:`<form><label for="st"><span>State</span><div><div class="pcty-input-select-full-container" aria-haspopup="listbox" aria-owns="st-list" required><div class="input-select-input-single-value">WA</div><input id="st" type="text" aria-autocomplete="list" required></div></div></label>
+      <div class="form-group form-required"><label>Salary Range<span><em> (required)</em></span></label><input id="lo"></div><div><label>&nbsp;to&nbsp;</label></div><div><div class="form-group form-required"><input id="hi"></div></div></form>`,
+    setup:`{const box=document.querySelector('.pcty-input-select-full-container'),input=document.getElementById('st'),shown=box.firstElementChild;let value='WA';
+      const shut=()=>document.getElementById('st-list')?.remove();
+      input.addEventListener('mousedown',()=>{shown.textContent='';shut();const list=document.createElement('div');list.id='st-list';list.setAttribute('role','list');
+        for(const name of ['CA','NY','WA']){const row=document.createElement('div');row.setAttribute('role','listitem');row.title=row.textContent=name;row.addEventListener('mousedown',()=>{value=value===name?'':name;input.value=value;shut();});list.append(row);}
+        document.body.append(list);});
+      input.addEventListener('blur',()=>{shut();input.value='';shown.textContent=value || 'Select a state';});}`,
+    fill:`fields=>[{...fields.find(field=>field.label==='State'),answer:'NY'}]`,
+    after:`()=>document.querySelector('.input-select-input-single-value').textContent`,
+    check:({fields,filled,after})=>{assert.deepEqual(labels(fields),['State','Salary Range','Salary Range - to']);assert.ok(fields.every(field=>field.required));assert.equal(fields[0].value,'WA');
+      assert.equal(filled[0].error,undefined);assert.equal(after,'NY');}},
+  {name:'a date box that becomes the browser\'s own once focused is given the date its way',
+    html:`<form><label>Available to Start (required)<input id="d" placeholder="MM/DD/YYYY"></label></form>`,
+    setup:`document.getElementById('d').addEventListener('focus',event=>{event.target.type='date';});`,
+    fill:`fields=>[{...fields[0],answer:'12/21/2030'}]`,after:`()=>document.getElementById('d').value`,
+    check:({fields,filled,after})=>{assert.equal(fields[0].label,'Available to Start');assert.equal(fields[0].required,true);assert.equal(filled[0].error,undefined);assert.equal(after,'2030-12-21');}},
+  {name:'a box of tags already filled by the site is left alone',
+    html:`<form><div class="form-group"><label>Skills</label><div class="react-tagsinput"><span><span class="react-tagsinput-tag">Java</span><input id="info.skills"></span></div></div></form>`,
+    fill:`fields=>[{...fields[0],answer:'Python'}]`,after:`()=>document.querySelector('.react-tagsinput input').value`,
+    check:({fields,filled,after})=>{assert.equal(fields[0].controlKind,'tags');assert.equal(fields[0].answered,true);assert.equal(filled[0].value,'Java');assert.equal(after,'');}},
+  {name:'a "submitted" message that is gone seconds later is still caught',
+    html:`<form id="f"><label>Email<input name="e"></label><label>Name<input name="n"></label><button type="submit">Submit Application</button></form>`,
+    setup:`document.getElementById('f').addEventListener('submit',event=>{event.preventDefault();document.body.innerHTML='<p>Your application has been submitted</p>';setTimeout(()=>{document.body.innerHTML='<h1>Engineer</h1>';},500);});`,
+    fill:`fields=>[{...fields[1],answer:'Ann'}]`,
+    after:`async()=>{const clicked=ResumeApplyPage.clickSubmit();await new Promise(done=>setTimeout(done,1200));return {clicked:clicked.clicked,body:document.body.innerText,confirmed:ResumeApplyPage.submitState(clicked.before).confirmed};}`,
+    check:({after})=>assert.deepEqual(after,{clicked:'Submit Application',body:'Engineer',confirmed:true})},
+  {name:'a bot check in front of the site is never taken for the job description',
+    jd:true,
+    html:`<div>carefirstcareers.ttcportals.com</div><h1>Performing security verification</h1><p>This website uses a security service to protect against malicious bots. This page is displayed while the website verifies you are not a bot.</p>`,
+    check:job=>{assert.equal(job.description,'');assert.equal(job.botCheck,true);}},
+  {name:'a consent window Apply opened is agreed to and gone on from, and Apply is not pressed again',
+    html:`<main><h1>Engineer</h1><a href="#" id="apply" class="apply-btn">Apply</a></main>`,
+    setup:`window.opens=0;document.getElementById('apply').addEventListener('click',event=>{event.preventDefault();window.opens++;const d=document.createElement('div');d.className='modal';d.setAttribute('role','dialog');d.style.height='200px';
+      d.innerHTML='<p>Please read and agree to the terms.</p><label><input type="checkbox" id="agree"> I agree to the terms</label><button type="button">I do not agree</button><button type="button" id="go">I AGREE TO THESE TERMS</button>';document.body.append(d);
+      d.querySelector('#go').addEventListener('click',()=>{window.went=d.querySelector('#agree').checked;d.remove();});});
+      window.first=await ResumeApplyPage.openApplication();await new Promise(r=>setTimeout(r,150));window.second=await ResumeApplyPage.openApplication();await new Promise(r=>setTimeout(r,400));`,
+    fill:`fields=>[]`,after:`()=>[window.first.clicked,window.second.clicked,window.opens,window.went]`,
+    check:({after})=>assert.deepEqual(after,['Apply','I AGREE TO THESE TERMS',1,true])},
+  {name:"a date picker made as a web component is read by its title, and Today's Date gets today",
+    html:`<div><label for="309:_datepicker"><span>*</span>&nbsp;Today's Date</label><div id="309:_datepicker"><ui5-date-picker-xweb-calendar-widget id="dp" data-testid="datePicker" title="Today's Date" required placeholder="MM/DD/YYYY"></ui5-date-picker-xweb-calendar-widget></div></div>`,
+    setup:`{const host=document.getElementById('dp');host.attachShadow({mode:'open'}).innerHTML='<span><input></span>';}`,
+    fill:`fields=>[{...fields[0],answer:'2030-12-06'}]`,after:`()=>document.getElementById('dp').shadowRoot.querySelector('input').value`,
+    check:({fields,filled,after})=>{assert.deepEqual(fields.map(field=>[field.label,field.required]),[["Today's Date",true]]);assert.equal(filled[0].error,undefined);assert.equal(after,'12/06/2030');}},
+  {name:"SuccessFactors' Resume \"+\" button is the resume upload, and a cover letter is not",
+    html:`<div class="attachmentField"><label><span class="requiredField">*</span>&nbsp;Resume</label><div id="56:_attachDownloadLabel" role="button" style="display:none"><span>Upload a Resume</span></div><span tabindex="0" role="button" id="56:_attachIcon">+</span></div>
+      <div class="attachmentField"><label>Cover letter</label><span tabindex="0" role="button" id="58:_attachIcon">+</span></div><label>How many years of experience do you have?<input name="y"></label>`,
+    fill:`fields=>[{...fields.find(field=>/years/.test(field.label)),answer:'10 years'}]`,after:`()=>document.querySelector('input[name=y]').value`,
+    check:({fields,after})=>{assert.deepEqual(fields.map(field=>[field.label,field.type,!!field.resumeUpload,!!field.required,!!field.answered]),[['Resume','file',true,true,false],['How many years of experience do you have?','text',false,false,false]]);assert.equal(after,'10');}},
+  {name:'folded sections are opened before the page is read (SuccessFactors "Expand all sections")',
+    html:`<div><a role="button" tabindex="0" id="30:_expandAllSections" class="expandCollapseTxt"><span aria-hidden="true"></span>Expand all sections</a></div><div id="sec" style="display:none"><label>First Name<input name="f"></label><label>Resume<input type="file" name="r"></label></div>`,
+    setup:`document.getElementById('30:_expandAllSections').addEventListener('click',()=>{document.getElementById('sec').style.display='';});window.opened=ResumeApplyPage.expandSections();`,
+    check:fields=>assert.deepEqual(labels(fields),['First Name','Resume'])},
+  {name:'a sign-up form gets the email twice, the countries and its privacy statement accepted (SuccessFactors)',
+    html:`<form><h1>Create an Account</h1><label for="u">Email Address</label><input id="fbclc_userName" name="fbclc_userName"><label for="c">Retype Email Address</label><input id="fbclc_emailConf" name="fbclc_emailConf" title="Retype Email Address:">
+      <label>Choose Password<input type="password" id="p1"></label><label>Retype Password<input type="password" id="p2"></label>
+      <label for="itu">Country/Region Code</label><select id="fbclc_ituCode" name="fbclc_ituCode"><option value="">--</option><option value="CA">Canada (+1)</option><option value="US">United States (+1)</option></select>
+      <label for="co">Country/Region of Residence</label><select id="fbclc_country" name="fbclc_country" aria-label="Country/Region of Residence"><option value="">Please select</option><option value="CA">Canada</option><option value="US">United States</option></select>
+      <a id="dataPrivacyId" aria-haspopup="dialog" role="button">Read and accept the data privacy statement.</a><input type="hidden" id="dpcs"><button id="go" type="button">Create Account</button></form>`,
+    setup:`document.getElementById('dataPrivacyId').addEventListener('click',()=>{const d=document.createElement('div');d.setAttribute('role','dialog');d.innerHTML='<p>Statement</p><button type="button">Accept</button>';d.querySelector('button').addEventListener('click',()=>{document.getElementById('dpcs').value='yes';d.remove();});document.body.append(d);});
+      document.getElementById('go').addEventListener('click',()=>{window.sent=true;});
+      window.done=await ResumeApplyPage.fillAuth({email:'a@b.co',password:'Sample-1x',country:'United States'});await new Promise(r=>setTimeout(r,300));`,
+    fill:`fields=>[]`,
+    after:`()=>[window.done.kind,document.getElementById('fbclc_emailConf').value,document.getElementById('fbclc_ituCode').value,document.getElementById('fbclc_country').value,document.getElementById('dpcs').value,!!window.sent]`,
+    check:({after})=>assert.deepEqual(after,['signup','a@b.co','US','US','yes',true])},
+  {name:"a careers site's own job search is never taken for the application",
+    html:`<div class="well" role="search"><input type="search" name="q" aria-label="Search by Keyword"><button>Search Jobs</button></div><div><input name="q" placeholder="Search by Keyword" data-testid="searchByKeywords"><input name="location" placeholder="Search by location"></div>
+      <form><label>First name<input name="first"></label><label>Why do you want to join?<textarea name="why"></textarea></label></form>`,
+    check:fields=>assert.deepEqual(labels(fields),['First name','Why do you want to join?'])},
+  {name:'a form the site empties after Submit counts as sent; one it refuses does not',
+    html:`<form id="f"><label>First<input name="a" value="Ann"></label><label>Last<input name="b" value="Lee"></label><label>Email<input name="c" value="a@b.co"></label><label>Phone<input id="p" name="d" value="+1 (415) 555-0100"></label><button type="submit">Submit application</button></form>`,
+    fill:`fields=>[]`,
+    after:`async()=>{const clicked=ResumeApplyPage.clickSubmit();await new Promise(done=>setTimeout(done,200));document.getElementById('p').setAttribute('aria-invalid','true');const refused=ResumeApplyPage.submitState(clicked.before).emptied;
+      document.getElementById('p').removeAttribute('aria-invalid');for(const box of document.querySelectorAll('input'))box.value='';return [refused,ResumeApplyPage.submitState(clicked.before).emptied];}`,
+    setup:`document.getElementById('f').addEventListener('submit',event=>event.preventDefault());`,
+    check:({after})=>assert.deepEqual(after,[false,true])},
+  {name:"Zoho's return to its posting after Submit is recognised, its open form is not",
+    host:'acme.zohorecruit.com',
+    html:`<div id="form"><label>Email<input name="e"></label><label>Name<input name="n"></label><button type="button">Submit Application</button></div><div id="posting" style="display:none"><h1>Engineer</h1><button type="button">I'm interested</button></div>`,
+    fill:`fields=>[{...fields[1],answer:'Ann'}]`,
+    after:`()=>{const open=ResumeApplyPage.submitState([]);document.getElementById('form').remove();document.getElementById('posting').style.display='';const back=ResumeApplyPage.submitState([]);return [open.backOnPosting,back.backOnPosting,back.formGone,back.confirmed];}`,
+    check:({after})=>assert.deepEqual(after,[false,true,true,false])},
+  {name:"a page that only says a sign-in link was emailed is recognised",
+    html:`<h2>Check your email</h2><p>We've sent you a secure login link</p><button type="button">Resend link</button><form id="f" style="display:none"><input name="x"></form>`,
+    setup:`window.kind=ResumeApplyPage.blocker()?.kind;document.getElementById('f').style.display='';window.withForm=ResumeApplyPage.blocker()?.kind || '';`,
+    fill:`fields=>[]`,after:`()=>[window.kind,window.withForm]`,
+    check:({after})=>assert.deepEqual(after,['email-link',''])},
+  {name:"a page waiting for an emailed verification link is recognised, a thank-you page is not",
+    html:`<div id="v"><h2>Verify your email</h2><p>We sent you an email. Open the link in it to continue.</p></div>`,
+    setup:`window.kinds=[ResumeApplyPage.blocker()?.link];document.getElementById('v').innerHTML='<h2>Thank you for applying</h2><p>We have sent a confirmation email to you.</p>';window.kinds.push(ResumeApplyPage.blocker()?.kind || '');`,
+    fill:`fields=>[]`,after:`()=>window.kinds`,
+    check:({after})=>assert.deepEqual(after,['verify',''])},
+  {name:'"Continue with Google" is never the way on, even while Continue is greyed out',
+    html:`<form><label>Email<input type="email" name="e"></label><button type="button" id="c">Continue</button><button type="button">Continue with Google</button></form>`,
+    fill:`fields=>[]`,
+    after:`()=>{const on=ResumeApplyPage.clickNext();document.getElementById('c').disabled=true;const off=ResumeApplyPage.clickNext();document.getElementById('c').remove();return [on,off,ResumeApplyPage.clickNext()];}`,
+    check:({after})=>assert.deepEqual(after,[{clicked:'Continue'},{disabled:true,name:'Continue'},null])},
+  {name:"a Cornerstone posting is read from its own viewer",
+    host:'acme.csod.com',jd:true,
+    html:`<div class="p-view-jobdetails"><h1 data-tag="ReqTitle">Full Stack Engineer</h1><div class="p-view-jobdetailsad"><button>Apply Now</button><div class="p-htmlviewer"><p>${'You will build data tools for public programs. '.repeat(40)}</p></div></div></div>`,
+    check:job=>{assert.equal(job.title,'Full Stack Engineer');assert.ok(job.description.length>1500);assert.doesNotMatch(job.description,/Apply Now/);}},
+  {name:"a Workday date its calendar sets to the next day is put right",
+    host:'acme.wd1.myworkdayjobs.com',
+    html:`<form><div data-automation-id="formField-dateSignedOn"><fieldset><legend><label>Date*</label></legend><div data-automation-id="dateInputWrapper"><input role="spinbutton" aria-label="Month" aria-valuemax="12" aria-valuemin="1" data-automation-id="dateSectionMonth-input" id="d-month"><input role="spinbutton" aria-label="Day" aria-valuemax="31" aria-valuemin="1" data-automation-id="dateSectionDay-input" id="d-day"><input role="spinbutton" aria-label="Year" aria-valuemax="9999" aria-valuemin="1" data-automation-id="dateSectionYear-input" id="d-year"><div role="button" data-automation-id="dateIcon" aria-label="Calendar">cal</div></div></fieldset></div></form>`,
+    setup:`{const wrap=document.querySelector('[data-automation-id="dateInputWrapper"]');
+      for(const box of wrap.querySelectorAll('input')){const keep=()=>box.setAttribute('aria-valuenow',box.value);box.addEventListener('input',keep);box.addEventListener('keydown',event=>{const step={ArrowUp:1,ArrowDown:-1}[event.key];if(step){box.value=String(+box.value+step);keep();}});}
+      wrap.querySelector('[role=button]').addEventListener('click',()=>{const pop=document.createElement('div');pop.setAttribute('role','dialog');pop.innerHTML='<h3>December 2026</h3><button type="button">16</button><button type="button">17</button>';document.body.append(pop);
+        pop.addEventListener('click',()=>{const day=document.getElementById('d-day');day.value='17';day.setAttribute('aria-valuenow','17');pop.remove();});});}`,
+    fill:`fields=>['12','2026-12-16','2026'].map((answer,index)=>({...fields[index],answer}))`,
+    after:`()=>['month','day','year'].map(name=>document.getElementById('d-'+name).getAttribute('aria-valuenow'))`,
+    check:({filled,after})=>{assert.deepEqual(filled.map(item=>item.error),[undefined,undefined,undefined]);assert.deepEqual(after,['12','16','2026']);}},
+  {name:"Rippling's own questions are read from the words above their boxes",
+    host:'ats.rippling.com',
+    html:`<form><div><div><p>How many years of experience do you have?</p></div><div data-testid="field"><div data-testid="select-controller"><div id="field-1" role="combobox" aria-label="Select" aria-haspopup="listbox" aria-required="true" tabindex="0">8+ years</div></div></div></div>
+      <div><div><p>Please type "Opt-In" to acknowledge.</p></div><div data-testid="field"><input id="field-2" aria-required="true" name="AQfM3BGa8Y"></div></div>
+      <div data-testid="field"><span id="field-3-label">Email</span><input id="field-3" aria-labelledby="field-3-label" name="x"></div></form>`,
+    check:fields=>{assert.deepEqual(labels(fields),['How many years of experience do you have?','Please type "Opt-In" to acknowledge.','Email']);assert.equal(fields[0].answered,true);}},
+  {name:'a choice shown beside its search box (Ant Design, the first react-select) counts as chosen',
+    html:`<form><label for="a">Contact method</label><div class="ant-select"><div class="ant-select-selector"><input id="a" role="combobox" readonly type="search"><span class="ant-select-selection-item">Email</span></div></div>
+      <label for="b">Source</label><div class="Select"><div class="Select-control"><span class="Select-value-label">LinkedIn</span><input id="b" role="combobox"></div></div></form>`,
+    check:fields=>assert.deepEqual(fields.map(field=>field.answered),[true,true])},
+  {name:"Taleo's Register step is filled and moved on from by its arrow, and its pick-list is set through its window",
+    host:'phf.tbe.taleo.net',
+    html:`<form><div class="oracletaleocwsv2-step" id="s1"><h2>Email Registration</h2><label>Email Address<input type="email" name="email"></label><label>Password<input type="password" name="p1"></label><label>Re-type new password<input type="password" name="p2"></label></div>
+      <div class="oracletaleocwsv2-step" id="s2" style="display:none"><input type="file" name="resume_template"><label>Work Authorization<select name="w"><option value="x">Please select</option><option>Authorized</option><option>Not authorized</option></select></label>
+        <div class="oracletaleocwsv2-multiselect"><label for="field_1">Prior experience?</label><div class="oracletaleocwsv2-multiselect-popup" style="display:none"><div><input type="checkbox" value="Yes"><label>Yes</label></div><div><input type="checkbox" value="No"><label>No</label></div><a class="btn-primary oracletaleocwsv2-close-popup-trigger">Save</a></div>
+        <input type="text" id="field_1" class="oracletaleocwsv2-multiselect-input" required><button type="button" class="oracletaleocwsv2-multiselect-trigger">+</button></div></div>
+      <a href="#" class="oracletaleocwsv2-arrow-nav-next" aria-label="next">&gt;</a><button type="submit" style="display:none">Submit</button></form>`,
+    setup:`{const $=id=>document.querySelector(id),pop=$('.oracletaleocwsv2-multiselect-popup');
+      $('.oracletaleocwsv2-arrow-nav-next').addEventListener('click',event=>{event.preventDefault();if($('[name=email]').value && $('[name=p1]').value && $('[name=p1]').value===$('[name=p2]').value){$('#s1').style.display='none';$('#s2').style.display='';}});
+      $('button.oracletaleocwsv2-multiselect-trigger').addEventListener('click',()=>{pop.style.display='';});
+      for(const row of pop.querySelectorAll('div')){const box=row.querySelector('input');box.addEventListener('click',event=>event.preventDefault());row.querySelector('label').addEventListener('click',()=>{box.checked=!box.checked;});}
+      pop.querySelector('a').addEventListener('click',()=>{pop.style.display='none';$('#field_1').value=[...pop.querySelectorAll('input:checked')].map(box=>box.value).join(', ');});
+      const made=await ResumeApplyPage.fillAuth({email:'a@b.co',password:'Sample-1x'});window.made=made;await new Promise(done=>setTimeout(done,300));}`,
+    fill:`fields=>[{...fields.find(field=>field.controlKind==='taleo-pick'),answer:['Yes']}]`,
+    after:`()=>({made:window.made.done,picked:document.getElementById('field_1').value,next:ResumeApplyPage.clickNext()})`,
+    check:({fields,filled,after})=>{assert.deepEqual(fields.map(field=>[field.type,field.options,field.answered]),[['select',['Authorized','Not authorized'],false],['combobox',['Yes','No'],false]]);
+      assert.equal(filled[0].error,undefined);assert.deepEqual(after,{made:true,picked:'Yes',next:{clicked:'Next'}});}},
+  {name:"a reference's name, email and phone are left for you, and your own are not",
+    html:`<form><label>Name (required)<input id="a"></label><label>Email Address (required)<input id="b"></label><label>Phone Number<input id="c"></label><label>Personal or Work Reference? (required)<select id="d"><option value="">--</option><option>Personal</option><option>Professional</option></select></label>
+      <label>Contact preference<input id="contactPreference"></label><h3>Your details</h3><label>Full name<input id="mine"></label><label>Job reference number<input id="jobReference"></label>
+      <h3>Professional References</h3><label>Full name<input id="e"></label><label>Phone<input id="f"></label><h3>Contact</h3><label>Email<input id="g"></label></form>`,
+    check:fields=>assert.deepEqual(fields.map(field=>field.manualOnly),[true,true,true,true,false,false,false,true,true,false])},
+  {name:'Paylocity is given time to read the resume before the form is filled',
+    host:'recruiting.paylocity.com',
+    html:`<form><div id="up"><label>Resume<input type="file" id="btn-resume" accept=".pdf"></label></div><label>City<input id="city"></label><div id="late"></div></form>`,
+    setup:`document.getElementById('btn-resume').addEventListener('change',()=>{setTimeout(()=>{document.getElementById('up').innerHTML='<div>resume.pdf</div>';},600);
+      setTimeout(()=>{document.getElementById('late').innerHTML='<label>Company Name<input id="workHistory.companyName.0" value="Acme"></label>';},2500);});`,
+    fill:`fields=>{window.uploadId=fields[0].id;return [{...fields[0],file:{name:'resume.pdf',base64:btoa('x')}}];}`,
+    after:`async()=>{const done=await ResumeApplyPage.uploadFinished(window.uploadId);return {done,late:!!document.getElementById('workHistory.companyName.0')};}`,
+    check:({filled,after})=>{assert.equal(filled[0].error,undefined);assert.deepEqual(after,{done:{status:'done'},late:true});}},
+  {name:'a question answered before its box turned into a date box is still found',
+    html:`<form><label>Available to Start<input id="d" type="date" placeholder="mm/dd/yyyy"></label></form>`,
+    fill:`fields=>[{...fields[0],id:'gone',scanId:'old',type:'text',answer:'12/21/2030'}]`,after:`()=>document.getElementById('d').value`,
+    check:({filled,after})=>{assert.equal(filled[0].error,undefined);assert.equal(after,'2030-12-21');}},
+  {name:"Paylocity's work history and education boxes know their entry and part",
+    host:'recruiting.paylocity.com',
+    html:`<form><label>Company Name (required)<input id="workHistory.companyName.1"></label><label>Company Website<input id="workHistory.companyUrl.1"></label><label>Start Date<input id="txt-workHistory-startDate-1" placeholder="MM/YYYY"></label>
+      <label>City<input id="public-candidate-work-history-address-1-city" required></label><label>School Name (required)<input id="educationHistory.name.0"></label></form>`,
+    check:fields=>{assert.deepEqual(fields.map(field=>[field.experience.section,field.experience.index,field.experience.key,field.required]),
+      [['work',1,'company',true],['work',1,'other',false],['work',1,'start',false],['work',1,'other',false],['education',0,'school',true]]);}},
 ];
 
 async function load(win,host) {

@@ -1,5 +1,5 @@
 (() => {
-  const version = 98;
+  const version = 127;
   // A copy left in this page by the extension before it reloaded can no longer reach it, so it is
   // replaced, as an older version is.
   const alive=()=>{try {return !!chrome.runtime?.id;} catch (_) {return false;}};
@@ -29,6 +29,9 @@
     return false;
   }
   const text = el => (el ? el.innerText || el.textContent || '' : '').replace(/\s+/g, ' ').trim();
+  // A list's first row that only says to choose ("Please select", "--None--"), though it has a
+  // value of its own (Taleo): no answer, and none to offer.
+  const placeholderOption = option => option.index === 0 && /^(?:[-\u2013\s]*(?:please )?(?:select|choose)(?: (?:one|an? (?:option|answer)|from (?:the )?list))?[-\u2013.\u2026\s]*|[-\u2013]+[-\u2013\s]*(?:none[-\u2013\s]*)?)$/i.test(text(option));
   const visible = el => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
   const query = selectors => selectors.map(s => document.querySelector(s)).find(Boolean);
   const sites = [
@@ -59,6 +62,8 @@
     // JobDiva's candidate portal (www1.jobdiva.com/portal): the description follows its "Job
     // Description" title; the page has no article or main.
     [/(?:^|\.)jobdiva\.com$/, 'jobdiva', '.row:has(.jd-desc-title) .notranslate, .jd-desc-title ~ .notranslate', '.jd-job-title', 'form, .modal-content', true],
+    // Cornerstone (*.csod.com): the posting in an HTML viewer, with no article, main or name of its own.
+    [/(?:^|\.)csod\.com$/, 'cornerstone', '.p-view-jobdetailsad .p-htmlviewer', 'h1[data-tag="ReqTitle"]', 'form', true],
     // ADP Workforce Now (workforcenow.adp.com): the posting in .job-description-data (its parent
     // .job-description-content also holds the Share menu and an accommodation notice), its title
     // an h2.job-description-title (an h1 there is a heading inside the description).
@@ -170,7 +175,12 @@
     if(!(el.type==='tel' || /phone|mobile|cell/i.test(field.label || '')) || /code/i.test(field.label || ''))return false;
     return /^\+\s?\d{1,4}$/.test(String(fieldText(el) || '').trim());
   }
+  // A bot check standing in front of the site (Cloudflare: "Performing security verification",
+  // "Just a moment...", "Verify you are human"): nothing of the posting or the form is there yet.
+  const BOT_CHECK=/performing security verification|checking (?:if the site connection is secure|your browser)|verify(?:ing)? (?:that )?you are (?:a )?(?:human|not a (?:bot|robot))|just a moment\.\.\.|attention required!? ?\| ?cloudflare|enable javascript and cookies to continue|security service to protect against malicious bots/i;
+  const botCheck=()=>{const said=String(document.body?.innerText || '');return said.length<2500 && BOT_CHECK.test(`${document.title} ${said}`);};
   async function job() {
+    if(botCheck())return {title:'',company:'',description:'',source:adapter[1],found:'bot-check',botCheck:true,url:location.href,fields:0,postingLinks:[]};
     const walk = value => {
       if (!value || typeof value !== 'object') return null;
       if ([].concat(value['@type'] || []).includes('JobPosting')) return value;
@@ -264,10 +274,13 @@
   const ariaName = el => (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => text(byId(el, id))).filter(Boolean).join(' ') || el.getAttribute('aria-label') || '';
   // A trailing * is the only sign of a required question on many forms.
   let labelStarred=false;
-  const cleanLabel = value => {labelStarred=/[*]\s*$/.test(value);return value.replace(/\s*[*]\s*$/, '').slice(0,1000);};
+  // "(required)" written after the question (Paylocity) says the same.
+  const cleanLabel = value => {labelStarred=/(?:[*]|\(\s*required\s*\))\s*$/i.test(value);return value.replace(/(?:\s*(?:[*]|\(\s*required\s*\)))+\s*$/i, '').slice(0,1000);};
   // A control nested in its <label> must not contribute its option text to the question.
   function ownText(node) {
-    const nested='select,textarea,[role="listbox"]';
+    // Nor must what a drawn dropdown shows as chosen ("State WA"): the question would read
+    // differently after every choice.
+    const nested='select,textarea,[role="listbox"],.pcty-input-select-full-container';
     if(!node.querySelector(nested))return text(node);
     const copy=node.cloneNode(true);copy.querySelectorAll(nested).forEach(child=>child.remove());
     return text(copy);
@@ -305,6 +318,9 @@
     return '';
   }
   function label(el) {
+    if (onTaleo() && el.name === 'indivWithDisability') {labelStarred=!!el.required;return 'Voluntary Self-Identification of Disability';}
+    // Taleo names its signature boxes for its own script only.
+    if (onTaleo() && /^candESignature(?:Date)?$/i.test(el.name || '')) {labelStarred=!!el.required;return /date$/i.test(el.name) ? 'Candidate eSignature Date' : 'Candidate eSignature';}
     const block = el.closest('[data-automation-id^="formField-"], .ashby-application-form-field-entry, .application-question, .form-group, fieldset, [role="group"], [role="radiogroup"]');
     const blockLabel = block && text(block.querySelector('legend, .ashby-application-form-question-title, .application-label, .question-title, label'));
     const labelled = [...(el.labels || [])].map(ownText).join(' ');
@@ -319,6 +335,10 @@
     // Kingdom") is named without it, so the question reads the same after a choice.
     const shown = el.matches('button,[role="button"],[role="combobox"]') ? text(el) : '';
     let aria = ariaName(el);
+    // Rippling's own questions: the words stand above the field, and the control is named only
+    // "Select" (or by a random code). Every such question read the same, and took each other's answers.
+    const ripple = (!aria || /^(?:select|search|textbox)$/i.test(aria)) && !(el.labels || []).length && ripplingQuestion(el);
+    if (ripple) return cleanLabel(ripple);
     if (shown && aria.length > shown.length && aria.endsWith(shown)) aria = aria.slice(0, -shown.length).replace(/[\s:,–—-]+$/, '') || aria;
     const direct = menu || aria || labelled;
     // A date split into parts (Workday: Month / Day / Year) names only the part; the question is on its block.
@@ -336,17 +356,39 @@
       const near = precedingText(el);
       if (near && near.length <= 120) own = /country|dial|calling ?code|flag/i.test(`${el.id} ${el.getAttribute('name') || ''} ${el.className || ''}`) && /phone|mobile/i.test(near) ? `${near.replace(/\s*[*]\s*$/, '')} - country code` : near;
     }
-    return cleanLabel(direct || own || blockLabel || precedingText(el) || hostLabel(el) || el.placeholder || el.name || el.id || 'Unlabelled field');
+    return cleanLabel(rangeEnd(el, direct || own || blockLabel || precedingText(el)) || hostLabel(el) || el.placeholder || el.name || el.id || 'Unlabelled field');
+  }
+  function ripplingQuestion(el) {
+    if (!/(?:^|\.)rippling\.com$/.test(location.hostname)) return '';
+    const box = el.closest('[data-testid="field"]');
+    if (!box || box.querySelector('[id$="-label"]')) return '';
+    const above = box.previousElementSibling;
+    return above && !above.querySelector(questionControls) && text(above) || '';
+  }
+  // The second box of a range is called only "to" (Paylocity's Salary Range): it is named after
+  // the first. Workday's From / To dates are told apart by their own block.
+  function rangeEnd(el, name) {
+    if (!name || onWorkday() || !/^to\s*(?:[*]|\(\s*required\s*\))?$/i.test(name)) return name;
+    for (let node = el.closest('.form-group') || el.parentElement, depth = 0; node && depth < 4 && !node.matches('form,body'); node = node.parentElement, depth++) {
+      for (let prev = node.previousElementSibling; prev; prev = prev.previousElementSibling) {
+        const first = [...(prev.matches('label') ? [prev] : prev.querySelectorAll('label'))].map(text).filter(Boolean).at(-1);
+        if (first && first !== name) return first.replace(/(?:\s*(?:[*]|\(\s*required\s*\)))+\s*$/i, '') + ' - ' + name;
+      }
+    }
+    return name;
   }
   // A control inside a web component (SmartRecruiters' spl-input label="First name") is named
   // on the component itself: its label attribute, or the <label> it holds in the page.
   function hostLabel(el) {
-    for (let home = el.getRootNode?.(), depth = 0; home && home !== document && home.host && depth < 4; home = home.host.getRootNode?.(), depth++) {
-      const host = home.host;
-      const named = host.getAttribute('label') || host.getAttribute('aria-label') || host.getAttribute('placeholder') || text(host.querySelector(':scope > label,:scope > [slot="label"]'));
+    const hosts = [];
+    for (let home = el.getRootNode?.(), depth = 0; home && home !== document && home.host && depth < 4; home = home.host.getRootNode?.(), depth++) hosts.push(home.host);
+    // A name or title on any of the components around it comes before a placeholder ("MM/DD/YYYY")
+    // of the inner one (SuccessFactors' date picker: title="Today's Date" outside, a placeholder inside).
+    for (const host of hosts) {
+      const named = host.getAttribute('label') || host.getAttribute('aria-label') || host.getAttribute('title') || text(host.querySelector(':scope > label,:scope > [slot="label"]'));
       if (named) return named;
     }
-    return '';
+    return hosts.map(host => host.getAttribute('placeholder')).find(Boolean) || '';
   }
   // A <label> not tied to its control (no "for"), just above it: the control's question.
   function looseLabel(el) {
@@ -401,7 +443,40 @@
     }
     return null;
   }
+  // Paylocity lists the jobs and schools it read from the resume too; its ids say which entry and
+  // which part a box is. The parts no resume holds (company website and phone, its address,
+  // reason for leaving) are tagged 'other' and left as they are.
+  const onPaylocity = () => /(?:^|\.)paylocity\.com$/.test(location.hostname);
+  const PAYLOCITY_PARTS = {companyName:'company', position:'title', responsibilities:'description', currentlyWorkingHere:'current', startDate:'start', endDate:'end',
+    name:'school', areaOfStudy:'field', degreeId:'degree', graduationDate:'end'};
+  function paylocitySlot(el) {
+    const id = el.id || comboInput(el)?.id || '';
+    const address = /^public-candidate-(work|education)-history-address-(\d+)-/.exec(id);
+    if (address) return {section: address[1], index: +address[2], key: 'other', part: null};
+    const found = /^(?:txt-)?(work|education)History[.-](\w+)[.-](\d+)$/.exec(id);
+    if (!found) return null;
+    const key = PAYLOCITY_PARTS[found[2]] || 'other';
+    return {section: found[1], index: +found[3], key, part: key === 'start' || key === 'end' ? 'whole' : null};
+  }
+  // What the form holds now. Paylocity reads an uploaded resume for some seconds, then draws the
+  // form again with what it found, over anything typed meanwhile.
+  const paylocityForm = () => [...document.querySelectorAll('input,textarea,.input-select-input-single-value,.react-tagsinput-tag')].map(el => `${el.id}=${el.matches('input,textarea') ? el.type === 'file' ? '' : el.value : text(el)}`).join('|');
+  const paylocityEntries = section => new Set([...document.querySelectorAll('input')].map(paylocitySlot).filter(slot => slot?.section === section).map(slot => slot.index)).size;
+  async function setPaylocityCount(section, count) {
+    const named = button => text(button).replace(/\s+/g, ' ').trim();
+    const buttons = pattern => [...document.querySelectorAll('button')].filter(button => visible(button) && pattern.test(named(button)));
+    const [add, remove] = section === 'work' ? [/^add work history$/i, /^delete this work history$/i] : [/^add education(?: history)?$/i, /^delete this education(?: history)?$/i];
+    for (let guard = 0; guard < 12 && paylocityEntries(section) !== count; guard++) {
+      const before = paylocityEntries(section), button = before > count ? buttons(remove).at(-1) : buttons(add)[0];
+      if (!button) break;
+      button.click();
+      for (let tries = 0; tries < 15 && paylocityEntries(section) === before; tries++) await pause(100);
+      if (paylocityEntries(section) === before) break;
+    }
+    return {count: paylocityEntries(section)};
+  }
   function experienceSlot(el, name, anchorsBySection) {
+    if (onPaylocity()) return paylocitySlot(el);
     if (!onWorkday()) return null;
     for (const section of Object.keys(HISTORY)) {
       const key = historyPart(section, el, name);
@@ -420,6 +495,7 @@
   // Makes the form list `count` jobs (or schools): Add / Add Another is pressed for a missing
   // one, and an entry beyond the resume's (the parser invents some) is deleted from the end.
   async function setHistoryCount(section, count) {
+    if (onPaylocity() && HISTORY[section]) return setPaylocityCount(section, count);
     if (!onWorkday() || !HISTORY[section]) return {count: 0};
     const named = button => (text(button) || button.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
     for (let guard = 0; guard < 12 && historyEntries(section).length > count; guard++) {
@@ -450,12 +526,18 @@
   // or the browser's own date box. Workday's Month / Day / Year parts are not.
   function dateBoxFormat(el) {
     if (el.type === 'date') return 'YYYY-MM-DD';
+    // Inside a date-picker component, the shape it shows is on the component.
+    if (!el.getAttribute('placeholder')) {for (let home = el.getRootNode?.(), d = 0; home?.host && d < 4; home = home.host.getRootNode?.(), d++) {const shape = String(home.host.getAttribute('placeholder') || '').trim().toUpperCase();if (/^(?:MM\/DD\/YYYY|DD\/MM\/YYYY|YYYY-MM-DD)$/.test(shape)) return shape;}}
     if (el.getAttribute('role') === 'spinbutton') return null;
     const shape = String(el.getAttribute('placeholder') || '').trim().toUpperCase();
-    return /^(?:MM([\/.-])DD\1YYYY|DD([\/.-])MM\2YYYY|YYYY([\/.-])MM\3DD)$/.test(shape) ? shape : null;
+    return /^(?:M\/D\/YY|MM([\/.-])DD\1YYYY|DD([\/.-])MM\2YYYY|YYYY([\/.-])MM\3DD)$/.test(shape) ? shape : null;
   }
+  // "M/D/YY" (Taleo's signature date) is 12/6/26.
   const startOfDay = date => new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const formatDate = (date, shape) => shape.replace('YYYY', String(date.getFullYear())).replace('MM', String(date.getMonth() + 1).padStart(2, '0')).replace('DD', String(date.getDate()).padStart(2, '0'));
+  const formatDate = (date, shape) => shape.replace(/YYYY|YY|MM|M|DD|D/g, part => {
+    const value = String(part[0] === 'Y' ? date.getFullYear() : part[0] === 'M' ? date.getMonth() + 1 : date.getDate());
+    return part === 'YY' ? value.slice(-2) : part.length === 2 ? value.padStart(2, '0') : value;
+  });
   // The answer as a date: written in any common way, or as "Immediately" (today) or "2 weeks"
   // (that long from today). Nothing it cannot read as a date.
   function dateAnswer(answer, shape) {
@@ -473,6 +555,35 @@
     return date && !Number.isNaN(date.getTime()) ? {date, text: formatDate(date, shape)} : null;
   }
   const dateHint = box => `${box.getAttribute('data-automation-id') || ''} ${box.getAttribute('aria-label') || ''} ${box.id || ''}`;
+  // The date each Workday box was asked to hold: {month, day, year}, by its wrapper.
+  const datesAsked = new WeakMap();
+  // Puts right what the calendar left (the day beside the one wanted, a digit lost while typing):
+  // each part is stepped to its value with the arrow keys, as Workday's own boxes allow.
+  async function correctWorkdayDate(wrap, kind, want) {
+    const now = box => parseInt(box.getAttribute('aria-valuenow') || box.getAttribute('aria-valuetext') || box.value || '', 10);
+    const parts = () => [...wrap.querySelectorAll('[role="spinbutton"]')].filter(box => kind(box) && Number.isFinite(want[kind(box)]));
+    for (let round = 0; round < 2 && parts().some(box => now(box) !== want[kind(box)]); round++) {
+      // Year and month first: they decide which days there are.
+      for (const name of ['year', 'month', 'day']) {
+        const find = () => parts().find(box => kind(box) === name);
+        for (let guard = 0; guard < 40; guard++) {
+          const box = find();if (!box) break;
+          const held = now(box);
+          if (held === want[name]) break;
+          if (!Number.isFinite(held) || Math.abs(held - want[name]) > 31) {focusControl(box);setValue(box, String(want[name]));await pause(80);if (now(find() || box) !== want[name]) break;continue;}
+          const key = held < want[name] ? 'ArrowUp' : 'ArrowDown', code = held < want[name] ? 38 : 40;
+          focusControl(box);
+          for (const type of ['keydown', 'keyup']) box.dispatchEvent(new KeyboardEvent(type, {key, code:key, keyCode:code, which:code, bubbles:true, cancelable:true}));
+          await pause(40);
+          if (now(find() || box) === held) break;
+        }
+        const box = find();if (box) blurControl(box);
+      }
+      await pause(120);
+    }
+    const wrong = parts().find(box => now(box) !== want[kind(box)]);
+    if (wrong) throw new Error(`The date shows ${now(wrong) || 'nothing'} for its ${kind(wrong)} instead of ${want[kind(wrong)]}. Set it on the page.`);
+  }
   async function commitWorkdayDate(el) {
     if (!onWorkday()) return;
     const wrap = el.closest('[data-automation-id="dateInputWrapper"]') || el.closest('[data-automation-id^="formField-"]');
@@ -480,7 +591,9 @@
     const boxes = [...wrap.querySelectorAll('[role="spinbutton"]')];
     const kind = box => /month/i.test(dateHint(box)) ? 'month' : /\bday\b|dateSectionDay/i.test(dateHint(box)) ? 'day' : /year/i.test(dateHint(box)) ? 'year' : '';
     const want = {};
-    for (const box of boxes) if (kind(box)) want[kind(box)] = parseInt(box.value || box.getAttribute('aria-valuenow') || box.getAttribute('aria-valuetext') || '', 10);
+    const asked = datesAsked.get(wrap) || {};
+    if (kind(el)) {const typed = parseInt(el.dataset.resumeApplyPart || '', 10);if (Number.isFinite(typed)) asked[kind(el)] = typed;datesAsked.set(wrap, asked);}
+    for (const box of boxes) if (kind(box)) want[kind(box)] = asked[kind(box)] ?? parseInt(box.value || box.getAttribute('aria-valuenow') || box.getAttribute('aria-valuetext') || '', 10);
     // Not until every part is in: the year is filled last.
     if (!Number.isFinite(want.year) || boxes.some(box => kind(box) && !Number.isFinite(want[kind(box)]))) return;
     const button = wrap.querySelector('[data-automation-id="dateIcon"],[data-automation-id*="datePicker" i] button,button[aria-label*="calendar" i],[role="button"][aria-label*="calendar" i]');
@@ -509,6 +622,7 @@
       ? cards.find(card => text(card) === String(want.day) && !/outside|other.?month|adjacent|disabled/i.test(`${card.className} ${card.getAttribute('data-automation-id') || ''}`))
       : cards.find(card => {const name = text(card).toLowerCase();return name.slice(0, 3) === MONTH_ABBR[want.month - 1] || name === String(want.month);});
     if (card) {pressButton(card);await pause(300);}
+    if (byDay && wrap.isConnected) await correctWorkdayDate(wrap, kind, want);
   }
   // Zoho Recruit links no label to its inputs: each field sits in a component that names it
   // (<crux-email-component cx-prop-label="Email">), and the star of a required one is in the
@@ -652,7 +766,17 @@
   const multiChoice=(el,lists,question)=>el.getAttribute('aria-multiselectable')==='true' || lists.some(list=>list.getAttribute('aria-multiselectable')==='true') || !!el.closest('[class*="--is-multi"]') || !!comboInput(el)?.closest('[class*="--is-multi"]') || /select all that apply/i.test(question);
   // Selected values often render beside the input rather than inside it.
   const comboControl=el=>el.closest('[class*="__control"],[class*="-control"]') || el.parentElement;
-  const singleValue=el=>text(comboControl(el)?.querySelector('[class*="single-value"],[class*="singleValue"]')) || (workdayPrompt(comboInput(el))?workdayChosen(el).join(', '):'');
+  // A react-widgets dropdown (Paylocity's Yes / No) shows its choice in .rw-input, "--" for none.
+  const widgetValue=el=>{const box=el.closest?.('.rw-dropdownlist'),shown=box?text(box.querySelector('.rw-input')):'';return /^[-\u2013\u2014\s]*$/.test(shown)?'':shown;};
+  // Ant Design (Dayforce) and the first react-select (HiringThing) show the choice beside their
+  // search box, not in it.
+  const shownBeside=el=>{
+    const ant=el.closest?.('.ant-select'),old=!ant && el.closest?.('.Select');
+    // Rippling's dropdown is a plain box showing its choice, or "Select".
+    if(!ant && !old && el.matches?.('[role="combobox"]:not(input)') && el.closest('[data-testid="select-controller"]') && !el.querySelector('input')){const shown=text(el);return placeholderText.test(shown)?'':shown;}
+    return ant?text(ant.querySelector('.ant-select-selection-item')):old?text(old.querySelector('.Select-value-label')):'';
+  };
+  const singleValue=el=>shownBeside(el) || text(comboControl(el)?.querySelector('[class*="single-value"],[class*="singleValue"]')) || widgetValue(el) || (workdayPrompt(comboInput(el))?workdayChosen(el).join(', '):'');
   const multiValues=el=>[...(comboControl(el)?.querySelectorAll('[class*="multi-value__label"],[class*="multiValueLabel"]') || [])].map(text);
   // Pages behind a focused side panel can move activeElement without firing
   // focus events, and many controls only respond once they have seen one.
@@ -743,7 +867,7 @@
   // profile's own wording, the option of the same level is taken: the one of the same kind
   // (science, arts, ...) where the list has several, else the plain one ("Bachelor's Degree").
   // Never an unfinished one ("Some college", "in progress"), and nothing when it stays unclear.
-  const isDegreeField=field=>field?.experience?.key==='degree' || /\bdegree\b/i.test(field?.label || '') && !/field of study|major|discipline|subject/i.test(field?.label || '');
+  const isDegreeField=field=>field?.experience?.key==='degree' || /\bhighest (?:level of )?education\b|\beducation(?:al)? level\b/i.test(field?.label || '') || /\bdegree\b/i.test(field?.label || '') && !/field of study|major|discipline|subject/i.test(field?.label || '');
   function degreeLevel(value) {
     const t=` ${String(value || '').toLowerCase().replace(/[.’']/g,'').replace(/[^a-z0-9]+/g,' ')} `;
     if(/ (?:phd|doctor|doctorate|doctoral|dphil|edd|md|jd) /.test(t))return 'doctorate';
@@ -1069,6 +1193,7 @@
   // <spl-select> (a button that opens its rows) and <spl-autocomplete> (a box that searches: City,
   // school). The rows are components of their own, beside the box or in its shadow root, so the
   // ARIA links the general way follows lead nowhere.
+  const smartBoxText=el=>{const box=onSmart() && insideOf(el,'spl-checkbox');return box?text(box).replace(/\s+/g,' ').trim():'';};
   const smartListOf=el=>onSmart()?insideOf(el,'spl-autocomplete,spl-multiselect-autocomplete,spl-select'):null;
   const smartRows=host=>[...new Set([host,host.shadowRoot].filter(Boolean).flatMap(root=>{
     const inner=[root,...[...root.querySelectorAll('*')].map(node=>node.shadowRoot).filter(Boolean)];
@@ -1129,6 +1254,140 @@
     }
     if(!smartValue(host))throw new Error('The dropdown did not keep this choice. Choose it manually.');
   }
+  // ---------- Taleo Business Edition (tbe.taleo.net) ----------
+  // One form in steps, only the step in view shown: Register (email and a new password), Your
+  // Information, Resume and Questions, Review and Submit. Its way on is an arrow link. The
+  // resume goes in through Add Resume, the file, then Save; the hidden *_template file boxes are
+  // only copied from. "Select All That Apply" opens a small window of boxes, kept by its Save.
+  const onTaleo=()=>/\.tbe\.taleo\.net$/.test(location.hostname);
+  const taleoStep=()=>[...document.querySelectorAll('.oracletaleocwsv2-step')].find(visible) || null;
+  const taleoNext=()=>onTaleo()?[...document.querySelectorAll('.oracletaleocwsv2-arrow-nav-next')].find(visible) || null:null;
+  const taleoResume=()=>onTaleo()?[...document.querySelectorAll('.oracletaleocwsv2-dynamic-content-resume')].find(visible) || null:null;
+  const taleoPick=el=>el.matches?.('input.oracletaleocwsv2-multiselect-input')?el.closest('.oracletaleocwsv2-multiselect'):null;
+  const taleoChoices=box=>[...box.querySelectorAll('.oracletaleocwsv2-multiselect-popup input[type="checkbox"]')].map(input=>({input,label:input.parentElement.querySelector('label'),name:text(input.parentElement.querySelector('label')) || input.value}));
+  async function fillTaleoPick(entry,answer,ensure) {
+    const box=taleoPick(entry.el),popup=box.querySelector('.oracletaleocwsv2-multiselect-popup'),wanted=[].concat(answer).map(String);
+    const choices=taleoChoices(box);
+    if(wanted.some(value=>!choices.some(choice=>choice.name===value)))throw new Error('Choose an exact option.');
+    ensure();
+    if(!visible(popup)){box.querySelector('button.oracletaleocwsv2-multiselect-trigger').click();await waitFor(()=>visible(popup) || null,2500);}
+    for(const choice of choices) {
+      if(choice.input.checked===wanted.includes(choice.name))continue;
+      // The site puts its own check back after a click on the box itself; its label takes one.
+      (choice.label || choice.input).click();await pause(150);
+      if(choice.input.checked!==wanted.includes(choice.name)){choice.input.click();await pause(150);}
+    }
+    const save=popup.querySelector('a.btn-primary.oracletaleocwsv2-close-popup-trigger');
+    if(!save)throw new Error('This list has no Save. Choose it manually.');
+    save.click();
+    await waitFor(()=>entry.el.value.trim() || null,2500);
+    if(choices.some(choice=>choice.input.checked!==wanted.includes(choice.name)) || wanted.length && !entry.el.value.trim())throw new Error('The list did not keep this choice. Choose it manually.');
+  }
+  // Add Resume, the file into the box it opens, Save.
+  async function addTaleoResume(file) {
+    const area=taleoResume(),add=area?.querySelector('.oracletaleocwsv2-add-resume-trigger');
+    const save=()=>[...(taleoResume()?.querySelectorAll('.oracletaleocwsv2-save-edit-trigger') || [])].find(visible);
+    if(!save()) {
+      if(!add || !visible(add))throw new Error('The site shows no Add Resume button. Upload it manually.');
+      add.click();
+      if(!await waitFor(()=>save() || null,4000))throw new Error('Add Resume did not open. Upload it manually.');
+    }
+    const boxes=[...taleoResume().querySelectorAll('input[type="file"][name="resume"]')];
+    // The box Add Resume made is the one without an id; the one beside Browse only looks like it.
+    const input=boxes.find(box=>!box.id) || boxes[0];
+    if(!input)throw new Error('Add Resume opened no file box. Upload it manually.');
+    const transfer=new DataTransfer();transfer.items.add(file);
+    input.files=transfer.files;input.dispatchEvent(new Event('change',{bubbles:true}));
+    if(!await waitFor(()=>save() && !save().hasAttribute('disabled') || null,5000))throw new Error('The site did not take the resume file. Upload it manually.');
+    save().click();
+    return input;
+  }
+  // ---------- Paylocity's own dropdowns (Country, State) ----------
+  // A box showing the choice, with a search input inside. It opens on the press of the mouse, not
+  // on a click, and draws only the rows in view, so the list is read by scrolling it through.
+  const pctyBox=el=>el.closest?.('.pcty-input-select-full-container[aria-owns]') || null;
+  const pctyValue=box=>{const shown=text(box.querySelector('.input-select-input-single-value'));return /^(?:select|choose|please)\b|^-*$/i.test(shown)?'':shown;};
+  const pctyMenu=box=>{const list=byId(box,box.getAttribute('aria-owns'));return list && visible(list)?list:null;};
+  const pctyRowName=row=>row.getAttribute('title') || text(row);
+  const pctyRows=box=>[...(pctyMenu(box)?.querySelectorAll('[role="listitem"],[role="option"]') || [])].filter(row=>pctyRowName(row) && !/^no results/i.test(pctyRowName(row)));
+  async function fillPctyList(entry,answer,ensure) {
+    let box=pctyBox(entry.el);
+    const field=entry.field,input=entry.el.matches('input')?entry.el:box.querySelector('input'),wanted=String([].concat(answer)[0] ?? '');
+    const shows=value=>{box=pctyBox(input.isConnected?input:byId(document.body,input.id)) || box;return !!value && normalized(pctyValue(box))===normalized(value);};
+    if(shows(wanted))return;
+    const press=()=>{for(const type of ['mousedown','mouseup'])input.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,composed:true,button:0,view:window}));};
+    const close=async()=>{
+      if(pctyMenu(box))for(const type of ['keydown','keyup'])input.dispatchEvent(new KeyboardEvent(type,{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true}));
+      blurControl(input);await pause(100);
+    };
+    try {
+      // The page scrolling under it closes the list: the box is brought into view first, and the
+      // list opened once the page has come to rest (again, if it closed all the same).
+      const open=async()=>{
+        for(let round=0;round<3;round++) {
+          focusControl(input);
+          if(!pctyMenu(box))press();
+          for(let tries=0;tries<10 && !pctyRows(box).length;tries++)await pause(100);
+          await pause(120);
+          if(pctyRows(box).length)return true;
+        }
+        return false;
+      };
+      ensure();box.scrollIntoView({block:'center',behavior:'instant'});focusControl(input);
+      await pause(250);
+      if(!await open())throw new Error('This dropdown could not be opened. Choose it manually.');
+      const scroller=()=>{for(let node=pctyRows(box)[0]?.parentElement;node && box.ownerDocument.body!==node;node=node.parentElement)if(node.scrollHeight>node.clientHeight+4 && /auto|scroll/.test(getComputedStyle(node).overflowY))return node;return null;};
+      const goTo=async top=>{const node=scroller();if(!node)return false;node.scrollTop=top;node.dispatchEvent(new Event('scroll'));await pause(60);return true;};
+      // Every row by name, with where the list stood when it was in view.
+      const places=new Map();
+      const whole=()=>{const node=scroller(),rows=pctyRows(box);return !node || rows.length*rows[0].offsetHeight>=node.scrollHeight-2;};
+      if(whole())for(const row of pctyRows(box))places.set(pctyRowName(row),null);
+      else await goTo(0);
+      for(let guard=0;guard<200 && places.get([...places.keys()][0])!==null;guard++) {
+        ensure();
+        const node=scroller(),top=node?node.scrollTop:0;
+        for(const row of pctyRows(box))if(!places.has(pctyRowName(row)))places.set(pctyRowName(row),top);
+        if(!node || top+node.clientHeight>=node.scrollHeight-2)break;
+        await goTo(top+Math.max(40,node.clientHeight-40));
+        if(scroller()?.scrollTop===top)break;
+      }
+      const labels=[...places.keys()],found=closestOption(labels,wanted,field);
+      if(!found.match)throw choiceError('No option on this list matches the answer. Choose it manually.',found.candidates?.length?found.candidates:labels,wanted);
+      if(!pctyRows(box).length)await open();
+      if(places.get(found.match)!==null)await goTo(places.get(found.match));
+      const row=()=>pctyRows(box).find(item=>pctyRowName(item)===found.match);
+      for(let tries=0;tries<10 && !row();tries++)await pause(100);
+      ensure();
+      // A row is taken by the press, and the choice shows once the box is left. Pressing the
+      // chosen row again would clear it, so it is pressed once.
+      const target=row();
+      if(target)pressChoice(target);
+      await pause(150);blurControl(input);
+      for(let tries=0;tries<15 && !shows(found.match);tries++)await pause(100);
+      if(!shows(found.match))throw new Error('The dropdown did not keep this choice. Choose it manually.');
+    } finally {await close().catch(()=>{});}
+  }
+  // ---------- Boxes of tags (Paylocity's Skills) ----------
+  // Each entry becomes a tag on Enter. Tags already there (the site adds the resume's skills) are
+  // the answer; typing into the box again would only add more.
+  const tagBox=el=>el.matches?.('input')?el.closest('.react-tagsinput'):null;
+  const tagsIn=box=>[...box.querySelectorAll('.react-tagsinput-tag')].map(tag=>text(tag).replace(/\s*[\u00d7x]\s*$/,'')).filter(Boolean);
+  async function fillTags(entry,answer,ensure) {
+    const box=tagBox(entry.el);
+    if(tagsIn(box).length)return;
+    const wanted=[...new Set([].concat(answer).flatMap(value=>String(value).split(/[,;\n]/)).map(value=>value.replace(/^[\s\u2022-]+|\s+$/g,'')).filter(Boolean))];
+    for(const tag of wanted) {
+      ensure();
+      const input=box.querySelector('input');if(!input)break;
+      const before=tagsIn(box).length;
+      focusControl(input);setValue(input,tag);
+      for(const type of ['keydown','keypress','keyup'])input.dispatchEvent(new KeyboardEvent(type,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));
+      for(let tries=0;tries<10 && tagsIn(box).length===before;tries++)await pause(50);
+    }
+    const input=box.querySelector('input');
+    if(input){if(input.value)setValue(input,'');blurControl(input);}
+    if(wanted.length && !tagsIn(box).length)throw new Error('The site did not add these entries. Add them manually.');
+  }
   async function fillSdfSelect(entry,answer,ensure) {
     // A list another dropdown left open would be taken for this one's.
     for(const portal of sdfPortals()) {
@@ -1182,6 +1441,37 @@
     if(!holds())throw new Error('The dropdown did not keep this choice. Choose it manually.');
     blurControl(trigger);
   }
+  // The people who vouch for you: their name, email and phone are theirs, never your own, and
+  // nothing here knows them. Those boxes are left for you. Told by the box's own name, by the
+  // "Personal or Work Reference?" question that ends each person's block, or by the heading above.
+  function markReferences(fields) {
+    const REFERENCE=/(?<!p)reference/i,PERSON=/^(?:(?:full|first|last|contact|company|reference|employer)(?:'s)? )*name\b|e-?mail|phone|telephone|\bmobile\b|relationship|^company$|^employer$|^(?:job )?title$|^occupation$|^years (?:known|acquainted)/i;
+    const KIND=/^(?:(?:personal|work|professional|business|or|\/)[\s\/]*)+references?\b|^(?:type of reference|reference type)\b/i;
+    const HEADING=/^(?:(?:professional|personal|work|business|employment|your|and|or|&|\/)\s*)*references?(?:\s*(?:#?\d+|information|details|contacts?))*\s*[:*]?$/i;
+    const person=field=>!field.experience && field.type!=='file' && PERSON.test(String(field.label || '').trim());
+    const mark=field=>{field.manualOnly=true;field.reference=true;};
+    const headings=[...document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend,[role="heading"]')].filter(node=>visible(node) && text(node));
+    fields.forEach((field,index)=>{
+      const el=scanned.get(field.id)?.el;
+      if(KIND.test(String(field.label || '').trim())) {
+        mark(field);
+        for(let i=index-1;i>=0 && person(fields[i]);i--){mark(fields[i]);if(/^(?:full |contact |first )?name\b/i.test(fields[i].label.trim()))break;}
+        return;
+      }
+      if(!person(field) || !el)return;
+      const above=headings.filter(node=>!node.contains(el) && node.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1);
+      if(REFERENCE.test(`${field.label} ${el.id} ${el.name || ''}`) || el.closest('fieldset')?.querySelector(':scope > legend') && HEADING.test(text(el.closest('fieldset').querySelector(':scope > legend'))) || above && HEADING.test(text(above)))mark(field);
+    });
+  }
+  // A form that folds its sections away (SuccessFactors: "Expand all sections", an <a
+  // role="button" id="…_expandAllSections">) shows its questions, its resume upload among them,
+  // only once they are open. Opened before the page is read; doing it again changes nothing.
+  function expandSections() {
+    const all=[...document.querySelectorAll('[id$="_expandAllSections"],a,button,[role="button"]')].filter(el=>visible(el)
+      && (/_expandAllSections$/.test(el.id) || /^[+\s]*(?:expand|show|open) all(?: sections)?$/i.test(text(el))) && !el.closest('header,nav,footer'));
+    for(const el of all)el.click();
+    return {clicked:all.length};
+  }
   function scan() {
     scanned = new Map();scanUrl = location.href;scanId = crypto.randomUUID();
     // A CAPTCHA's own frame ("I'm not a robot", hCaptcha's language menu) holds no application
@@ -1196,7 +1486,12 @@
       const controls = [...form.querySelectorAll(scanSelector)].filter(countable);
       return controls.length <= 2 && /search|newsletter|subscri/i.test([form.id,form.className,form.getAttribute('action'),...controls.map(el => label(el)+' '+(el.name || ''))].join(' '));
     }));
-    const siteFurniture = el => !!el.closest('header,footer,nav,[role="banner"],[role="contentinfo"],[role="navigation"]') || utilityForms.has(el.closest('form'));
+    // A careers site's own job search ("Search by Keyword" on every SuccessFactors page) is no
+    // question of the application, wherever the page puts it.
+    // A dropdown's own search box (Ant Design, Dayforce) is a question; only a plain one counts.
+    const jobSearch = el => !el.matches('[role="combobox"],[aria-autocomplete]') && !el.closest('[role="combobox"],.ant-select,.Select') && (!!el.closest('[role="search"]') || el.type === 'search')
+      || /^(?:q|query|keywords?|search\w*|location)$/i.test(el.name || '') && /\bsearch\b|\bkeywords?\b/i.test(`${el.getAttribute('aria-label') || ''} ${el.placeholder || ''} ${el.getAttribute('data-testid') || ''} ${el.id || ''}`);
+    const siteFurniture = el => !!el.closest('header,footer,nav,[role="banner"],[role="contentinfo"],[role="navigation"]') || utilityForms.has(el.closest('form')) || jobSearch(el);
     const questionCount = node => [...node.querySelectorAll(scanSelector)].filter(el => countable(el) && !siteFurniture(el)).length;
     const roots = [...document.querySelectorAll(adapter[4])];
     // A form is the application only if it holds most of the page's questions;
@@ -1220,6 +1515,9 @@
         const asked=choices.getAttribute('label') || text(choices.querySelector('[slot^="label"]')) || text(choices.shadowRoot?.querySelector('label'));
         if(asked){field.label=cleanLabel(asked);field.required=labelStarred || choices.hasAttribute('required');}
       }
+      // Its consent boxes: the sentence to agree to is written inside the component, in the page.
+      const consent=type==='checkbox' && members.length===1 && smartBoxText(el);
+      if(consent){field.label=cleanLabel(consent);field.options=[consent];field.required=field.required || labelStarred || insideOf(el,'spl-checkbox').hasAttribute('required');}
       field.answered=['radio','checkbox'].includes(type)?members.some(member=>member.checked===true || member.getAttribute('aria-checked')==='true' || member.getAttribute('aria-pressed')==='true'):type==='file'?el.files?.length>0:type==='combobox'?!!(comboInput(el)?.value || singleValue(el) || multiValues(el).length):!!String(fieldText(el) || '').trim() && !dialCodeOnly(el,field);
       field.preset=field.answered && preset(el,members,type);
       // Workday's work-experience and education entries: which job or school, and which part.
@@ -1234,6 +1532,13 @@
         field.dateBlock=(block?.getAttribute('data-automation-id') || '').replace(/^formField-/,'');
       }
       const scannedLabel=field.label;
+      // The group around a single question may be what is marked (Paylocity's "form-required").
+      const marked=el.closest('.form-group.form-required');
+      if(marked && [...marked.querySelectorAll(questionControls)].filter(visible).length===1)field.required=true;
+      // A job already on the form asks only for its company, a school for its name; the address
+      // boxes say they are required and the site takes them empty.
+      if(slot && onPaylocity() && slot.key==='other')field.required=false;
+      if(tagBox(el)){const tags=tagsIn(tagBox(el));Object.assign(field,{controlKind:'tags',answered:!!tags.length,preset:false,value:tags.join(', ')});}
       if(type==='file') {
         // The label on the input is often just "Attach"; the question is on its group.
         const groupName=el.closest('[role="group"][aria-labelledby]') && ariaName(el.closest('[role="group"][aria-labelledby]'));
@@ -1293,6 +1598,9 @@
       // SmartRecruiters' "autocomplete your application" box reads a resume to fill the form in;
       // the resume itself goes in the form's own Resume box, and the answers come from here.
       if (onSmart() && el.type==='file' && insideOf(el,'oc-apply-with-resume')) continue;
+      // Taleo: its file boxes are the site's own workings; the resume is asked for as one question below.
+      // So are the boxes inside a pick-list's window, and a number only an employee would have.
+      if (onTaleo() && (el.type==='file' || el.closest('.oracletaleocwsv2-multiselect-popup') || el.name==='cc305EmpId')) continue;
       // The phone's country picker follows the number typed beside it.
       if (onSmart() && el.type!=='tel' && insideOf(el,'spl-phone-field')) continue;
       const custom=el.getAttribute('role')==='combobox' || el.hasAttribute('aria-autocomplete') || workdayPrompt(el);
@@ -1348,7 +1656,8 @@
         }
         add(el,type,members,members.map(m => [...(m.labels || [])].map(text).join(' ') || m.value));
       } else if (type === 'select') {
-        add(el,el.multiple ? 'multiselect' : type,[el],[...el.options].filter(o => o.value && !o.disabled).map(o => text(o)));
+        add(el,el.multiple ? 'multiselect' : type,[el],[...el.options].filter(o => o.value && !o.disabled && !placeholderOption(o)).map(o => text(o)));
+        if(!el.multiple && el.selectedOptions[0] && placeholderOption(el.selectedOptions[0]))Object.assign(fields.at(-1),{answered:false,preset:false});
         const added=fields.at(-1);
         if(!el.multiple && added.options.length>LONG_LIST){added.options=[];added.answerFormat='text';added.fillMode='local';added.optionsStatus='not-applicable';}
       } else if (type === 'combobox') {
@@ -1381,6 +1690,52 @@
       const required=field.required || host.hasAttribute('required');
       Object.assign(field,{controlKind:'smart-list',allowFreeText:false,answered:!!smartValue(host),preset:false,value:smartValue(host),required,options,
         answerFormat:options.length?multiple?'multiple':'single':'text',optionsStatus:options.length?'complete':'not-applicable',...(options.length?{}:{fillMode:search?'search':'local'})});
+    }
+    // SuccessFactors' Resume is a "+" (role="button", id "…_attachIcon") that opens a dialog with
+    // the file box; until then there is no file box at all. Asked for as the resume upload.
+    for (const box of [...root.querySelectorAll('.attachmentField')].filter(visible)) {
+      const name = text(box.querySelector('label')).replace(/^\*\s*/, '').trim(), icon = box.querySelector('[id$="_attachIcon"][role="button"]');
+      if (!icon || handled.has(icon) || !/resume|r[eé]sum[eé]|\bcv\b/i.test(name) || /cover/i.test(name)) continue;
+      add(icon,'file',[icon]);
+      const shown = box.querySelector('[id$="_attachDownloadLabel"]');
+      // A resume already on the account is an earlier one, and only one sent here is read into
+      // Previous Employment and Education: this job's own goes in, once per run (uploadTarget).
+      Object.assign(fields.at(-1),{label:'Resume',resumeUpload:true,manualOnly:false,opensPicker:true,required:!!box.querySelector('.requiredField'),accept:'',
+        answered:false,attachedBefore:!!shown && visible(shown) && /\.(?:pdf|docx?|rtf|txt)\b/i.test(text(shown))});
+      scanned.get(fields.at(-1).id).uploadBox = box;
+    }
+    if (onTaleo()) {
+      for (const field of fields) {
+        const box=taleoPick(scanned.get(field.id).el);
+        if (box) Object.assign(field,{type:'combobox',controlKind:'taleo-pick',allowFreeText:false,answerFormat:'multiple',options:taleoChoices(box).map(choice=>choice.name),optionsStatus:'complete',answered:!!scanned.get(field.id).el.value.trim(),preset:false});
+      }
+      const area=taleoResume(),input=area?.querySelector('input[type="file"][name="resume"]') || area?.querySelector('input[type="file"]');
+      if (input) {
+        add(input,'file',[input]);
+        const field=fields.at(-1);
+        Object.assign(field,{label:'Resume',resumeUpload:true,manualOnly:false,required:!!area.querySelector('.oracletaleocwsv2-required'),accept:input.accept || '',answered:/\.(?:pdf|docx?|rtf|txt|html?)\b/i.test(area.innerText || '')});
+      }
+    }
+    for (const field of fields.filter(item => item.type==='combobox')) {
+      const box=pctyBox(scanned.get(field.id).el);
+      if (!box) continue;
+      const value=pctyValue(box);
+      Object.assign(field,{controlKind:'pcty-list',allowFreeText:false,answered:!!value,value,options:[],answerFormat:'text',fillMode:'local',optionsStatus:'not-applicable'});
+      if (!value) field.preset=false;
+    }
+    // A date picker made as a web component (SuccessFactors' ui5-date-picker): its text box is inside
+    // it, where the page itself shows none.
+    for (const host of [...root.querySelectorAll('[data-testid="datePicker"],ui5-date-picker,ui5-daterange-picker,ui5-datetime-picker')].filter(visible)) {
+      const input = deepInside(host,'input').find(visible) || deepInside(host,'input')[0];
+      if (!input || input.disabled) continue;
+      // Read already, inside its shadow root: that question is the one completed here.
+      const seen = handled.has(input) && fields.find(item => scanned.get(item.id)?.el === input);
+      if (handled.has(input) && !seen) continue;
+      if (!seen) add(input,'text',[input]);
+      const field = seen || fields.at(-1), named = host.getAttribute('title') || text(document.querySelector(`label[for="${CSS.escape(host.parentElement?.closest('[id]')?.id || '')}"]`));
+      if (named) {field.label = cleanLabel(named);scanned.get(field.id).label = field.label;}
+      if (host.hasAttribute('required') || labelStarred) field.required = true;
+      field.inputHints = {...(field.inputHints || {}), placeholder: host.getAttribute('placeholder') || field.inputHints?.placeholder};
     }
     for (const host of sdfHosts()) {
       const off=host.getAttribute('disabled');
@@ -1550,6 +1905,7 @@
       note(el,'inside a web component (shadow DOM)');
     }
     if(unread.length)console.warn('[Resume Apply] questions on this page that were not read:',unread);
+    markReferences(fields);
     return {scanId,url:scanUrl,adapter:adapter[1],site:adapter[1]!=='generic'?adapter[1]:location.hostname.replace(/^www\./,''),fields,missed:unread};
   }
   // A choice drawn as a button, such as Ashby's Yes / No, is often a <button> without a type,
@@ -1653,15 +2009,16 @@
       // Already read during this scan (an earlier Ask or the automatic retry).
       if(entry.discovered)continue;
       if(field.type==='select' || field.type==='multiselect') {
-        field.options=[...el.options].filter(option=>option.value && !option.disabled && !option.closest('optgroup')?.disabled).map(text);
+        field.options=[...el.options].filter(option=>option.value && !option.disabled && !placeholderOption(option) && !option.closest('optgroup')?.disabled).map(text);
         field.optionsStatus=field.options.length?'complete':'unavailable';continue;
       }
       if(field.type==='radio' || field.type==='checkbox') {
-        field.options=members.map(member=>member.matches('input')?[...(member.labels || [])].map(text).join(' ') || member.getAttribute('aria-label') || member.value:choiceName(member));
+        field.options=members.map(member=>smartBoxText(member) || (member.matches('input')?[...(member.labels || [])].map(text).join(' ') || member.getAttribute('aria-label') || member.value:choiceName(member)));
         field.optionsStatus=field.options.length?'complete':'unavailable';continue;
       }
       if(field.type!=='combobox' || field.answerFormat==='text')continue;
       if(field.controlKind==='smart-list')continue;
+      if(field.controlKind==='taleo-pick'){field.options=taleoChoices(taleoPick(el)).map(choice=>choice.name);field.optionsStatus=field.options.length?'complete':'unavailable';continue;}
       if(field.controlKind==='sdf-select'){field.options=[...new Set(sdfItems(el).map(sdfName))];field.optionsStatus=field.options.length?'complete':'unavailable';continue;}
       const input=comboInput(el),trigger=input || el.querySelector('button[aria-haspopup="listbox"],button[aria-expanded]') || el;
       const labels=new Set(),positions=new Map();let complete=true,attemptedSubmit=false;
@@ -1703,7 +2060,7 @@
         const collect=()=>{
           ensure();
           for(const option of listOptions(lists)) {
-            const label=text(option);if(label)labels.add(label);
+            const label=text(option);if(label && !/^[-–—\s]+$/.test(label))labels.add(label);
             expected=Math.max(expected,Number(option.getAttribute('aria-setsize')) || 0);
           }
           for(const list of lists)expected=Math.max(expected,Number(list.getAttribute('aria-setsize')) || 0);
@@ -1780,6 +2137,8 @@
     let seen=[];
     for(const query of [...new Set([answer,answer.split(',').slice(0,2).join(',').trim(),city])]) {
       ensure();focusControl(el);setValue(el,query);
+      // Lever looks a place up when a key is pressed, not when the box changes.
+      for(const type of ['keydown','keyup'])el.dispatchEvent(new KeyboardEvent(type,{key:query.slice(-1),bubbles:true}));
       await pause(400);
       // Results come from the site: wait until they stop loading and stop changing.
       let last='',since=Date.now();
@@ -1857,6 +2216,11 @@
           const named=available.filter(option=>normalized(text(option))===normalized(part));
           if(named.length===1){matches=named;break;}
         }
+      }
+      // "Kirkland,WA,US" is "Kirkland, Washington, United States".
+      if(!matches.length && String(value).includes(',')) {
+        const same=available.filter(option=>samePlace(text(option),value));
+        if(same.length===1)matches=same;
       }
       if(!matches.length && degreeLevels) {
         const degree=degreeChoice(available.map(text),value);
@@ -2161,6 +2525,9 @@
     if(field.type==='file')return true;
     if(field.controlKind==='sdf-select')return !!sdfValue(el);
     if(field.controlKind==='smart-list')return !!smartValue(smartListOf(el));
+    if(field.controlKind==='pcty-list')return !!pctyValue(pctyBox(el));
+    if(field.controlKind==='taleo-pick')return !!el.value.trim();
+    if(field.controlKind==='tags')return !!tagsIn(tagBox(el)).length;
     if(field.type==='combobox') {
       const input=comboInput(el);
       if(menuButton(el))return !!menuButtonValue(el);
@@ -2190,10 +2557,16 @@
       const chosen=members.map((member,index)=>(member.checked===true || member.getAttribute('aria-checked')==='true' || member.getAttribute('aria-pressed')==='true')?field.options[index]:null).filter(Boolean);
       value=field.type==='checkbox' && members.length===1?(chosen.length?chosen:null):field.type==='radio'?chosen[0]:chosen;
     } else if(field.type==='select' || field.type==='multiselect') {
-      const chosen=[...el.selectedOptions].filter(option=>option.value && !option.disabled).map(text);
+      const chosen=[...el.selectedOptions].filter(option=>option.value && !option.disabled && !placeholderOption(option)).map(text);
       value=field.type==='multiselect'?chosen:chosen[0];
     } else if(field.controlKind==='smart-list') {
       value=smartValue(smartListOf(el));
+    } else if(field.controlKind==='pcty-list') {
+      value=pctyValue(pctyBox(el));
+    } else if(field.controlKind==='taleo-pick') {
+      value=taleoChoices(taleoPick(el)).filter(choice=>choice.input.checked).map(choice=>choice.name);
+    } else if(field.controlKind==='tags') {
+      value=tagsIn(tagBox(el)).join(', ');
     } else if(field.controlKind==='sdf-select') {
       value=sdfValue(el);
     } else if(field.type==='combobox') {
@@ -2213,10 +2586,12 @@
   // A site that draws a block again (Workday redraws a job's entry as soon as one of its boxes
   // changes) replaces the boxes the scan saw with new ones of the same id. The question is the
   // same, so the new box is taken in its place rather than the field being called changed.
+  // A box that becomes the browser's date box once focused (Paylocity) is still the same box.
+  const sameKind=(a,b)=>a===b || ['text','date'].includes(a) && ['text','date'].includes(b);
   function reattach(entry) {
     if (entry.el.isConnected || !entry.el.id || entry.members?.length > 1) return;
     const again = document.getElementById(entry.el.id);
-    if (!again || again.tagName !== entry.el.tagName || again.type !== entry.el.type) return;
+    if (!again || again.tagName !== entry.el.tagName || !sameKind(again.type, entry.el.type)) return;
     if (!sameQuestion(label(again), entry.label)) return;
     entry.el = again;
     if (entry.members?.length === 1) entry.members = [again];
@@ -2230,7 +2605,7 @@
     const current=scanned.get(item.id);
     if(current){reattach(current);if(item.scanId===scanId && current.el.isConnected)return;}
     if(!item.label)return;
-    const find=()=>[...scanned].filter(([,other])=>other.el.isConnected && !other.field.manualOnly && other.field.type===item.type
+    const find=()=>[...scanned].filter(([,other])=>other.el.isConnected && !other.field.manualOnly && sameKind(other.field.type,item.type)
       && sameQuestion(other.label,item.label) && JSON.stringify(other.field.experience || null)===JSON.stringify(item.experience || null));
     let same=find();
     if(!same.length && rescannedFor!==item.scanId){rescannedFor=item.scanId;try{scan();}catch(_){}same=find();}
@@ -2260,6 +2635,10 @@
         if (!['radio','checkbox'].includes(field.type) && !sameQuestion(label(el),entry.label)) throw new Error('Question changed. Rescan.');
         if(field.controlKind==='sdf-select') {
           await fillSdfSelect(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');});
+        } else if(field.controlKind==='taleo-pick') {
+          await fillTaleoPick(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');});
+        } else if(field.controlKind==='pcty-list' || field.controlKind==='tags') {
+          await (field.controlKind==='tags'?fillTags:fillPctyList)(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');});
         } else if(field.controlKind==='smart-list') {
           await fillSmartList(entry,item.answer,()=>{if(!samePage() || item.scanId!==scanId || !el.isConnected)throw new Error('The application field changed. Rescan before filling.');});
         } else if(field.type==='combobox') {
@@ -2271,18 +2650,27 @@
           const fileName=item.file.name, [extension,mime]=KINDS[fileName];
           // An upload behind a button is opened first; the box it reveals is the one filled.
           const box=field.opensPicker?await revealUpload(entry):el;
-          const accept=(box.accept || '').toLowerCase().split(',').map(value=>value.trim()).filter(Boolean);
+          const accept=(box.accept || '').toLowerCase().split(',').map(value=>value.trim()).filter(Boolean).map(value=>/^\w+$/.test(value)?'.'+value:value);
           if(accept.length && !accept.some(value=>[extension,mime,'application/*','*/*'].includes(value)))throw new Error(`This upload field does not accept ${extension.slice(1).toUpperCase()}. Choose a file manually.`);
           const bytes=Uint8Array.from(atob(item.file.base64),char=>char.charCodeAt(0));
           entry.uploadArea=entry.uploadBox || box.closest('.file-upload,[role="group"],fieldset,.form-group') || box.parentElement;
           // Bars on the page before the file goes in (a form's step tracker) are not the upload's.
+          if(onPaylocity())entry.formBefore=paylocityForm();
           entry.barsBefore=new Set([...document.querySelectorAll(PROGRESS_BAR)].filter(visible).map(barKind));
+          if(onTaleo()){entry.uploadInput=await addTaleoResume(new File([bytes],fileName,{type:mime}));entry.uploadName=fileName;return;}
           const transfer=new DataTransfer();transfer.items.add(new File([bytes],fileName,{type:mime}));
           box.files=transfer.files;box.dispatchEvent(new Event('input',{bubbles:true}));box.dispatchEvent(new Event('change',{bubbles:true}));
           // A site may take the file and empty its box at once (Workday does): whether it kept
           // the file is judged by uploadFinished, from the file name the page shows.
           if(box.files[0]?.name!==fileName && !onWorkday() && !onSmart())throw new Error('The site did not keep the selected file. Upload it manually.');
           entry.uploadInput=box;entry.uploadName=fileName;
+          // A file box in a dialog of its own (SuccessFactors) may want its Upload pressed.
+          const dialog=field.opensPicker && box.closest('[role="dialog"],[role="alertdialog"],.modal,[class*="dialog" i],[class*="Dialog"]');
+          if(dialog) {
+            await pause(500);
+            const go=[...dialog.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]')].find(button=>visible(button) && !button.disabled && /^(?:upload|attach|save|ok|done|submit|confirm)$/i.test((text(button) || button.value || '').trim()));
+            if(go){go.click();await pause(800);}
+          }
         } else if (field.type === 'select' || field.type === 'multiselect') {
           if(field.fillMode==='local') {
             const found=closestOption([...el.options].filter(o=>o.value && !o.disabled).map(text),String(item.answer),field);
@@ -2329,8 +2717,22 @@
           // A numeric month box (Workday's MM spinbutton) takes "12", not "December".
           const monthName=el.getAttribute('role')==='spinbutton' && el.getAttribute('aria-valuemax')==='12'?MONTH_ABBR.indexOf(String(item.answer).trim().slice(0,3).toLowerCase()):-1;
           // A date box takes the date in the way it shows it (its mm/dd/yyyy placeholder).
-          const dated=dateBoxFormat(el)?dateAnswer(String(item.answer),dateBoxFormat(el)):null;
+          // Paylocity's turns into the browser's own date box once focused, which takes 2026-12-21
+          // only: the way it shows it is read again then.
+          const dateShape=()=>dateBoxFormat(el);
+          if(dateShape()){focusControl(el);await pause(80);}
+          const dated=dateShape()?dateAnswer(String(item.answer),dateShape()):null;
           let typed=monthName>=0 && /^[a-z]/i.test(String(item.answer).trim())?String(monthName+1):dated?dated.text:String(item.answer);
+          // One part of a date given the whole of it ("2026-12-21" for Month): its own part is taken.
+          if(el.getAttribute('role')==='spinbutton' && /\d+[-\/.]\d+[-\/.]\d+/.test(typed)) {
+            const whole=dateAnswer(typed,'MM/DD/YYYY')?.date,hint=dateHint(el);
+            if(whole)typed=String(/month/i.test(hint)?whole.getMonth()+1:/\bday\b|dateSectionDay/i.test(hint)?whole.getDate():whole.getFullYear());
+          }
+          // "How many years" / "number of years": the number itself ("10", not "10 years"), as a box
+          // that checks for a number takes it (SuccessFactors: "Invalid number.").
+          if(/\b(?:number of|how many)\b[^?]{0,40}\byears?\b|\byears? of (?:experience|professional)/i.test(field.label) && /^\s*\d+(?:\.\d+)?\s*\+?\s*(?:years?|yrs?)?\.?\s*$/i.test(typed))typed=typed.match(/\d+(?:\.\d+)?/)[0];
+          // A phone box that takes digits only (type="number").
+          if(el.type==='number' && /[^\d.-]/.test(typed) && /\d/.test(typed))typed=typed.replace(/[^\d.]/g,'');
           // The page prints the currency sign before the box (ADP's desired salary) and takes only
           // the number: "$140,000" is refused there.
           if(/^[$€£]$/.test(text(el.previousElementSibling))) {
@@ -2340,17 +2742,22 @@
           // Refused although it already reads the same: emptied first, so typing it is a change.
           if(item.reselect && String(el.value)===typed)setValue(el,'');
           focusControl(el);setValue(el,typed);blurControl(el);
-          if(el.getAttribute('role')==='spinbutton')await commitWorkdayDate(el);
+          if(el.getAttribute('role')==='spinbutton'){el.dataset.resumeApplyPart=typed;await commitWorkdayDate(el);}
           if(el.matches('.pac-target-input'))await closePlaceList(el,typed);
           // Input masks restyle values such as phone numbers; losing the content is the failure.
           const compact=value=>String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g,'');
           let wanted=compact(typed);
-          const holds=value=>{const kept=compact(value);return !wanted || !!kept && (kept.includes(wanted) || wanted.includes(kept));};
+          // The same day written the other way round is still that day.
+          let day=dated?.date;
+          const sameDay=value=>{const kept=day && value && dateAnswer(String(value),'MM/DD/YYYY');return !!kept && +startOfDay(kept.date)===+startOfDay(day);};
+          const holds=value=>{const kept=compact(value);return !wanted || !!kept && (kept.includes(wanted) || wanted.includes(kept)) || sameDay(value);};
           // A start date of today, where the site wants one still to come: the next day is.
           if(dated && !holds(el.value) && dated.date<=startOfDay(new Date()) && /avail|start|join/i.test(field.label)) {
             await pause(150);
-            typed=formatDate(new Date(startOfDay(new Date()).getTime()+86400000),dateBoxFormat(el));wanted=compact(typed);
-            focusControl(el);setValue(el,typed);blurControl(el);await pause(150);
+            focusControl(el);await pause(80);
+            day=new Date(startOfDay(new Date()).getTime()+86400000);
+            typed=formatDate(day,dateShape());wanted=compact(typed);
+            setValue(el,typed);blurControl(el);await pause(150);
           }
           if(!holds(el.value))throw new Error('Site reformatted or rejected the value. Check manually.');
           // A React field can show the text while its state never changed (it ignored
@@ -2376,7 +2783,18 @@
       going();
       const log=tries.get(item) || [];tries.set(item,log);
       try{await fillOne(item);errors.delete(item);log.push('filled');}
-      catch(error){errors.set(item,error);log.push(String(error.message || error).slice(0,200));if(error.shown)lastShown.set(item,error);}
+      catch(error){
+        // A box drawn again as it was chosen in (a list that redraws on a pick): read afresh, it
+        // may already show the answer. Then it is filled, not failed.
+        if(/changed|rescan/i.test(error.message || '') && !item.file) {
+          await pause(300);try{scan();}catch(_){ /* the page is gone */ }
+          relocate({...item,scanId:'stale'});
+          const now=[...scanned.values()].find(entry=>entry.el.isConnected && sameQuestion(entry.label,item.label) && entry.field.type===item.type);
+          const shown=now?currentValue(now):null,wanted=[].concat(item.answer).map(normalized).join('|');
+          if(shown!=null && [].concat(shown).map(normalized).join('|')===wanted){errors.delete(item);log.push('filled (the box was drawn again)');return;}
+        }
+        errors.set(item,error);log.push(String(error.message || error).slice(0,200));if(error.shown)lastShown.set(item,error);
+      }
     };
     for(const item of items)await attempt(item);
     // A moment for the form to react (a site may clear or reformat what went in) before checking.
@@ -2478,6 +2896,22 @@
       const section=insideOf(entry.uploadInput || entry.el,'oc-resume-upload') || document.querySelector('oc-resume-upload') || deepAll('oc-resume-upload')[0];
       const shown=()=>smartFile(section,NAMED);
       while(!shown() && Date.now()<until)await pause(200);
+      return shown()?{status:'done'}:{status:'failed',message:`The site did not show ${fileName} as uploaded.`};
+    }
+    if(onTaleo()) {
+      const kept=()=>{const area=taleoResume();return !!area && NAMED.test(area.innerText || '') && ![...area.querySelectorAll('.oracletaleocwsv2-save-edit-trigger')].some(visible);};
+      while(!kept() && Date.now()<until)await pause(200);
+      return kept()?{status:'done'}:{status:'failed',message:`The site did not save ${fileName}.`};
+    }
+    if(onPaylocity()) {
+      // First until the form changes (or it plainly will not), then until it has been still a while.
+      const shown=()=>NAMED.test(document.body.innerText || ''),from=Date.now();
+      while((!shown() || paylocityForm()===entry.formBefore || !paylocityEntries('work')) && Date.now()-from<(shown()?15000:30000))await pause(250);
+      for(let last=paylocityForm(),still=Date.now();Date.now()-still<2000 && Date.now()<until;) {
+        await pause(250);
+        const now=paylocityForm();
+        if(now!==last){last=now;still=Date.now();}
+      }
       return shown()?{status:'done'}:{status:'failed',message:`The site did not show ${fileName} as uploaded.`};
     }
     while((busy() && !listedDone() || reading()) && Date.now()<until)await pause(200);
@@ -2630,7 +3064,8 @@
     }
     const forms = [...document.querySelectorAll('form')].filter(visible);
     const scope = forms.find(form => form.querySelector('input[type="password"]')) || document.body;
-    const email = boxFor(scope, /email|user ?name/i);
+    const again = /retype|re-?enter|confirm|again|verify|repeat|_conf\b|conf$/i;
+    const email = [...scope.querySelectorAll('input:not([type="hidden"])')].find(box => visible(box) && /email|user ?name/i.test(`${box.name} ${box.id} ${box.type} ${label(box)}`) && !again.test(`${box.name} ${box.id} ${box.title} ${label(box)}`)) || boxFor(scope, /email|user ?name/i);
     const passwords = [...scope.querySelectorAll('input[type="password"]')].filter(input => visible(input) && !input.disabled && !input.readOnly);
     if (!email || !passwords.length) return {done:false, message:'The sign-in boxes went away.'};
     const put = (box, value) => {focusControl(box);setValue(box, String(value));blurControl(box);};
@@ -2644,6 +3079,7 @@
     // Anything else a sign-up form asks that the profile answers: a phone number.
     const phone = page.kind === 'signup' ? boxFor(scope, /phone|mobile/i) : null;
     if (phone && values.phone && !phone.value && phone.type !== 'password') put(phone, values.phone);
+    if (page.kind === 'signup') await fillSignUpRest(scope, values, again, put);
     // Agreements on a sign-up page are accepted, as they are on an application form.
     const shown = box => visible(box) || [...(box.labels || [])].some(visible) || visible(box.parentElement);
     for (const box of [...scope.querySelectorAll('input[type="checkbox"]')].filter(shown)) {
@@ -2658,11 +3094,36 @@
       || submits.find(el => wanted.test(named(el)))
       || inScope.find(el => wanted.test(named(el)) && after(el) && !/^a$/i.test(el.tagName))
       || inScope.find(el => wanted.test(named(el)) && after(el))
-      || submits[0] || null;
+      || submits[0] || page.kind === 'signup' && taleoNext() || null;
     if (!button) return {done:false, message:'This page has no button to sign in with.'};
     const clicked = named(button) || (page.kind === 'signup' ? 'Create account' : 'Sign in');
     setTimeout(() => pressButton(button), 50);
     return {done:true, kind:page.kind, clicked};
+  }
+  // What else a sign-up form asks that the profile answers (SuccessFactors): the email once more,
+  // the country it lives in, the country code of the phone, and a privacy statement that opens in
+  // a window of its own to be accepted there.
+  async function fillSignUpRest(scope, values, again, put) {
+    const named = el => `${el.name || ''} ${el.id || ''} ${el.title || ''} ${el.getAttribute('aria-label') || ''} ${label(el)}`;
+    for (const box of [...scope.querySelectorAll('input:not([type="hidden"]):not([type="password"])')].filter(el => visible(el) && !el.value))
+      if (/e-?mail/i.test(named(box)) && again.test(named(box)) && values.email) put(box, values.email);
+    const country = String(values.country || 'United States');
+    for (const select of [...scope.querySelectorAll('select')].filter(el => visible(el) && !el.disabled)) {
+      const name = named(select), chosen = select.selectedOptions[0];
+      if (chosen && chosen.value && !placeholderOption(chosen)) continue;
+      const options = [...select.options].filter(option => option.value && !placeholderOption(option));
+      let pick = null;
+      if (/\b(?:itu|dial|calling|phone|country\/region code|country code)\b/i.test(name)) pick = options.find(option => /\+\s?1\b|\(\+?1\)/.test(text(option)) && /united states|\busa?\b/i.test(text(option))) || options.find(option => normalized(text(option)) === normalized(country));
+      else if (/country|region|residence|nation/i.test(name)) {const found = closestOption(options.map(text), country, {label: name});pick = found.match ? options.find(option => text(option) === found.match) : null;}
+      if (!pick) continue;
+      select.value = pick.value;select.dispatchEvent(new Event('input', {bubbles: true}));select.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+    // "Read and accept the data privacy statement": opened, then its own Accept pressed.
+    const statement = [...scope.querySelectorAll('a,button,[role="button"]')].find(el => visible(el) && /(?:read and )?accept|privacy statement|data privacy|terms of use/i.test(`${text(el)} ${el.getAttribute('aria-label') || ''}`) && (el.getAttribute('aria-haspopup') === 'dialog' || /read and accept/i.test(text(el))));
+    if (!statement) return;
+    statement.click();
+    const accept = await waitFor(() => [...document.querySelectorAll('[role="dialog"] button,[role="alertdialog"] button,.modal button,[class*="dialog" i] button')].find(el => visible(el) && /^(?:i )?(?:accept|agree)(?: and continue)?$|^accept(?: all)?$/i.test(text(el) || el.value || '')) || null, 5000);
+    if (accept) {accept.click();await pause(500);}
   }
   // Presses a button the way a pointer does, on whatever is drawn on top of it. Workday lays a
   // transparent click_filter over each of its buttons and listens there, so a plain click() on
@@ -2722,9 +3183,19 @@
       || seen('[aria-live]').find(value => complaint.test(value))
       || '';
   }
+  function emailLinkSent() {
+    const said=String(document.body?.innerText || '');
+    const verify=/\b(?:verify|confirm|activate|validate) (?:your|this|the) (?:e-?mail|account|address|registration)\b|\b(?:verification|activation) (?:link|e-?mail)\b|\bconfirmation link\b|\b(?:click|open|follow)\b[^.!?]{0,40}\blink\b[^.!?]{0,40}\be-?mail\b/i;
+    const sent=/\b(?:sent|emailed|check your (?:e-?mail|inbox))\b/i;
+    // A thank-you page ("we sent you a confirmation email") asks for nothing.
+    if(said.length>=4000 || confirmations().length || [...document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]),textarea,select')].some(el=>visible(el) && !el.closest('header,nav,footer')))return '';
+    const login=/\b(?:sent|emailed)\b[^.!?]{0,60}\b(?:(?:log|sign)[- ]?in|magic|access) link\b|\b(?:(?:log|sign)[- ]?in|magic|access) link\b[^.!?]{0,60}\b(?:sent|emailed)\b/i.test(said);
+    return login?'login':verify.test(said) && sent.test(said)?'verify':'';
+  }
   function blocker() {
     const onScreen=el=>{const box=el.getBoundingClientRect();return visible(el) && box.width>30 && box.height>30 && box.bottom>0 && box.right>0;};
     const captcha='iframe[src*="captcha-delivery.com/captcha"],iframe[src*="recaptcha/api2/bframe"],iframe[src*="recaptcha/enterprise/bframe"],iframe[src*="recaptcha/api2/anchor"]:not([src*="size=invisible"]),iframe[src*="recaptcha/enterprise/anchor"]:not([src*="size=invisible"]),iframe[src*="hcaptcha.com"],iframe[src*="challenges.cloudflare.com"]';
+    if(botCheck())return {kind:'captcha',message:'The site is checking that you are not a bot. If it does not finish by itself, complete its check on the page. Auto-fill will continue by itself.'};
     if([...document.querySelectorAll(captcha)].some(onScreen))return {kind:'captcha',message:'Solve the CAPTCHA on the page. Auto-fill will continue by itself.'};
     if(policyDialog())return {kind:'policy-consent',message:'The site shows a consent notice. Accept it on the page. Auto-fill will continue by itself.'};
     // Before the sign-in checks: ADP keeps its "Tell us about yourself" form behind this choice.
@@ -2735,6 +3206,10 @@
       const others=[...document.querySelectorAll('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="search"]),select,textarea')].filter(el=>visible(el) && !el.closest('header,nav,footer'));
       if(others.length<=3)return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
     }
+    // Signed in by a link it emailed, with nothing on the page to type in (join.com).
+    // Or waiting for the link it emailed to verify the address or the account.
+    const linked=emailLinkSent();
+    if(linked)return {kind:'email-link',link:linked,message:`The site emailed you a ${linked==='login'?'sign-in':'verification'} link. Open it from that email; auto-fill will continue by itself.`};
     // A sign-in that asks for the email first and the password on the next page (iCIMS).
     if(guestOnly())return {kind:'login',message:'This site asks how to apply. Auto-fill takes the way without an account.'};
     if(emailFirst() || revealSignIn())return {kind:'login',message:'This site needs an account. Sign in or create one on the page. Auto-fill will continue by itself.'};
@@ -2967,6 +3442,8 @@
   const FINAL_NAME = /^(?:submit(?: (?:my |your |the )?application)?|send(?: (?:my |the )?)?application|complete(?: (?:my |the )?)?application|finish(?: (?:my |the )?application)?|apply(?: now)?)$/i;
   // A step's own button: it moves the form on and sends nothing. Sites name it in a handful of
   // ways, and some add where it goes ("Next: Work history", "Continue to review").
+  // "Continue with Google": a way to sign in through another site, never the way on.
+  const ELSEWHERE_NAME = /\b(?:with|via|using|through)\s+(?:your\s+)?(?:google|gmail|linked\s?in|facebook|apple|indeed|microsoft|outlook|office|github|gitlab|xing|twitter|x|seek|yahoo|okta|sso|single sign|glassdoor|ziprecruiter|handshake|dropbox)\b/i;
   const NEXT_NAME = /^(?:next|next step|next page|next section|next question|continue|proceed|review|save (?:and|&) (?:continue|next|proceed|go on)|(?:next|continue|proceed)(?:\s*[:–-])?(?:\s+to)?\s+[\w ,'&-]{1,40})$/i;
   // Workday's own step button, at the foot of every step: "Continue", "Save and Continue", and
   // "Submit" on the last step. Found by its automation id, since it sits in the page's footer,
@@ -2989,11 +3466,12 @@
   function nextButton() {
     const step=workdayStep();
     if(step)return finalNamed(step)?null:step;
+    if(taleoNext())return taleoNext();
     if(onSmart()){const next=smartStep('next');return !smartStep('submit') && next && !next.off?next.button:null;}
     const buttons=[...document.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]')].filter(button=>visible(button) && !button.disabled && button.getAttribute('aria-disabled')!=='true' && !button.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]'));
     // "Submit", "Send application", "Finish": a page that offers one is the last page.
     const finals=buttons.filter(button=>FINAL_NAME.test(buttonName(button)) || /\bsubmit\b/i.test(buttonName(button)));
-    const candidate=buttons.find(button=>NEXT_NAME.test(buttonName(button)) && !FINAL_NAME.test(buttonName(button)) && !/\bsubmit\b/i.test(buttonName(button))) || null;
+    const candidate=buttons.find(button=>NEXT_NAME.test(buttonName(button)) && !ELSEWHERE_NAME.test(buttonName(button)) && !FINAL_NAME.test(buttonName(button)) && !/\bsubmit\b/i.test(buttonName(button))) || null;
     if(!candidate || finals.includes(candidate))return null;
     // Both on the page. A final button in the same form is this page's own action, so the step
     // button beside it is the last step's - a "Continue" that sends the application - and is
@@ -3058,7 +3536,45 @@
     soon(()=>button.click());
     return {clicked,url:''};
   }
+  // A window Apply opened over the posting (TTC portals: a consent to agree to first). Its boxes
+  // are ticked and its own way on pressed, and Apply is never clicked again under it.
+  function applyDialog() {
+    const dialogs=[...document.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"],.modal,[class*="modal" i],[class*="dialog" i],[class*="lightbox" i]')]
+      .filter(el=>visible(el) && el.getBoundingClientRect().height>80 && !el.closest('[id*="cookie" i],[class*="cookie" i],[id*="onetrust" i],[class*="onetrust" i]') && el.querySelector('button,a[href],[role="button"],input[type="submit"],input[type="button"]'));
+    const found=dialogs.filter(el=>!dialogs.some(other=>other!==el && el.contains(other))).at(-1);
+    if(found)return found;
+    // An application shown in a frame inside the site's window (CareFirst: apply.talemetry.com)
+    // whose first page is only the consent: its box and its way on, with no question beside them.
+    if(window!==window.top) {
+      const fillable=[...document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]),select,textarea')].filter(visible);
+      const consent=[...document.querySelectorAll('input[type="checkbox"],[role="checkbox"]')].some(box=>visible(box) || [...(box.labels || [])].some(visible) || visible(box.parentElement));
+      // Or no box at all, only its button (CareFirst: "I AGREE TO THESE TERMS").
+      const agreeButton=[...document.querySelectorAll('button,[role="button"],a[href],input[type="submit"],input[type="button"]')].some(el=>{const said=(text(el) || el.value || '').trim();return visible(el) && said.length<=60 && /\b(?:agree|accept)\b/i.test(said) && !/\b(?:not|disagree|decline|cookies?)\b/i.test(said);});
+      if(!fillable.length && (consent || agreeButton) && /agree|consent|accept|terms|privacy|acknowledge/i.test(text(document.body).slice(0,4000)))return document.body;
+    }
+    return null;
+  }
+  async function answerApplyDialog(dialog) {
+    for(const box of [...dialog.querySelectorAll('input[type="checkbox"],[role="checkbox"]')].filter(el=>visible(el) || [...(el.labels || [])].some(visible) || visible(el.parentElement))) {
+      const on=box.matches('input')?box.checked:box.getAttribute('aria-checked')==='true';
+      if(!on && !/newsletter|marketing|job alert|subscribe|promotional|text message|sms/i.test(`${label(box)} ${box.name || ''} ${box.id || ''}`))clickChoice(box);
+    }
+    await pause(300);
+    const named=el=>(text(el) || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+    const buttons=[...dialog.querySelectorAll('button,a[href],[role="button"],input[type="submit"],input[type="button"]')].filter(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true');
+    // "I AGREE TO THESE TERMS" (CareFirst), "I accept", "Agree and continue": any short button that agrees, never one that declines.
+    const agrees=el=>{const said=named(el);return said.length<=60 && /\b(?:agree|accept|consent)\b/i.test(said) && !/\b(?:not|don't|do not|disagree|decline|reject|cookies?)\b/i.test(said);};
+    const go=buttons.find(agrees) || buttons.find(el=>/^(?:continue|proceed|next|apply(?: now)?|start(?: application)?|begin(?: application)?|submit|ok|i understand)$/i.test(named(el)));
+    if(!go)return {clicked:'',dialog:true};
+    const clicked=named(go);
+    soon(()=>clickChoice(go));
+    return {clicked,dialog:true};
+  }
+  // A window Apply just opened, answered at once (see answerApplyDialog). Null when none is open.
+  async function answerOpenDialog() {const open=applyDialog();return open?answerApplyDialog(open):null;}
   async function openApplication(country='') {
+    const open=applyDialog();
+    if(open)return answerApplyDialog(open);
     if(/(^|\.)jobvite\.com$/.test(location.hostname) || document.querySelector('form[name="consentForm"]')) {
       const accepted=await dataConsent(country);
       if(accepted)return accepted;
@@ -3103,8 +3619,9 @@
     const shown=[...document.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]')].filter(button=>visible(button) && !button.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]'));
     const off=button=>button.disabled || button.getAttribute('aria-disabled')==='true';
     if(shown.some(button=>!off(button) && (FINAL_NAME.test(buttonName(button)) || /\bsubmit\b/i.test(buttonName(button)))))return null;
-    return shown.find(button=>off(button) && NEXT_NAME.test(buttonName(button)) && !FINAL_NAME.test(buttonName(button)) && !/\bsubmit\b/i.test(buttonName(button))) || null;
+    return shown.find(button=>off(button) && NEXT_NAME.test(buttonName(button)) && !ELSEWHERE_NAME.test(buttonName(button)) && !FINAL_NAME.test(buttonName(button)) && !/\bsubmit\b/i.test(buttonName(button))) || null;
   }
+  const nextButtonGone=()=>!nextButton() && !disabledNext() && !submitButton();
   function clickNext() {
     const button=nextButton();
     if(!button){const off=disabledNext();return off?{disabled:true,name:buttonName(off) || 'Next'}:null;}
@@ -3156,6 +3673,14 @@
   }
   // Whether this page has a final button at all, so Auto-fill can decide to submit without
   // clicking yet.
+  // Auto-click Submit off: the page is left at its Submit, in view and marked, for you to press.
+  function showSubmit() {
+    const button=submitButton();
+    if(!button)return null;
+    button.scrollIntoView({block:'center'});
+    button.style.outline='3px solid #f59e0b';button.style.outlineOffset='3px';
+    return {shown:(text(button) || button.value || 'Submit').replace(/\s+/g,' ').trim()};
+  }
   function finalButton() {
     const button=submitButton();
     if(!button)return null;
@@ -3173,8 +3698,27 @@
   // from a validation-blocked one, or from a step that simply came next: a new confirmation
   // message, whether the application is still open here, and the page this frame is on.
   // `before` is the confirmations seen at click time.
+  // Some sites say "submitted" in a message that is gone seconds later, back on the posting (Zoho
+  // Recruit). From the click on Submit the page is watched for such words, and what was said is
+  // kept for submitState. Only words that were not there at the click count.
+  // The boxes holding typed answers now: a form a site takes and then empties (Dover) is told
+  // from one it refuses, which keeps them and marks what is wrong.
+  const typedBoxes=()=>[...document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="submit"]):not([type="button"]),textarea')].filter(el=>visible(el) && String(el.value || '').trim()).length;
+  function catchConfirmation(before) {
+    globalThis.ResumeApplySaid?.stop?.();
+    const caught={at:Date.now(),said:[],stop:null,typed:typedBoxes()};let last=0;
+    const look=()=>{
+      if(Date.now()-last<120)return;last=Date.now();
+      for(const item of confirmations())if(!before.includes(item) && !caught.said.includes(item))caught.said.push(item);
+    };
+    const observer=new MutationObserver(look),timer=setInterval(look,250);
+    caught.stop=()=>{observer.disconnect();clearInterval(timer);};
+    observer.observe(document.documentElement,{childList:true,subtree:true,characterData:true});
+    setTimeout(caught.stop,60000);
+    globalThis.ResumeApplySaid=caught;
+  }
   function submitState(before) {
-    const now=confirmations();
+    const kept=globalThis.ResumeApplySaid,now=[...new Set([...confirmations(),...(kept && Date.now()-kept.at<180000?kept.said:[])])];
     const fresh=now.filter(item=>!(before || []).includes(item));
     // SmartRecruiters' fields and buttons are inside web components: counted there, or its form
     // would look gone while it is still up.
@@ -3187,7 +3731,16 @@
     const stepName=/^(?:next|next step|next page|continue|save (?:and|&) (?:continue|next)|back|go back|previous(?: step)?|review|review (?:your |my )?(?:application|answers)|submit|submit (?:my |your |the )?application|send(?: (?:my |the ))?application|complete(?: (?:my |the ))?application|complete|finish(?: (?:my |the )?application)?|upload|upload (?:a |your )?(?:file|resume|r[e\u00e9]sum[e\u00e9]|cv)|attach|attach (?:a |your )?(?:file|resume)|choose file|add file)$/i;
     const pending=[...document.querySelectorAll('button,input[type="submit"],input[type="button"],[role="button"],a[role="button"]')]
       .some(el=>visible(el) && !el.disabled && el.getAttribute('aria-disabled')!=='true' && !el.closest('header,nav,footer,[id*="cookie" i],[class*="cookie" i]') && stepName.test(name(el))) || !!workdayStep() || !!smartStep('next') || !!smartStep('submit');
-    return {confirmed:fresh.length>0, confirmation:fresh[0] || '', fields, loading, pending, url:location.href, // SmartRecruiters has a page of its own for an application it took: only that one counts.
+    // Zoho Recruit says nothing once it has the application: the form closes and the posting is
+    // back, at the same address, with its "I'm interested" button.
+    const backOnPosting=/(?:^|\.)zohorecruit\.(?:com|eu|in|com\.au|ca|jp|sa)$/.test(location.hostname) && !loading && fields<2
+      && [...document.querySelectorAll('button,[role="button"],a')].some(el=>visible(el) && /^(?:i[\u2019']?m interested|apply(?: now)?)$/i.test(name(el)));
+    // Every box that held an answer at the click now empty, nothing marked wrong, no complaint:
+    // the site took the application and cleared its form for the next one.
+    const complaint=[...document.querySelectorAll('[role="alert"],[aria-live="assertive"]')].some(node=>visible(node) && /\b(?:error|invalid|required|fix|failed|try again|could not|unable)\b/i.test(text(node)));
+    const emptied=!!kept && Date.now()-kept.at<180000 && kept.typed>=3 && fields>=3 && typedBoxes()===0 && !loading && !complaint
+      && ![...document.querySelectorAll('[aria-invalid="true"]')].some(visible);
+    return {confirmed:fresh.length>0, confirmation:fresh[0] || '', emptied, fields, loading, pending, backOnPosting, url:location.href, // SmartRecruiters has a page of its own for an application it took: only that one counts.
       formGone:!onSmart() && !loading && !pending && fields<2};
   }
   // Returns the confirmations already shown, so only a new one counts as the site accepting it,
@@ -3196,6 +3749,7 @@
     const button=submitButton();
     if(!button)return null;
     const before=confirmations();
+    catchConfirmation(before);
     // Saves this page's answers for the site, as a Submit clicked by hand does.
     reportValues();
     const clicked=(text(button) || button.value || 'Submit').replace(/\s+/g,' ').trim();
@@ -3205,7 +3759,8 @@
     return {clicked,before,url};
   }
   async function settled() {
-    if (document.readyState !== 'complete') throw new Error('Page is still loading. Retry after it finishes.');
+    // Still "loading" after 12 seconds with the page there: one part that never arrives.
+    if (document.readyState === 'loading' || document.readyState !== 'complete' && performance.now() < 12000) throw new Error('Page is still loading. Retry after it finishes.');
     return new Promise(resolve => {
       let quiet, observer;
       const finish = () => {clearTimeout(quiet);clearTimeout(limit);observer.disconnect();resolve(true);};
@@ -3346,7 +3901,9 @@
       || /jobs\.(?:eu\.)?lever\.co\/[^/]+\/[^/]+\/thanks/i.test(url) || /greenhouse\.io\/.*\/confirmation/i.test(url);
     const said=confirmations()[0] || '';
     const formUp=(onSmart()?deepAll:selector=>[...document.querySelectorAll(selector)])('input:not([type="hidden"]):not([type="search"]),textarea,select').filter(el=>visible(el) && !el.closest('header,nav,footer')).length>=3;
-    return {submitted:(byUrl || !!said) && !formUp,said,byUrl};
+    // sure: a page the site shows only for an application it took, not words that could be about another.
+    const ownPage=byUrl || onSmart() && !!deepAll('[data-test="success-page"]').find(visible);
+    return {submitted:(byUrl || !!said) && !formUp,said,byUrl,sure:ownPage && !formUp};
   }
   // You clicked a final Submit yourself: the background then watches this tab for a
   // confirmation that was not on the page before the click. "Apply" buttons that open a
@@ -3355,6 +3912,7 @@
   function reportSubmit(clicked) {
     if(Date.now()-lastSubmit<2000)return;
     lastSubmit=Date.now();
+    catchConfirmation(confirmations());
     try {chrome.runtime.sendMessage({event:'submit-clicked',clicked:clicked || 'Submit',before:confirmations(),url:location.href}).catch(()=>{});}catch(_){ /* extension reloaded */ }
   }
   globalThis.ResumeApplyReportSubmit=reportSubmit;
@@ -3371,9 +3929,12 @@
       }
     },true);
     document.addEventListener('click',event=>{
-      const button=event.isTrusted && event.target?.closest?.('button,input[type="submit"],[role="button"],a');
+      // A button inside a web component (SmartRecruiters): the click names only the component
+      // around it, so the button is looked for along the click's own path.
+      const control='button,input[type="submit"],[role="button"],a';
+      const button=event.isTrusted && ((event.composedPath?.() || []).find(node=>node.nodeType===1 && node.matches(control)) || event.target?.closest?.(control));
       if(!button)return;
-      const name=(text(button) || button.value || button.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+      const name=(text(button) || button.value || button.getAttribute('aria-label') || buttonName(button) || '').replace(/\s+/g,' ').trim();
       if(!name)return;
       // Save this page's answers when the user acts on a submit/apply control.
       if(/\b(?:submit|send application|finish|complete application)\b/i.test(name) || /\bapply\b/i.test(name))globalThis.ResumeApplyReport?.();
@@ -3393,7 +3954,9 @@
   // the question's own box, by the browser's own check of the box (a pattern, a type, a length),
   // or simply required and still empty. {id, label, error, empty, hints}: never the value typed.
   const smartInvalid=el=>onSmart() && !!insideOf(el,'.ng-valid,.ng-invalid')?.matches('.ng-invalid.ng-touched');
-  const smartFooter=()=>!!(smartStep('next') || smartStep('submit'));
+  // ADP's review page ("Review your application", "Review & Submit") too: no questions, only Next or Submit.
+  const adpFooter=()=>adapter[1]==='adp' && [...document.querySelectorAll('#ja_sv_cw_next_footer_btn,#submitApplication')].some(visible);
+  const smartFooter=()=>!!(smartStep('next') || smartStep('submit')) || adpFooter();
   // Empties an optional link box that holds no link ("N/A"). A link you typed is never touched.
   function clearLink(id) {
     const entry=scanned.get(id);
@@ -3641,5 +4204,5 @@
     if (page.length < 2000 && area !== document.body) page = safeMarkup(document.body, SNAPSHOT_PAGE);
     return {url:location.origin + location.pathname, title:document.title.slice(0, 200), at:new Date().toISOString(), fields, lists, page, version};
   }
-  globalThis.ResumeApplyPage = {version,alive,halt,pageReport,postingGone,postingClosed,alreadyApplied,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,acceptPolicy,fieldProblems,clearLink,smartFooter,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
+  globalThis.ResumeApplyPage = {version,showSubmit,hasNextStep:()=>!!nextButton(),nextButtonGone,expandSections,answerOpenDialog,alive,halt,pageReport,postingGone,postingClosed,alreadyApplied,submitCode,codeState,codeChannel:()=>{const found=codeChannel();return found?{asking:true,kind:found.kind,name:contactFree(found.name)}:{asking:false};},chooseCodeEmail,acceptPolicy,fieldProblems,clearLink,smartFooter,submittedPage,fieldMarkup,runFillPlan,resendCode,focusCode,debugReport,traceStart,traceStop,snapshot,setHistoryCount,job, scan, fill, values, settled,discoverOptions,blocker,fillCode,authPage,fillAuth,switchAuth,authError,clickNext,clickSubmit,finalButton,submitState,fillPasswords,openApplication,uploadFinished,confirmations};
 })();

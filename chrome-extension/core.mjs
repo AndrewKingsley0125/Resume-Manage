@@ -275,6 +275,18 @@ const phoneCodeBox=field=>!!field?.phoneCode || PHONE_CODE.test(field?.label || 
 // The phone number without its country code, for a form that asks for the code separately
 // (Workday rejects "+1 415 555 0100" in Phone Number; it wants 4155550100). The North American +1
 // is taken off; other numbers lose only a leading "+1 ", otherwise they are kept as written.
+// The same number written the ways sites take it, the profile's own way first: a site that refuses
+// one ("Enter a valid phone number": Dover takes no "+1 (415) ...") is given the next. A US number:
+// "(415) 555-0132", "+14155550132", "4155550132".
+export function phoneFormats(phone) {
+  const raw = String(phone || '').trim(), digits = raw.replace(/\D/g, '');
+  if (!raw) return [];
+  const us = digits.length === 11 && digits.startsWith('1') ? digits.slice(1) : digits.length === 10 && !raw.startsWith('+') ? digits : '';
+  const ways = us ? [raw, `(${us.slice(0, 3)}) ${us.slice(3, 6)}-${us.slice(6)}`, `+1${us}`, us] : [raw, raw.startsWith('+') ? `+${digits}` : digits];
+  return [...new Set(ways)];
+}
+// A phone question, not its country-code picker.
+export const isPhoneField = field => !field?.phoneCode && (field?.type === 'tel' || /\b(?:phone|mobile|cell)\b/i.test(field?.label || '')) && !/\b(?:code|country|type|extension|ext)\b/i.test(field?.label || '');
 export function nationalPhone(phone) {
   const raw=String(phone || '').trim();
   if(!raw)return null;
@@ -321,10 +333,10 @@ const NOT_AGREEMENT=/\bnon[- ]?(?:compete|solicit\w*|disclosure)\b|\brestrict\w*
 const REFUSAL=/\b(?:not|don'?t|do not|decline|disagree|refuse|reject|withdraw|opt(?:-| )?out|no)\b/i;
 const ASSENT=/^(?:yes\b|i (?:hereby )?(?:agree|accept|consent|acknowledge|understand|certify|confirm|authori[sz]e|attest|have read)|agree|accept|consent|acknowledged?|confirm(?:ed)?|understood|i do\b)/i;
 const INITIALS=/\binitials?\b/;
-const SIGNATURE=/\b(?:e |electronic )?signature\b|\bsign(?:ed)? (?:your |with your )?(?:full |legal )?name\b|\btype (?:in )?your (?:full |legal )?name\b/;
+const SIGNATURE=/\b(?:e |electronic )?e?signature\b|\bsign(?:ed)? (?:your |with your )?(?:full |legal )?name\b|\btype (?:in )?your (?:full |legal )?name\b/;
 // A box named only "Date" at the end of a form is the date it is signed on, as are today's,
 // the current and the application date.
-const SIGN_DATE=/\btoday s date\b|\btodays date\b|\bdate signed\b|\bsignature date\b|\bdate of signature\b|\bsigned date\b|^date$|^today$|\bcurrent date\b|\bdate today\b|\bapplication date\b|\bdate of application\b|\bdate submitted\b/;
+const SIGN_DATE=/\btoday s date\b|\btodays date\b|\bdate signed\b|\be?signature date\b|\bdate of e?signature\b|\bsigned date\b|^date$|^today$|\bcurrent date\b|\bdate today\b|\bapplication date\b|\bdate of application\b|\bdate submitted\b/;
 export function isAgreement(field) {
   const label=questionPart(field.label);
   return AGREEMENT.test(label) && !NOT_AGREEMENT.test(label);
@@ -390,7 +402,7 @@ export function ownAnswerFor(field,own) {
   const near=own.filter(item=>within(item.question,asked) || within(asked,item.question));
   return near.length===1?near[0].answer:null;
 }
-export function profileAnswers(fields,profile={}) {
+export function profileAnswers(fields,profile={},{phoneFormat=0}={}) {
   const asked=answerableQuestions(fields),answers=[],fixed=[],seen=new Map();
   const own=ownAnswers(profile);
   // "Profile links: only when required" (Options) leaves every optional link box empty.
@@ -411,7 +423,7 @@ export function profileAnswers(fields,profile={}) {
     if(link){fixed.push(field.id);answers.push({id:field.id,answer:linkAnswer(field,profile)});continue;}
     const contact=contactKind(field,fields);
     if(contact) {
-      const answer=contact==='fullName'?[value('firstName'),value('lastName')].filter(Boolean).join(' ') || null:contact==='phoneNational'?nationalPhone(value('phone')):value(contact);
+      const answer=contact==='fullName'?[value('firstName'),value('lastName')].filter(Boolean).join(' ') || null:contact==='phoneNational'?nationalPhone(value('phone')):contact==='phone' && phoneFormat?phoneFormats(value('phone'))[Math.min(phoneFormat,phoneFormats(value('phone')).length-1)] ?? null:value(contact);
       fixed.push(field.id);answers.push({id:field.id,answer});continue;
     }
     // A lone "I decline to identify my race and ethnicity" box beside those questions (ADP): left
@@ -457,6 +469,8 @@ function savable(field,company,ownList) {
   if(ownList && aboutOwnJobs(field.label))return false;
   // A work-experience entry (Workday's Job Title, Company, ...) holds one job of this resume.
   if(field.experience)return false;
+  // A box of tags (Paylocity's Skills) holds the skills of this application's resume.
+  if(field.controlKind==='tags')return false;
   if(!label || field.type==='textarea' || SALARY_QUESTION.test(field.label) || SIGN_DATE.test(label))return false;
   return !(company.length>=3 && ` ${label} `.includes(` ${company} `));
 }
@@ -466,7 +480,7 @@ const keptProps=['answerFormat','fillMode','allowFreeText'];
 // What a job is doing right now, reported to the app so it can show every job's progress:
 // {text, level}, where level is 'attention' (needs the user), 'busy' (working by itself)
 // or 'idle'. An empty text lets the app describe the job from its status.
-const WAITING_FOR_USER={'captcha':'Needs you: solve the CAPTCHA on the job page','login':'Needs you: sign in on the job site','verification-code':'Needs you: enter the code the job site sent you','code-channel':'Needs you: choose Email for the code on the job page','policy-consent':'Needs you: accept the consent notice on the job page'};
+const WAITING_FOR_USER={'captcha':'Needs you: solve the CAPTCHA on the job page','login':'Needs you: sign in on the job site','verification-code':'Needs you: enter the code the job site sent you','code-channel':'Needs you: choose Email for the code on the job page','email-link':'Needs you: open the link the job site emailed you','policy-consent':'Needs you: accept the consent notice on the job page'};
 export function runProgress(run={}) {
   const auto=run.autopilot,monitor=run.responseMonitor;
   if(auto?.waiting)return {text:auto.waitingText && auto.waiting==='login'?`Needs you: ${auto.waitingText}`:WAITING_FOR_USER[auto.waiting] || 'Needs you on the job page',level:'attention',key:'waiting-on-page'};
@@ -555,7 +569,7 @@ export function recallSiteAnswers(fields,book,basis,{ownList=false}={}) {
   if(!book)return {fields,answers:[]};
   const keys=siteKeys(fields),answerable=new Set(answerableQuestions(fields).map(field=>field.id)),answers=[];
   const restored=fields.map(field=>{
-    const key=keys.get(field.id),usable=answerable.has(field.id) && !field.experience;
+    const key=keys.get(field.id),usable=answerable.has(field.id) && !field.experience && field.controlKind!=='tags';
     const own=usable && book.answers?.[key],added=usable && !own && manualEntry(book,field);
     const entry=own || added?.[1];
     if(!entryUsable(book,own?key:added?.[0],entry,basis))return field;
@@ -1311,6 +1325,25 @@ export function pickCodeMail(rows, company = '') {
   return {index: row.index, sender: row.sender || '', code: mailCode(`${row.subject || ''} ${row.preview || ''}`)};
 }
 
+// Which emails to look for a code in, best first: those that read like a code email (the company's
+// before the others), then any other from the site or the company, since a site may word its email
+// in a way no list of words foresees. {index, sender, code, known}: known false for the last kind,
+// whose text must itself speak of a code.
+export function codeMailOrder(rows, company = '', siteHost = '') {
+  const all = (rows || []).filter(Boolean), first = pickCodeMail(all, company);
+  const said = row => `${row.subject || ''} ${row.preview || ''}`;
+  const word = companyWords(company).split(' ').find(item => item.length >= 4), site = siteBase(siteHost).split('.')[0];
+  const about = row => {const text = `${said(row)} ${row.sender || ''}`.toLowerCase();return !!word && text.includes(word) || site.length >= 3 && text.includes(site) || /\bappl(?:y|ication|ying)\b|\bcandidate\b|\bcareers?\b/.test(text);};
+  const known = all.filter(row => looksLikeCodeMail(said(row))).sort((a, b) => (b.index === first?.index) - (a.index === first?.index));
+  const rest = all.filter(row => !looksLikeCodeMail(said(row)) && about(row));
+  return [...known.map(row => ({...row, known: true, code: mailCode(said(row))})), ...rest.map(row => ({...row, known: false, code: ''}))].slice(0, 5);
+}
+// The emails a search showed, for the issue log: who sent each and how its subject starts, with
+// addresses and numbers left out.
+export function describeMails(rows) {
+  return (rows || []).slice(0, 6).map(row => `"${String(row.subject || '').replace(/\S+@\S+/g, '<email>').replace(/\d/g, '#').slice(0, 50)}" from ${String(row.sender || '').split('@').pop() || 'unknown'}`).join(', ');
+}
+
 // ---------- Verification links ----------
 // A site that answers a sign-up with "An email has been sent to you. Please verify your account"
 // (Workday) waits for the link in that email to be opened. These say whether a site's message
@@ -1318,6 +1351,8 @@ export function pickCodeMail(rows, company = '') {
 const VERIFY_SENT = /verify your (?:account|email)|verification (?:email|link)|(?:email|link) has been sent|sent (?:you )?an? (?:email|link)|check your (?:email|inbox)|activation (?:email|link)|activate your account|confirm your (?:email|account)/i;
 export function asksForEmailLink(text) {return VERIFY_SENT.test(String(text || ''));}
 const LINK_WORDS = /\b(?:verify|verification|confirm|confirmation|activate|activation|validate|validation|complete (?:your )?registration)\b/i;
+const LOGIN_WORDS = /\b(?:log|sign)[- ]?in\b|\bmagic link\b|\bsecure link\b|\baccess link\b|\bcontinue\b/i;
+const LOGIN_MAIL = /\b(?:(?:log|sign)[- ]?in|magic|access) link\b|\b(?:log|sign)[- ]?in to\b|\byour (?:secure )?(?:log|sign)[- ]?in\b/i;
 const NOT_THE_LINK = /unsubscribe|privacy|terms|help|support|contact|preferences|manage (?:your )?(?:email|notifications)|view (?:it )?in (?:your )?browser|^mailto:|^tel:|facebook|linkedin\.com|twitter|instagram|youtube/i;
 // The base of a host ("acme.wd5.myworkdayjobs.com" -> "myworkdayjobs.com"), to tell the site's
 // own link from a link elsewhere.
@@ -1325,7 +1360,37 @@ const siteBase = host => String(host || '').toLowerCase().split('.').slice(-2).j
 // Which link of the newest email to open: {text, href} pairs as the email shows them. A link
 // whose words say it verifies or confirms, best on the job site's own domain or a mail service's
 // tracking link (which leads there). Returns the href, or ''.
-export function pickVerifyLink(links, siteHost = '') {
+// Mail services' own tracking links, which lead on to the site.
+const MAILER = /(?:sendgrid|mailgun|mandrillapp|mcsv|sparkpost|awstrack|mailjet|mjt\.lu|pstmrk|postmark|customeriomail|customer\.io|hubspot|sendinblue|brevo|braze|iterable|klclick|list-manage|\blinks?\d*\.|\bclicks?\d*\.|\btrack(?:ing)?\d*\.|\bemail\d*\.|\bgo\d*\.|\burl\d+\.)/i;
+// The link that signs in, in an email already known to be the site's own: it leads to the site
+// itself or through a mail service. By its words ("Log in", "Continue application") or address,
+// or as the only link there that carries a key of its own.
+function pickLoginLink(links, siteHost) {
+  const base = siteBase(siteHost), found = new Map();
+  for (const link of links || []) {
+    const href = String(link?.href || ''), text = String(link?.text || '').replace(/\s+/g, ' ').trim();
+    if (!/^https?:\/\//i.test(href) || /unsubscribe/i.test(href) || !/^https?:\/\//i.test(text) && NOT_THE_LINK.test(text)) continue;
+    let url;try {url = new URL(href);} catch (_) {continue;}
+    const own = !!base && siteBase(url.hostname) === base;
+    if (!own && !MAILER.test(url.hostname)) continue;
+    const path = url.pathname + url.search + url.hash, keyed = path.length >= 30;
+    const score = (LOGIN_WORDS.test(text) || /\b(?:apply|application|open|start|access|verify|confirm)\b/i.test(text) ? 3 : 0)
+      + (/auth|log-?in|sign-?in|magic|token|verify|session|otp/i.test(path) ? 2 : 0) + (own ? 1 : 0) + (keyed ? 1 : 0);
+    const known = found.get(href);
+    if (!known || score > known.score) found.set(href, {href, score, keyed});
+  }
+  const all = [...found.values()].sort((a, b) => b.score - a.score);
+  if (all[0]?.score >= 3) return all[0].href;
+  const only = all.filter(item => item.keyed);
+  return only.length === 1 ? only[0].href : '';
+}
+// What links an email held, for the issue log: their words and where they lead, never the address.
+export function describeLinks(links) {
+  return (links || []).slice(0, 12).map(link => {let host = '';try {host = new URL(link.href).hostname;} catch (_) {host = '?';}return `"${String(link.text || '').replace(/\S+@\S+/g, '<email>').replace(/https?:\S+/g, '<address>').slice(0, 40)}" to ${host}`;}).join(', ');
+}
+// login: the link that signs in instead.
+export function pickVerifyLink(links, siteHost = '', {login = false} = {}) {
+  if (login) return pickLoginLink(links, siteHost);
   const base = siteBase(siteHost);
   let best = null;
   for (const link of links || []) {
@@ -1336,18 +1401,26 @@ export function pickVerifyLink(links, siteHost = '') {
     if (LINK_WORDS.test(text)) score += 3;
     if (LINK_WORDS.test(decodeURIComponent(href.replace(/^https?:\/\/[^/]+/i, '')))) score += 2;
     if (base && siteBase(host) === base) score += 2;
-    if (/(?:sendgrid|mailgun|mandrillapp|mcsv|sparkpost|ct\.sendgrid|links?\.|click\.|email\.)/i.test(host)) score += 1;
+    if (MAILER.test(host)) score += 1;
     if (score >= 3 && (!best || score > best.score)) best = {href, score};
   }
   return best ? best.href : '';
 }
 // The results that may hold a site's verification link, best first: those that read like one
 // (verify, confirm, activate your account), the ones naming the company before the others.
-export function pickLinkMails(rows, company = '') {
+export function pickLinkMails(rows, company = '', {login = false, siteHost = ''} = {}) {
+  // A sign-in link: only an email that says it holds one and names the site it is for.
+  if (login) {
+    const site = siteBase(siteHost).split('.')[0];
+    return (rows || []).filter(row => row && LOGIN_MAIL.test(`${row.subject || ''} ${row.preview || ''}`)
+      && !!site && new RegExp(`\\b${site.replace(/[^a-z0-9-]/g, '')}\\b`, 'i').test(`${row.sender || ''} ${row.subject || ''} ${row.preview || ''}`)).slice(0, 3);
+  }
   const said = row => `${row.subject || ''} ${row.preview || ''}`;
-  const mails = (rows || []).filter(row => row && (LINK_WORDS.test(said(row)) || VERIFY_SENT.test(said(row)) || /welcome|account (?:created|registration)|registration/i.test(said(row))));
   const name = companyWords(company), first = name.split(' ').find(word => word.length >= 4);
   const names = row => {const all = ` ${companyWords(`${said(row)} ${row.sender || ''}`)} `;return !!name && (all.includes(` ${name} `) || !!first && all.includes(first));};
+  // An email from the company itself is opened too, whatever its subject says: only a link that
+  // verifies something is taken from it.
+  const mails = (rows || []).filter(row => row && (names(row) || LINK_WORDS.test(said(row)) || VERIFY_SENT.test(said(row)) || /welcome|account (?:created|registration)|registration/i.test(said(row))));
   return [...mails.filter(names), ...mails.filter(row => !names(row))].slice(0, 3);
 }
 // Whether a job is part-way through a step that a reload of the extension would cut off: waiting
@@ -1473,7 +1546,8 @@ export function resumeEmployerAnswers(job, fields, now=new Date()) {
 
 export function experienceAnswers(fields, roles, education=[]) {
   const out=[];
-  const dateAnswer=(date,part)=>!date?null:part==='month'?(date.month?pad(date.month):null):part==='year'?String(date.year):part==='day'?null:date.month?`${pad(date.month)}/${date.year}`:String(date.year);
+  // 'whole': one MM/YYYY box, which takes nothing less than both.
+  const dateAnswer=(date,part)=>!date?null:part==='whole'?(date.month?`${pad(date.month)}/${date.year}`:null):part==='month'?(date.month?pad(date.month):null):part==='year'?String(date.year):part==='day'?null:date.month?`${pad(date.month)}/${date.year}`:String(date.year);
   for(const field of fields || []) {
     const slot=field.experience;
     if(!slot)continue;
@@ -1509,7 +1583,7 @@ export function experienceAnswers(fields, roles, education=[]) {
 // middle name, a GPA, the skills picker. The work history and education entries are set by
 // correctExperience (background.js), not here.
 const WORKDAY_LEAVE_EMPTY=/preferred name|\bextension\b|employee (?:id|number)|address line 2|middle name|\bgpa\b|overall result|type to add skills|^skills$|\bsuffix\b|\bprefix\b|local (?:given |family )?name|additional (?:phone|email)|alternate (?:phone|email)|secondary (?:phone|email)/i;
-export const fillOnlyRequired=field=>field?.site==='workday' && !field.required && (!!field.experience || WORKDAY_LEAVE_EMPTY.test(field.label || ''));
+export const fillOnlyRequired=field=>!!field && !field.required && (!!field.experience || field.site==='workday' && WORKDAY_LEAVE_EMPTY.test(field.label || ''));
 // A date to sign a form with ("Date" on Workday's disability self-identification): today's.
 const SIGNED_DATE=/^(?:date|today|today'?s date|date today|current date|date signed|signed (?:on|date)|signature date|date of signature|application date|date of application)$/i;
 export function signedDatePart(field,now=new Date()) {
@@ -1552,6 +1626,7 @@ export function decideNext(s = {}) {
   // Where to send a code (ADP: email or text): email, once per page; the code is then read from Gmail.
   if (kind === 'code-channel' && !s.channelTried) return step('chooseEmail', 'the page asks where to send a code: email is chosen');
   if (kind === 'verification-code' && s.codeRoundsLeft) return step('enterCode', 'the page asks for a code the site emailed');
+  if (kind === 'email-link' && !s.linkTried) return step('openLoginLink', 'the site emailed a link to open');
   if (kind === 'login' && !s.signInTried) return step('signIn', 'the page asks to sign in or create an account');
   if (kind && kind !== 'captcha') return step('waitForYou', s.blocker.message || 'the page needs you');
   if (!s.scanned) return step('scan', 'this page has not been read yet');
@@ -1633,6 +1708,19 @@ export function fallbackChoice(field = {}, options = [], answer = '') {
   if (holding.length > 1) {const us = holding.filter(item => US_OPTION.test(item));return us.length === 1 ? us[0] : [...holding].sort((a, b) => a.length - b.length)[0];}
   return null;
 }
+// A place list for one city name ("Kirkland": WA, IL, NC, Quebec, Ontario): the one in the
+// profile's own state, when exactly one is. Anything else is not guessed here.
+export function placeChoice(options = [], answer = '', location = '') {
+  const city = norm(String(answer || '').split(',')[0]), where = String(location || '');
+  if (!city || !norm(where).startsWith(city)) return null;
+  const state = US_STATES.find(([code, name]) => new RegExp(`,\\s*${code}\\b`).test(where) || new RegExp(`\\b${name}\\b`, 'i').test(where.slice(where.indexOf(',') + 1)));
+  if (!state || !where.includes(',')) return null;
+  const hits = options.filter(option => {const parts = String(option).split(',').map(part => part.trim());
+    return norm(parts[0]) === city && parts.slice(1).some(part => part === state[0] || part.toLowerCase() === state[1].toLowerCase());});
+  return hits.length === 1 ? hits[0] : null;
+}
+// "N/A" for an optional list that has no such choice ("If yes, what type?"): it is left empty.
+export const notApplicable = answer => typeof answer === 'string' && NO_LINK.test(answer.trim());
 // The fill errors that mean the choice itself did not fit, not that the page broke.
 export const CHOICE_FAILURE = /no matching (?:dropdown )?option|several (?:results|options) could match|more than one matching|none of the site's results fit|found no results|option changed or missing|choose an exact (?:option|answer)/i;
 // ---------- Unfamiliar inputs: ChatGPT says how to fill them ----------

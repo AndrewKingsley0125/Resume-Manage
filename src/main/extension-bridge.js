@@ -773,7 +773,7 @@ function createExtensionBridge({statePath, getProfiles, buildPrompt, exportResum
       const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(jd|resume|status|complete|docx|pdf|credentials|progress|command-result|issue|step|record))?$/.exec(req.url);
       if (!match || req.method !== (!match[2] || ['docx','pdf','credentials'].includes(match[2]) ? 'GET' : 'POST')) throw fail('Unknown endpoint.', 404);
       return reply(200, await action(client, match[1], match[2] || 'detail', body));
-    } catch (e) {reply(e.status || 500, {error:e.status ? e.message : 'Local extension service failed. See the app log.', ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
+    } catch (e) {reply(e.status || 500, {error:e.status ? e.message : `Local extension service failed: ${String(e && e.message || e).slice(0, 300)}`, ...(e.status && e.code ? {code:e.code} : {})});if (!e.status) console.error('Extension bridge:', e);}
   }
   async function start(port = PORT) {
     if (server) return;

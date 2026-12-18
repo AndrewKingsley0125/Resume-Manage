@@ -783,6 +783,9 @@ test('Workday: the phone goes in without +1, and work history and education come
   const decline = [{id:'d', label:'I decline to identify my race and ethnicity', type:'checkbox', options:['I decline to identify my race and ethnicity']}];
   assert.deepEqual(profileAnswers(decline, {applicationDetails:{race:'Asian'}}), {answers:[{id:'d', answer:[]}], fixed:['d']});
   assert.deepEqual(profileAnswers(decline, {applicationDetails:{race:'Prefer not to say'}}).fixed, []);
+  const {phoneFormats} = await import('../chrome-extension/core.mjs');
+  assert.deepEqual(phoneFormats('+1 (415) 555-0100'), ['+1 (415) 555-0100', '(415) 555-0100', '+14155550100', '4155550100']);
+  assert.deepEqual(profileAnswers([{id: 't', type: 'tel', label: 'Phone Number'}], {phone: '+1 (415) 555-0100'}, {phoneFormat: 1}).answers, [{id: 't', answer: '(415) 555-0100'}]);
   assert.deepEqual(profileAnswers(phoneFields, {phone: '+1 (415) 555-0100'}), {answers: [{id: 'p', answer: '4155550100'}], fixed: ['p']});
   assert.deepEqual(profileAnswers([{id: 'p', type: 'tel', label: 'Phone', site: 'greenhouse'}], {phone: '+1 (415) 555-0100'}).answers, [{id: 'p', answer: '+1 (415) 555-0100'}]);
 
@@ -830,6 +833,15 @@ test('Workday: the phone goes in without +1, and work history and education come
     assert.ok(fillOnlyRequired({site: 'workday', required: false, label}), label);
   assert.ok(fillOnlyRequired({site: 'workday', required: false, label: 'Location', experience: {section: 'work', index: 0, key: 'location'}}));
   assert.ok(!fillOnlyRequired({site: 'workday', required: true, label: 'Employee ID'}));
+  // Taleo's signature boxes.
+  const {agreementAnswer} = await import('../chrome-extension/core.mjs');
+  const signer = {firstName: 'Ann', lastName: 'Lee'}, signedOn = new Date(2026, 11, 6);
+  assert.equal(agreementAnswer({type: 'text', label: 'Candidate eSignature'}, signer, signedOn), 'Ann Lee');
+  assert.equal(agreementAnswer({type: 'text', label: 'Candidate eSignature Date'}, signer, signedOn), '12/06/2026');
+  // Paylocity's history boxes: one MM/YYYY box each, and the parts no resume holds stay empty.
+  const history = (key, part = null) => ({id: key, type: 'text', site: 'recruiting.paylocity.com', required: false, label: key, experience: {section: 'work', index: 0, key, part}});
+  assert.deepEqual(experienceAnswers([history('start', 'whole'), history('end', 'whole'), history('other')], [{title: 'Engineer', company: 'Acme', period: 'Mar 2020 - 2022'}]), [{id: 'start', answer: '03/2020'}]);
+  assert.ok(fillOnlyRequired(history('other')));
   assert.ok(!fillOnlyRequired({site: 'greenhouse', required: false, label: 'Phone Extension'}));
 });
 
@@ -991,6 +1003,18 @@ test('verification emails: the message asking for a link, and which link of the 
     {index: 2, subject: 'Please verify your account', preview: 'Acme Careers', sender: 'noreply@myworkday.com'},
   ];
   assert.deepEqual(pickLinkMails(rows, 'Acme Corp').map(row => row.index), [2, 1]);
+  const key = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  assert.equal(pickVerifyLink([{text: 'JOIN', href: 'https://join.com/'}, {text: 'Weiter', href: `https://x.awstrack.me/L0/${key}`}], 'join.com', {login: true}), `https://x.awstrack.me/L0/${key}`);
+  // A code email worded in a way no list foresees is still opened, after those that read like one.
+  const {codeMailOrder, describeMails} = await import('../chrome-extension/core.mjs');
+  const odd = [{index: 0, sender: 'shop@store.example', subject: 'Sale today', preview: ''}, {index: 1, sender: 'no-reply@acme.com', subject: 'Almost there, Ann', preview: 'One more step'}, {index: 2, sender: 'x@other.example', subject: 'Your verification code', preview: ''}];
+  assert.deepEqual(codeMailOrder(odd, 'Acme Inc', 'jobs.acme.com').map(row => [row.index, row.known]), [[2, true], [1, false]]);
+  assert.equal(describeMails([{subject: 'Code 123456 for a@b.co', sender: 'no-reply@acme.com'}]), '"Code ###### for <email>" from acme.com');
+  // A sign-in link (join.com): only the site's own email and its own link.
+  const inbox = [{index: 0, sender: 'LinkedIn', subject: 'Log in to see jobs', preview: ''}, {index: 1, sender: 'JOIN no-reply@join.com', subject: 'Your secure login link', preview: ''}];
+  assert.deepEqual(pickLinkMails(inbox, '', {login: true, siteHost: 'join.com'}).map(row => row.index), [1]);
+  assert.equal(pickVerifyLink([{text: 'Log in', href: 'https://other.example/login'}, {text: 'Log in', href: 'https://join.com/auth?token=1'}], 'join.com', {login: true}), 'https://join.com/auth?token=1');
+  assert.equal(pickVerifyLink([{text: 'Log in', href: 'https://other.example/login'}], 'join.com', {login: true}), '');
 });
 
 test('a posting whose pay or legal notice is all that was read is no job description', async () => {
@@ -999,6 +1023,17 @@ test('a posting whose pay or legal notice is all that was read is no job descrip
   assert.equal(onlyNotices('We are an equal opportunity employer. Reasonable accommodation is available on request.'), true);
   assert.equal(onlyNotices('Responsibilities: build payment services. Requirements: 5 years of Java. Base salary $150,000. Equal opportunity employer.'), false);
   assert.equal(onlyNotices('You will run our warehouse. The pay range is $20-25 an hour.'), false);
+});
+
+test('a city list is settled by the profile\'s state, and nothing else is guessed', async () => {
+  const {placeChoice, notApplicable} = await import('../chrome-extension/core.mjs');
+  const list = ['Kirkland, WA, US','Kirkland, Quebec, Canada','Kirkland, IL, US','Kirkland, NC, US','Kirkland Lake, Ontario, Canada'];
+  assert.equal(placeChoice(list,'Kirkland','Kirkland, WA'),'Kirkland, WA, US');
+  assert.equal(placeChoice(list,'Kirkland','Kirkland, Washington, USA'),'Kirkland, WA, US');
+  assert.equal(placeChoice(list,'Kirkland','Kirkland'),null);
+  assert.equal(placeChoice(list,'Kirkland','Seattle, WA'),null);
+  assert.equal(placeChoice([...list,'Kirkland, WA, USA'],'Kirkland','Kirkland, WA'),null);
+  assert.ok(notApplicable('N/A') && notApplicable('Not applicable') && !notApplicable('No') && !notApplicable(['N/A']));
 });
 
 test('profile links: filled from the profile, or only where required, and never "N/A"', async () => {

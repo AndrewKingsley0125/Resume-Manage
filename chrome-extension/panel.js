@@ -48,7 +48,8 @@ $('connection-settings').addEventListener('click',()=>setStep('connection'));
 const status = (text,error = false) => { $('status').textContent = text; $('status').classList.toggle('error',error); if(error){stepFailed=true;showDebugTools();} };
 // Scan job site (debugging) is offered once something went wrong: a step failed here, or the job needs you.
 let stepFailed=false;
-function showDebugTools(){$('debug-tools').hidden=!(selected && selected.status!=='completed' && (stepFailed || jobPhase(selected,run || {})[1]==='attention'));}
+// Always there for a job still open: a page read wrong can look finished (a form whose questions sit in folded sections).
+function showDebugTools(){$('debug-tools').hidden=!(selected && selected.status!=='completed');}
 async function call(action, extra = {}) {
   const result = await chrome.runtime.sendMessage({action,id:selected && selected.id,...extra});
   if (!result || result.error) throw new Error(result && result.error || 'Extension worker did not respond. Reload the extension.');
